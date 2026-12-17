@@ -156,8 +156,8 @@ def _parse_json_telemetry(obj: dict[str, Any], protocol: str, state: dict[str, A
 
 
 def _extract_usage(usage: dict[str, Any], protocol: str, state: dict[str, Any]) -> None:
-    from cache_experiment import meter
-    pt, cache_read, cache_write = meter(usage, protocol)
+    from probe_runner import _meter_usage
+    pt, cache_read, cache_write = _meter_usage(usage, protocol)
     ct = usage.get('completion_tokens') or usage.get('output_tokens')
     if isinstance(pt, int) and pt > 0:
         state['promptTokens'] = pt
@@ -528,7 +528,7 @@ class LocalObservationProxy:
             if len(fps) >= 2:
                 alerts.append(f'检测到 {len(fps)} 个不同 system_fingerprint，仅作环境变动提示')
             if zero_cache >= 2:
-                alerts.append(f'{zero_cache} 次长输入报告缓存读取为 0；未做前缀对照，不能判断缓存是否关闭')
+                alerts.append(f'{zero_cache} 次长输入报告缓存读取为 0（仅作被动计量观察）')
             return {
                 'running': self._running,
                 'listenUrl': f'http://127.0.0.1:{self._port}' if self._running and self._port else '',

@@ -8,7 +8,6 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent/'app'))
-import cache_experiment as CE
 import six_checks as S
 
 
@@ -25,7 +24,7 @@ def verify(envelope):
     r=json.loads(body)
     expect(S.digest(r)==key,'记录未采用规范格式')
     expect(r['schema']==S.VERSION,'版本不支持')
-    expect([x['name'] for x in r['checks']]==list(S.NAMES),'六项清单不完整')
+    expect([x['name'] for x in r['checks']]==list(S.NAMES),'五项清单不完整')
     out=dict(sha256=key,profile=r['profile'],simulated=r['simulated'],verdict=r['verdict'],
              source=r['referenceSource'],checks=[x['value'] for x in r['checks']])
     if r['engine']=='dubias':
@@ -41,7 +40,7 @@ def verify(envelope):
     if r['profile']=='six':
         a=r['audit']
         entries=a['observations']
-        expect(len(entries)==a['requests']<=a['limit']<=41,'请求预算或计数不符')
+        expect(len(entries)==a['requests']<=a['limit']<=37,'请求预算或计数不符')
         expect([x['index'] for x in entries]==list(range(1,len(entries)+1)),'请求流水不连续')
         expect(len(a['batches'])==2 and len(seq)==6,'两批题目不完整')
         for i,b in enumerate(a['batches']):
@@ -73,22 +72,12 @@ def verify(envelope):
                    sum(x['total'] for x in kb['groups'] if x['match'] is not None)==kb['valid']
                    and sum(x['total'] for x in kb['groups'])==kb['total'],'知识计数不符')
             out['knowledgeValid']=kb['valid']
-        cache=a['cache']
-        expect([x['tag'] for x in cache['rows']]==[t for t,_ in CE.STAGES],'缓存对照顺序不符')
-        meter=[dict(promptTokens=x['total'],cacheReadTokens=x['read'],failure=x['failure'],
-                    cacheWriteTokens=x['write'],timedOut=x['failure']=='timeout') for x in cache['rows']]
-        # Response identifiers are not included in the redacted record.
-        if cache['state']!='changed':
-            check=CE.summarize(meter)
-            expect(all(cache[k]==check[k] for k in ('state','totalRead','totalInput','minGain','completed')),
-                   '缓存对照不符')
-        out['cache']=cache['state']
         out['requests']=a['requests']
     return out
 
 
 def main():
-    parser=argparse.ArgumentParser(description='本地校对六项记录。只复算结构化结果，不访问服务商。')
+    parser=argparse.ArgumentParser(description='本地校对五项记录。只复算结构化结果，不访问服务商。')
     parser.add_argument('report',type=Path)
     args=parser.parse_args()
     try:

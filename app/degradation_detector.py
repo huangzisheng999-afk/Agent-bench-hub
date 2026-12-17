@@ -492,7 +492,7 @@ def evaluate_session_degradation(
             'label': '提示词缓存命中',
             'value': f'{avg_cache_rate * 100:.1f}%',
             'status': 'warn',
-            'detail': '长会话多轮交互中缓存命中异常偏低，需用前缀对照复核',
+            'detail': '长会话多轮交互中缓存命中异常偏低，建议结合模型身份与上下文复核',
         })
         evidence.append(f'缓存命中骤降：{input_tokens:,} 输入中缓存仅 {avg_cache_rate * 100:.1f}%')
     else:
@@ -504,7 +504,7 @@ def evaluate_session_degradation(
             'detail': (
                 f'最近一次调用 {last_cache_rate * 100:.1f}% · 会话平均 {avg_cache_rate * 100:.1f}%'
                 if (last_cache_rate is not None and avg_cache_rate is not None)
-                else ('仅展示上报计量，未做前缀对照' if cache_rate is not None else '暂无缓存统计')
+                else ('仅展示会话上报缓存计量' if cache_rate is not None else '暂无缓存统计')
             ),
         })
 

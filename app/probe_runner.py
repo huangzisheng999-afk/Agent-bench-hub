@@ -32,8 +32,37 @@ import urllib.request
 import uuid
 
 import bench_tasks as BT
-import cache_experiment as CE
 from typing import Any, Callable
+
+
+def _token_count(value: Any) -> int | None:
+    """Return validated non-negative JS-safe integer token count, or None."""
+    if type(value) is int and 0 <= value < 2**53:
+        return value
+    return None
+
+
+def _meter_usage(usage: dict[str, Any], protocol: str) -> tuple[int | None, int | None, int | None]:
+    """Return inclusive input, cache read, and cache creation token counts."""
+    if protocol == 'anthropic':
+        raw = _token_count(usage.get('input_tokens'))
+        read = _token_count(usage.get('cache_read_input_tokens'))
+        write = _token_count(usage.get('cache_creation_input_tokens'))
+        total = None if raw is None else raw + (read or 0) + (write or 0)
+        return total, read, write
+    native = protocol == 'responses'
+    total = _token_count(usage.get('input_tokens') if native else usage.get('prompt_tokens', usage.get('input_tokens')))
+    keys = ('input_tokens_details', 'prompt_tokens_details') if native else ('prompt_tokens_details', 'input_tokens_details')
+    write = next((_token_count(usage[key]['cache_write_tokens']) for key in keys
+                  if isinstance(usage.get(key), dict) and 'cache_write_tokens' in usage[key]), None)
+    for key in keys:
+        details = usage.get(key)
+        if isinstance(details, dict) and 'cached_tokens' in details:
+            return total, _token_count(details['cached_tokens']), write
+    for key in ('prompt_cache_hit_tokens', 'cache_read_input_tokens', 'cached_tokens'):
+        if key in usage:
+            return total, _token_count(usage[key]), write
+    return total, None, write
 
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -490,7 +519,6 @@ def _http_call(
     max_tokens: int = 64,
     temperature: float | None = 0.0,
     reasoning_effort: str | None = None,
-    cache_system: bool = False,
     timeout: float = 25.0,
     deadline: float | None = None,
     replay_transient: bool = True,
@@ -517,14 +545,7 @@ def _http_call(
         if temperature is not None:
             body['temperature'] = temperature
         if system:
-            if cache_system:
-                body['system'] = [{
-                    'type': 'text',
-                    'text': system,
-                    'cache_control': {'type': 'ephemeral'},
-                }]
-            else:
-                body['system'] = system
+            body['system'] = system
         if reasoning_effort == 'high':
             body['thinking'] = {'type': 'enabled', 'budget_tokens': 1024}
             body['max_tokens'] = max(max_tokens, 2048)
@@ -560,7 +581,7 @@ def _http_call(
         else:
             body["tools"] = [dict(type="function",function=t) for t in tools]
     data = json.dumps(body, ensure_ascii=False).encode('utf-8')
-    raw = ''
+    raw = '' 
     elapsed_ms = 0.0
     resp_headers: dict[str, str] = {}
     max_attempts = 1 if single_attempt else 3
@@ -602,14 +623,14 @@ def _http_call(
                     compat_adapted = True
                     data = json.dumps(body, ensure_ascii=False).encode('utf-8')
                     continue
-            if replay_transient and not cache_system and exc.code in (429, 502, 503, 504) and attempt < max_attempts - 1:
+            if replay_transient and exc.code in (429, 502, 503, 504) and attempt < max_attempts - 1:
                 time.sleep(0.6 * (attempt + 1))
                 continue
             raise RuntimeError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}') from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             if (deadline is not None and time.monotonic() >= deadline) or isinstance(getattr(exc, 'reason', exc), TimeoutError):
                 raise TimeoutError('探针请求超时') from None
-            if replay_transient and not cache_system and attempt < max_attempts - 1:
+            if replay_transient and attempt < max_attempts - 1:
                 time.sleep(0.5 * (attempt + 1))
                 continue
             raise ProbeTransportError('网络连接中断') from None
@@ -624,10 +645,10 @@ def _http_call(
     usage = parsed.get('usage') or {}
     if not isinstance(usage, dict):
         usage = {}
-    prompt_tokens, cache_read, cache_write = CE.meter(usage, protocol)
+    prompt_tokens, cache_read, cache_write = _meter_usage(usage, protocol)
     limit_field = next(k for k in ('max_output_tokens','max_completion_tokens','max_tokens') if k in body)
-    reported_output = CE.count(usage.get('output_tokens') if protocol != 'openai'
-                               else usage.get('completion_tokens', usage.get('output_tokens')))
+    reported_output = _token_count(usage.get('output_tokens') if protocol != 'openai'
+                                   else usage.get('completion_tokens', usage.get('output_tokens')))
     truncated = False
     if protocol == 'responses':
         status = parsed.get('status')
@@ -643,7 +664,7 @@ def _http_call(
         if not parsed.get('output') and isinstance(parsed.get('output_text'), str):
             text = parsed['output_text'].strip()
         details = usage.get('output_tokens_details')
-        reasoning_tokens = CE.count(details.get('reasoning_tokens')) if isinstance(details, dict) else None
+        reasoning_tokens = _token_count(details.get('reasoning_tokens')) if isinstance(details, dict) else None
         reasoning_text = ''
         completion_tokens = reported_output or 0
     elif protocol == 'anthropic':
@@ -657,7 +678,7 @@ def _http_call(
         text = '\n'.join(text_parts).strip()
         reasoning_text = '\n'.join(thinking_parts).strip()
         completion_tokens = reported_output or 0
-        reasoning_tokens = CE.count(usage.get('thinking_tokens'))
+        reasoning_tokens = _token_count(usage.get('thinking_tokens'))
     else:
         choices = _parts(parsed.get('choices'))
         truncated = bool(choices and isinstance(choices[0],dict) and choices[0].get('finish_reason') == 'length')
@@ -678,7 +699,7 @@ def _http_call(
         reasoning_text = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
         completion_tokens = reported_output or 0
         ct_details = usage.get('completion_tokens_details')
-        reasoning_tokens = CE.count(ct_details.get('reasoning_tokens')) if isinstance(ct_details,dict) else None
+        reasoning_tokens = _token_count(ct_details.get('reasoning_tokens')) if isinstance(ct_details,dict) else None
 
     calls = []
     if tools:
@@ -850,10 +871,10 @@ def _cli_call(
             if isinstance(usage, dict) and usage:
                 prompt_tokens = int(usage.get('input_tokens') or usage.get('prompt_tokens') or prompt_tokens)
                 completion_tokens = int(usage.get('output_tokens') or usage.get('completion_tokens') or completion_tokens)
-                measured = CE.count(usage.get('cache_read_input_tokens', usage.get('cached_input_tokens', usage.get('cached_tokens'))))
+                measured = _token_count(usage.get('cache_read_input_tokens', usage.get('cached_input_tokens', usage.get('cached_tokens'))))
                 if measured is not None:
                     cache_read = measured
-                reasoning_count = CE.count(usage.get('reasoning_tokens', usage.get('reasoning_output_tokens')))
+                reasoning_count = _token_count(usage.get('reasoning_tokens', usage.get('reasoning_output_tokens')))
                 if reasoning_count is not None:
                     reasoning_tokens = reasoning_count
         if collected_text:
@@ -888,7 +909,6 @@ def _simulate_call(
     prompt: str,
     seed: int,
     reasoning_effort: str | None = None,
-    cache_system: bool = False,
     call_idx: int = 0,
     tasks: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -930,11 +950,6 @@ def _simulate_call(
                 text = '[]'
 
     cache_read = None
-    if cache_system:
-        pt = 5030
-        cache_read = 4864 if prompt in ('Reply A2', 'Reply A3') and not swapped else 0
-        if scenario == 'cache_missing':
-            cache_read = None
     elapsed = (420.0 + rng.uniform(-35, 45)) if not degraded else (980.0 + rng.uniform(-60, 120))
     resp_model = (model if not swapped else ('gpt-4o-mini-relay' if 'gpt' in model.lower() else 'haiku-relay-3'))
     return {
@@ -972,12 +987,10 @@ def estimate_probe_eta(
     """Estimate probe step count, duration range, and estimated finish clock (HH:MM:SS)."""
     m = 'cli' if str(mode).lower() == 'cli' else 'http'
     s = str(suite).lower()
-    if s not in ('quick', 'full', 'cache') or (s == 'cache' and m != 'http'):
-        raise ValueError('缓存对照仅支持 HTTP；请选择有效套餐')
+    if s not in ('quick', 'full'):
+        raise ValueError('请选择有效套餐（quick 或 full）')
     eff_runs = max(1, min(3, int(runs or 1)))
-    base_steps = 0 if s == 'cache' else 3 * eff_runs + len(BT.NAMES)
-    if m == 'http' and s in ('cache', 'full'):
-        base_steps += len(CE.STAGES)
+    base_steps = 3 * eff_runs + len(BT.NAMES)
     if s == 'full':
         tok_samples = 18 if m == 'http' else 12
         total_steps = base_steps + tok_samples + 1 + (2 if m == 'http' or str(cli_agent).lower() == 'codex' else 0)
@@ -1001,8 +1014,6 @@ def estimate_probe_eta(
     eff_batches = serial_steps + (parallel_steps / workers if parallel_steps else 0.0)
     min_sec = max(2, int(round(eff_batches * per_min)))
     max_sec = max(min_sec + 3, int(round(eff_batches * per_max)))
-    if m == 'http' and s in ('cache','full'):
-        min_sec, max_sec = (4,120) if s == 'cache' else (min_sec, max_sec + 4*70)
     typical_sec = int(round((min_sec + max_sec) / 2.0))
     now = float(now_ts if now_ts is not None else time.time())
     finish_clock = time.strftime('%H:%M:%S', time.localtime(now + typical_sec))
@@ -1049,13 +1060,13 @@ def run_probe_suite(
     group_label = group_name(group_label, api_key) if mode == 'http' else ''
     declared_model, target_key = probe_target(mode, protocol, cli_agent, model, endpoint, group_label)
     baseline = baseline or {}
-    if (suite == 'cache' or baseline.get('key') != target_key or baseline.get('version') != BT.VERSION
+    if (baseline.get('key') != target_key or baseline.get('version') != BT.VERSION
             or baseline.get('suite') != suite):
         baseline = {}
     used_seed = int(seed) if seed is not None else baseline.get('seed')
     if used_seed is None:
         used_seed = random.SystemRandom().randrange(2**48)
-    tasks = {} if suite == 'cache' else BT.generate(used_seed)
+    tasks = BT.generate(used_seed)
 
     # Enforce offline safety contract: only real external network/CLI if allow_network=True
     # (loopback HTTP URLs are allowed in unit tests without hitting the internet).
@@ -1095,7 +1106,6 @@ def run_probe_suite(
         max_tokens: int = 64,
         temperature: float | None = 0.0,
         reasoning_effort: str | None = None,
-        cache_system: bool = False,
     ) -> dict[str, Any]:
         nonlocal call_counter
         with progress_lock:
@@ -1108,14 +1118,13 @@ def run_probe_suite(
                 prompt=prompt,
                 seed=used_seed,
                 reasoning_effort=reasoning_effort,
-                cache_system=cache_system,
                 call_idx=idx,
                 tasks=tasks,
             )
         elif mode == 'http':
             res = _http_call(
                 deadline=deadline, replay_transient=False,
-                timeout=70.0 if cache_system else 35.0,
+                timeout=35.0,
                 protocol=protocol,
                 endpoint=endpoint,
                 model=declared_model,
@@ -1125,7 +1134,6 @@ def run_probe_suite(
                 max_tokens=max_tokens,
                 temperature=temperature,
                 reasoning_effort=reasoning_effort,
-                cache_system=cache_system,
                 **({'session_id': opencode_session_id} if opencode_session_id else {}),
             )
         else:
@@ -1174,11 +1182,6 @@ def run_probe_suite(
             res['limitField'] = {'responses':'max_output_tokens','openai':'max_tokens','anthropic':'max_tokens'}[protocol]
             res['outputLimit'] = kwargs.get('max_tokens',64)
             res['reportedOutput'] = res.get('completionTokens')
-            if simulate_scenario == 'cache_control' and kwargs.get('cache_system'):
-                res.update(cacheReadTokens=5027 if prompt != 'Reply B1' else 0,cacheWriteTokens=0)
-            if simulate_scenario == 'cache_interrupt' and prompt == 'Reply B1':
-                res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='network')
-                stage += ' · 网络中断'
             if simulate_scenario == 'budget_over' and kwargs.get('reasoning_effort') == 'high':
                 res.update(reportedOutput=2184, completionTokens=2184)
         if mode == 'http' and res.get('failure'):
@@ -1196,7 +1199,7 @@ def run_probe_suite(
 
     started_at = time.strftime('%Y-%m-%d %H:%M:%S')
     t_start = time.perf_counter()
-    deadline = time.monotonic() + 120 if suite in ('quick', 'cache') else None
+    deadline = time.monotonic() + 120 if suite == 'quick' else None
     timeouts = 0
     failures, checks = [], []
     probes_out: list[dict[str, Any]] = []
@@ -1226,18 +1229,11 @@ def run_probe_suite(
         if res.get('safetyBuffering'):
             safety_flags.append(str(res['safetyBuffering']))
 
-    cache = None
-    if mode == 'http' and suite in ('cache', 'full'):
-        cache = CE.run(invoke, track)
-        probes_out.append(dict(key='prompt_cache', name='前缀缓存对照',
-                               status='pass' if cache['state'] == 'observed' else 'info',
-                               score=None, metric=cache['label'],
-                               detail='仅反映本轮 usage。未命中不代表服务不支持缓存。'))
     primary_vec = []
     cap_score = None
     item_results = {}
     # ---- Probe 1: Tokenizer Footprint & Multi-run Route Consistency (MeterPrint) ----
-    if suite != 'cache' and not stopped.is_set():
+    if not stopped.is_set():
         tok_vectors: list[list[int]] = []
         any_tok_estimated = False
         for _ in range(runs):
@@ -1392,9 +1388,7 @@ def run_probe_suite(
 
     # Legacy numeric field is now an alias of the capability score only, never an average.
     overall_score = cap_score
-    if suite == 'cache':
-        authenticity, verdict_label = 'unassessed', cache['label']
-    elif failures:
+    if failures:
         authenticity, verdict_label = 'watch', '采样不完整，未完成项不计错'
     elif unique_resp_models and not model_consistent:
         authenticity, verdict_label = 'mismatch', '响应标识不同，需核对别名'
@@ -1439,14 +1433,12 @@ def run_probe_suite(
         'responseModels': unique_resp_models,
         'systemFingerprints': list(dict.fromkeys(sys_fps)),
         'safetyBuffering': any(f.lower() == 'true' for f in safety_flags),
-        'fingerprintId': fingerprint_id if suite != 'cache' else None,
+        'fingerprintId': fingerprint_id,
         'tokenizerVector': primary_vec,
         'tokenDistribution': token_dist,
         'tokenCounts': dict(raw_counts),
         'distributionTest': distribution,
         'jsd': jsd_val,
-        'cacheVerified': True if cache and cache['state'] == 'observed' else None,
-        'cacheExperiment': cache,
         'items': item_results,
         'version': BT.VERSION,
         'identityLabel': ('标识相同' if model_consistent else '标识不同') if unique_resp_models else '未上报',
@@ -1458,7 +1450,7 @@ def run_probe_suite(
         'ttftMs': None,
         'tps': avg_tps,
         'seed': used_seed,
-        'runs': 0 if suite == 'cache' else runs,
+        'runs': runs,
         'probes': probes_out,
         'baselineDiff': baseline_diff,
     }

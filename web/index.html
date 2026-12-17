@@ -485,16 +485,43 @@
               <div class="fp-card-head">
                 <div class="fp-head-left">
                   <h2 id="fp-l1-heading" class="card-title">L1 模型身份归因与主动微探针</h2>
-                  <span id="fp-bank-badge" class="fp-badge" data-tone="accent">83 旗舰 (含 ds1214) + 161 历史 + 280 分词</span>
+                  <div id="fp-group-bar" class="fp-group-bar" aria-label="分组与模型管理">
+                    <select id="fp-group-select" class="fp-select fp-group-select" aria-label="选择分组"></select>
+                    <select id="fp-group-model-select" class="fp-select fp-group-select" aria-label="选择分组下模型"></select>
+                    <button type="button" id="fp-group-add-btn" class="fp-mini-btn">+ 新增分组</button>
+                    <button type="button" id="fp-model-add-btn" class="fp-mini-btn">+ 新增模型</button>
+                    <button type="button" id="fp-group-toggle-btn" aria-controls="fp-group-drawer" aria-expanded="false" class="fp-mini-btn">分组快照</button>
+                  </div>
                 </div>
                 <div class="fp-head-controls">
                   <div class="fp-seg-bar" role="tablist" aria-label="L1 工作台模式">
                     <button type="button" id="fp-tab-identify" aria-controls="fp-pane-identify" class="fp-seg-btn" role="tab" aria-selected="true">模型身份盲测</button>
-                    <button type="button" id="fp-tab-probe" aria-controls="fp-pane-probe" class="fp-seg-btn" role="tab" aria-selected="false">能力与缓存</button>
+                    <button type="button" id="fp-tab-probe" aria-controls="fp-pane-probe" class="fp-seg-btn" role="tab" aria-selected="false">能力探针</button>
                     <button type="button" id="fp-tab-desktop-tools" aria-controls="fp-pane-desktop-tools" class="fp-seg-btn" role="tab" aria-selected="false">桌面端代理与 MCP</button>
                   </div>
                   <button type="button" id="fp-bank-toggle-btn" aria-controls="fp-bank-drawer" aria-expanded="false" class="soft-btn">参考库</button>
                 </div>
+              </div>
+
+              <div id="fp-group-drawer" class="fp-bank-drawer hidden" aria-label="分组、模型与信道快照管理">
+                <div class="fp-bank-drawer-head">
+                  <div class="fp-head-left">
+                    <strong>渠道分组管理</strong>
+                    <span id="fp-group-channel-badge" class="fp-badge" data-tone="accent">opencode go</span>
+                  </div>
+                  <span class="muted-label">各渠道分组、模型与快照相互独立</span>
+                </div>
+                <div class="fp-group-create-grid">
+                  <div class="fp-paste-row">
+                    <input id="fp-new-group-input" class="fp-input" type="text" placeholder="输入新分组名称（如 D1 中转 / 官方直连）" aria-label="新分组名称" autocomplete="off">
+                    <button type="button" id="fp-new-group-submit" class="soft-btn primary">创建分组</button>
+                  </div>
+                  <div class="fp-paste-row">
+                    <input id="fp-new-model-input" class="fp-input" type="text" placeholder="在当前分组下新增模型（如 deepseek-v4.1-flash-1214）" aria-label="分组下新模型名称" autocomplete="off">
+                    <button type="button" id="fp-new-model-submit" class="soft-btn">新增模型</button>
+                  </div>
+                </div>
+                <div id="fp-group-list" class="fp-group-list"></div>
               </div>
 
               <div id="fp-bank-drawer" class="fp-bank-drawer hidden" aria-label="内置与本机自收录指纹参考库">
@@ -539,7 +566,7 @@
                     <label>验证范围</label>
                     <div class="fp-seg-bar" role="tablist" aria-label="验证范围">
                       <button type="button" class="fp-seg-btn" role="tab" aria-selected="true" id="fp-check-short">身份快检</button>
-                      <button type="button" class="fp-seg-btn" role="tab" aria-selected="false" id="fp-check-six">六项联检</button>
+                      <button type="button" class="fp-seg-btn" role="tab" aria-selected="false" id="fp-check-six">五项联检</button>
                     </div>
                   </div>
                   <div id="fp-id-profile-field" class="fp-field hidden">
@@ -691,10 +718,8 @@
                     <div class="fp-seg-bar" role="tablist" aria-label="探针套餐">
                       <button type="button" id="fp-suite-quick" class="fp-seg-btn" role="tab" aria-selected="true">快速筛查</button>
                       <button type="button" id="fp-suite-full" class="fp-seg-btn" role="tab" aria-selected="false">完整检测</button>
-                      <button type="button" id="fp-suite-cache" class="fp-seg-btn" role="tab" aria-selected="false">缓存对照</button>
                     </div>
                   </div>
-                  <div id="fp-cache-hint" class="fp-probe-item-detail"></div>
                   <div id="fp-http-fields">
                     <div class="fp-field-row">
                       <div class="fp-field">
@@ -735,12 +760,9 @@
                   <div id="fp-demo-sim-wrap" class="fp-field">
                     <label for="fp-sim-select">离线演示场景<span class="fp-label-note">（Demo 模式不联网）</span></label>
                     <select id="fp-sim-select" class="fp-select">
-                      <option value="verified">正常样本 · 前缀复用</option>
-                      <option value="relay_swap">标识变化 · 缓存读取为零</option>
+                      <option value="verified">正常样本 · 能力与标识一致</option>
+                      <option value="relay_swap">标识变化 · 响应模型漂移</option>
                       <option value="degraded">同标识 · 部分题目错误</option>
-                      <option value="cache_missing">未返回缓存计量</option>
-                      <option value="cache_control">新前缀高读取</option>
-                      <option value="cache_interrupt">第三步连接中断</option>
                       <option value="budget_over">完整检测 · 输出计量超限</option>
                     </select>
                   </div>

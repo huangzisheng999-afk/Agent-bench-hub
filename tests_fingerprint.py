@@ -176,7 +176,7 @@ def test_l1_http_probe_against_real_local_loopback_mock_server():
         assert res['simulated'] is False
         assert res['authenticity'] == 'unassessed'
         assert res['overallScore'] >= 90
-        assert res['cacheVerified'] is True
+        assert 'cacheVerified' not in res and 'cacheExperiment' not in res
         assert res['tokenizerVector'] == [24, 38, 31]
         assert secret not in json.dumps(res)
         assert any(secret in a for a in seen_auth)
@@ -1734,3 +1734,194 @@ def test_last_call_cache_and_average_cache_propagation(tmp_path):
     assert abs(row['cacheHitRate'] - 0.1) < 1e-4
     assert abs(row['lastCacheHitRate'] - 0.1) < 1e-4
     assert abs(row['avgCacheHitRate'] - (11000 / 30000)) < 1e-4
+
+
+def test_group_model_snapshots_and_direct_probe_comparison(tmp_path, monkeypatch):
+    """Creating groups & models, saving channel snapshots under a specific group/model, and direct Capability Probe comparison."""
+    monkeypatch.setenv('AGENT_BENCH_HOME', str(tmp_path / 'bench-home'))
+    state = BenchBackendState(
+        use_live_host=False,
+        auto_weather=False,
+        allow_geo_sync=False,
+        is_capture=True,
+    )
+    api = create_app(state)
+    headers = {'X-Bench-Fingerprint': '1'}
+    try:
+        with TestClient(api) as client:
+            # Guard enforced
+            assert client.post('/api/fingerprint/groups', json={'name': 'G1'}).status_code == 403
+
+            # Create a group and a model under that group
+            rg = client.post('/api/fingerprint/groups', headers=headers, json={'name': 'D1 生产组'})
+            assert rg.status_code == 200
+            gid = rg.json()['group']['id']
+
+            rm = client.post(f'/api/fingerprint/groups/{gid}/models', headers=headers, json={'name': 'deepseek-v4.1-flash-1214'})
+            assert rm.status_code == 200
+            mid = rm.json()['model']['id']
+
+            # Duplicate group / model rejected
+            assert client.post('/api/fingerprint/groups', headers=headers, json={'name': 'D1 生产组'}).status_code == 422
+            assert client.post(f'/api/fingerprint/groups/{gid}/models', headers=headers, json={'name': 'deepseek-v4.1-flash-1214'}).status_code == 422
+
+            # Run 5-check blind identification under that group/model and pin snapshot
+            ri = client.post('/api/fingerprint/identify', headers=headers, json={
+                'mode': 'http',
+                'engine': 'dubias',
+                'sixChecks': True,
+                'groupId': gid,
+                'groupModelId': mid,
+                'model': 'deepseek-v4.1-flash-1214',
+                'simScenario': 'ds1214_match',
+            })
+            assert ri.status_code == 200
+            run_id = ri.json()['run']['id']
+            assert ri.json()['run']['groupName'] == 'D1 生产组'
+            assert ri.json()['run']['groupModelName'] == 'deepseek-v4.1-flash-1214'
+
+            rs = client.post('/api/fingerprint/ident-snapshot', headers=headers, json={
+                'runId': run_id,
+                'groupId': gid,
+                'groupModelId': mid,
+            })
+            assert rs.status_code == 200
+            snap = rs.json()['snapshot']
+            assert snap['groupId'] == gid and snap['groupModelId'] == mid
+            groups_after = rs.json()['overview']['identification']['groups']
+            grp_obj = next(g for g in groups_after if g['id'] == gid)
+            mdl_obj = next(m for m in grp_obj['models'] if m['id'] == mid)
+            assert mdl_obj['snapshot']['runId'] == run_id
+
+            # First Capability Probe run under (gid, mid) immediately compares against the pinned snapshot!
+            rp_ok = client.post('/api/fingerprint/probe', headers=headers, json={
+                'mode': 'http',
+                'suite': 'quick',
+                'groupId': gid,
+                'groupModelId': mid,
+                'model': 'deepseek-v4.1-flash-1214',
+                'simulateScenario': 'verified',
+            })
+            assert rp_ok.status_code == 200
+            probe_ok = rp_ok.json()['run']
+            assert probe_ok['seed'] == snap['taskSeed']
+            cmp_ok = probe_ok['snapshotCompare']
+            assert cmp_ok is not None
+            assert cmp_ok['groupId'] == gid and cmp_ok['modelId'] == mid
+            assert cmp_ok['status'] == 'ok'
+            assert cmp_ok['taskPaired']['pairs'] == 4 and cmp_ok['taskPaired']['lost'] == 0
+
+            # Second probe simulating relay swap immediately detects mismatch against the group/model snapshot!
+            rp_swap = client.post('/api/fingerprint/probe', headers=headers, json={
+                'mode': 'http',
+                'suite': 'quick',
+                'groupId': gid,
+                'groupModelId': mid,
+                'model': 'deepseek-v4.1-flash-1214',
+                'simulateScenario': 'relay_swap',
+            })
+            assert rp_swap.status_code == 200
+            cmp_swap = rp_swap.json()['run']['snapshotCompare']
+            assert cmp_swap['status'] == 'alert'
+            assert cmp_swap['modelMatched'] is False
+
+            # Delete model and group cleanly
+            assert client.delete(f'/api/fingerprint/groups/{gid}/models/{mid}', headers=headers).status_code == 200
+            assert client.delete(f'/api/fingerprint/groups/{gid}', headers=headers).status_code == 200
+    finally:
+        state.stop()
+
+
+def test_groups_are_channel_independent(tmp_path, monkeypatch):
+    """Groups, models, and snapshots are isolated per channel (provider / CLI / desktop), not shared globally."""
+    monkeypatch.setenv('AGENT_BENCH_HOME', str(tmp_path / 'bench-home'))
+    state = BenchBackendState(
+        use_live_host=False,
+        auto_weather=False,
+        allow_geo_sync=False,
+        is_capture=True,
+    )
+    api = create_app(state)
+    headers = {'X-Bench-Fingerprint': '1'}
+    try:
+        with TestClient(api) as client:
+            # Same group name "官方订阅" is allowed across different channels, rejected only within the same channel
+            r_go = client.post('/api/fingerprint/groups', headers=headers, json={'name': '官方订阅', 'channel': 'http:go'})
+            r_d1 = client.post('/api/fingerprint/groups', headers=headers, json={'name': '官方订阅', 'channel': 'http:d1'})
+            r_cli = client.post('/api/fingerprint/groups', headers=headers, json={'name': '官方订阅', 'channel': 'cli:codex'})
+            assert r_go.status_code == 200 and r_d1.status_code == 200 and r_cli.status_code == 200
+            assert client.post('/api/fingerprint/groups', headers=headers, json={'name': '官方订阅', 'channel': 'http:d1'}).status_code == 422
+
+            gid_go = r_go.json()['group']['id']
+            gid_d1 = r_d1.json()['group']['id']
+            gid_cli = r_cli.json()['group']['id']
+            assert r_go.json()['group']['channel'] == 'http:go'
+            assert r_d1.json()['group']['channel'] == 'http:d1'
+            assert r_cli.json()['group']['channel'] == 'cli:codex'
+
+            # Filtering GET /api/fingerprint/groups by channel returns only that channel's groups
+            d1_groups = client.get('/api/fingerprint/groups?channel=http:d1').json()['groups']
+            assert [g['id'] for g in d1_groups] == [gid_d1]
+            cli_groups = client.get('/api/fingerprint/groups?channel=cli:codex').json()['groups']
+            assert [g['id'] for g in cli_groups] == [gid_cli]
+
+            # Add model under http:go group and pin snapshot
+            rm_go = client.post(f'/api/fingerprint/groups/{gid_go}/models', headers=headers, json={'name': 'gpt-6.3-astra'})
+            assert rm_go.status_code == 200
+            mid_go = rm_go.json()['model']['id']
+
+            ri_go = client.post('/api/fingerprint/identify', headers=headers, json={
+                'mode': 'http',
+                'provider': 'go',
+                'engine': 'dubias',
+                'groupId': gid_go,
+                'groupModelId': mid_go,
+                'model': 'gpt-6.3-astra',
+                'simScenario': 'gpt63_match',
+            })
+            assert ri_go.status_code == 200
+            run_go = ri_go.json()['run']
+            assert run_go['groupId'] == gid_go and run_go['groupChannel'] == 'http:go'
+
+            # Cross-channel snapshot pinning into another channel's group is rejected
+            r_cross_snap = client.post('/api/fingerprint/ident-snapshot', headers=headers, json={
+                'runId': run_go['id'],
+                'channel': 'http:d1',
+                'groupId': gid_go,
+                'groupModelId': mid_go,
+            })
+            assert r_cross_snap.status_code == 404
+
+            # Pinning under matching channel http:go succeeds
+            rs_go = client.post('/api/fingerprint/ident-snapshot', headers=headers, json={
+                'runId': run_go['id'],
+                'channel': 'http:go',
+                'groupId': gid_go,
+                'groupModelId': mid_go,
+            })
+            assert rs_go.status_code == 200
+
+            # Running a probe on provider='d1' does NOT attach or compare against http:go's group
+            rp_d1 = client.post('/api/fingerprint/probe', headers=headers, json={
+                'mode': 'http',
+                'provider': 'd1',
+                'suite': 'quick',
+                'groupId': gid_go,
+                'groupModelId': mid_go,
+                'model': 'gpt-6.3-astra',
+                'simulateScenario': 'verified',
+            })
+            assert rp_d1.status_code == 200
+            assert 'groupId' not in rp_d1.json()['run']
+            assert 'snapshotCompare' not in rp_d1.json()['run']
+
+            # Legacy group JSON without 'channel' migrates to http:go on reload
+            legacy_path = state.model_identifier.groups_store_path
+            legacy_data = json.loads(legacy_path.read_text(encoding='utf-8'))
+            legacy_data['groups'].append({'id': 'grp-legacy', 'name': '旧版分组', 'models': []})
+            legacy_path.write_text(json.dumps(legacy_data, ensure_ascii=False), encoding='utf-8')
+            state.model_identifier._load_state()
+            migrated = next(g for g in state.model_identifier.list_groups('http:go') if g['id'] == 'grp-legacy')
+            assert migrated['channel'] == 'http:go'
+    finally:
+        state.stop()

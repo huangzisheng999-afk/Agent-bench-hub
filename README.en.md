@@ -2,28 +2,61 @@
 
 A local, Chinese-language dashboard for coding agents and a workbench for comparing model behavior across APIs. Monitor generation speed, context, cache and tools; replay synthetic sessions or run probes against an endpoint you choose.
 
-[中文说明](README.md) · [Privacy and reporting](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[中文 / Bilingual README](README.md) · [Privacy and reporting](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Discord](https://discord.gg/BXmZNY89D) · QQ Group `191095524`
 
 ![Monitor with synthetic data](docs/monitor.png)
+
+## Community
+
+- **QQ Group**: `191095524`
+- **Discord**: <https://discord.gg/BXmZNY89D>
+- **Issues & PRs**: Please read [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before posting (never upload API keys, private session logs, or local databases).
 
 ## Quick start
 
 Windows 10/11 x64, Python 3.14. Run from the repository root:
 
 ```powershell
+git clone https://github.com/huangzisheng999-afk/Agent-bench-hub.git
+cd Agent-bench-hub
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -X utf8 run_demo.py --browser
 ```
 
-The default is a local demo using synthetic sessions and bundled reference samples. No API keys are required. Stop the server with Ctrl+C. For a native window run `.\host\build.ps1` and then `start-demo.cmd`. The build uses the Windows .NET Framework compiler and a hash-checked WebView2 SDK from NuGet. The WebView2 runtime must be available.
+The default is a local demo using synthetic sessions and bundled reference samples. No API keys are required. Open **模型指纹 → 模型身份盲测 → 五项联检** (5-check verification) to inspect evidence. Stop the server with Ctrl+C. For a native window run `.\host\build.ps1` and then `start-demo.cmd`. The build uses the Windows .NET Framework compiler and a hash-checked WebView2 SDK from NuGet. The WebView2 runtime must be available. Pass `--smoke` to verify backend health only.
 
 ## Live use
 
-Only pass `--live` on a trusted machine: this enables inspection of local agent configuration and logs. Choose **模型指纹** (fingerprints), select a provider in the upper-left card, and edit its base URL and key in the HTTP form. OpenCode Go, its separate Messages endpoint, D1 API and Custom each have their own profile. Review the destination before sending a request. **拉取模型** fetches the model list. Probes can cost money.
+Only pass `--live` on a trusted machine: this enables inspection of local agent configuration and logs:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 run_demo.py --live
+```
+
+1. Choose **模型指纹** (fingerprints), select a provider in the upper-left card (**OpenCode Go**, **D1 API**, or **自定义配置**), and edit its base URL and key in the HTTP form under **模型身份盲测** or **能力探针** (Capability Probe).
+2. OpenCode Go, its separate Messages endpoint, D1 API, and Custom each have their own isolated profile. You can also create channel-isolated **groups & models** and pin channel snapshots to compare subsequent probes directly.
+3. Review the destination before sending a request. **拉取模型** fetches the model list. Probes and 5-check verification can cost money.
+
+![Isolated API profile settings in offline mode](docs/providers.png)
+
+| Profile | Default Base URL |
+| --- | --- |
+| OpenCode Go · Chat / Responses | `https://opencode.ai/zen/go/v1` |
+| OpenCode Go · Messages | `https://opencode.ai/inference/go/anthropic/v1` |
+| D1 API | `https://d1api.xin/v1` |
+| Custom | Empty (e.g. `http://127.0.0.1:11434/v1`) |
 
 Keys are temporary unless you select **保存到本机** (Windows Credential Manager). Editing an address clears the key. **恢复默认** deletes that profile's stored configuration. See [data handling](SECURITY.md) before sharing a report.
 
-Behavioral matches are evidence, not proof of a model's identity. A proxy or a changed sampling policy can change the result. Support and metrics vary by local client version.
+## Capabilities
 
-MIT for original code. See the [reference data notices](app/data/THIRD_PARTY_NOTICES.md) for exceptions.
+- **Live Monitor**: Switch across Codex, Claude CLI, Qoder, OpenCode, and other local sources to inspect generation speed, context usage, cache, tool calls, and anomalies.
+- **Model Fingerprints & Group Snapshots**: Behavioral identification (Dubias / Pamela), 5-check verification, capability probes, and channel-isolated group/model snapshot comparison. Verify exported reports with `python verify_report.py report.json`. Behavioral matches are evidence, not proof of a model's identity.
+- **Local Integration**: Manual CLI probes, desktop log harvesting, optional loopback proxy, standalone MCP tools, and read-only Superagent collaboration (`--live --superagent-config <path>`).
+
+## Development & License
+
+FastAPI + WebSocket backend with vanilla JS/CSS frontend (no frontend build step). See [CONTRIBUTING.md](CONTRIBUTING.md) for the code map, optional environment variables, and test commands.
+
+MIT for original code. See [THIRD_PARTY_NOTICES.md](app/data/THIRD_PARTY_NOTICES.md) for bundled PAMELA, Dubias, and KBF reference data licenses, and [Microsoft WebView2 NuGet](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3179.45) for WebView2 terms.

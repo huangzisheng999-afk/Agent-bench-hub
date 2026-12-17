@@ -103,7 +103,7 @@ class PassiveFingerprintEngine:
         with self._lock:
             target = next((r for r in self._l1_runs if r.get('id') == run_id), None)
             if (not target or target.get('transportFailures') or target.get('timeoutCount')
-                    or target.get('budgetAudit', {}).get('over') or target.get('suite') == 'cache'
+                    or target.get('budgetAudit', {}).get('over')
                     or not target.get('items') or None in target['items'].values()):
                 return None
             key = str(target.get('targetKey') or 'default')

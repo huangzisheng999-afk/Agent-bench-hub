@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent/'app'))
 import probe_runner as pb
-import cache_experiment as ce
 from model_fingerprint import PassiveFingerprintEngine
 
 ENDPOINT = 'http://127.0.0.1:1/v1'
@@ -58,24 +57,6 @@ def test_payload_url_and_text(monkeypatch):
     assert r['reasoningTokens']==9 and r['limitField']=='max_output_tokens'
 
 
-@pytest.mark.parametrize('reads,state',[
-    ([4149,0,0,0],'control_high'),([0,4149,4149,4149],'control_high'),
-    ([0,0,0,0],'zero'),([0,0,0,4149],'partial'),([0,4149,0,4149],'observed')])
-def test_replayed_shapes(monkeypatch,reads,state):
-    seen=[]
-    def fake(req,timeout):
-        body=json.loads(req.data)
-        seen.append(body['input'][0]['content'])
-        return Reply(payload(read=reads[len(seen)-1]))
-    monkeypatch.setattr(pb.urllib.request,'urlopen',fake)
-    r=pb.run_probe_suite(mode='http',suite='cache',protocol='responses',endpoint=ENDPOINT,model='sample')
-    assert seen[0]==seen[1]==seen[3] and seen[0][-400:]!=seen[2][-400:]
-    assert len(seen[0])==len(seen[2])
-    assert r['cacheExperiment']['state']==state and r['budgetAudit']['checked']==4
-    assert bool(r['cacheVerified'])==(state=='observed')
-    assert seen[0] not in json.dumps(r)
-
-
 @pytest.mark.parametrize('failure', ['tls','timeout','http'])
 def test_do_not_replay_uncertain_post(monkeypatch,failure):
     calls=[]
@@ -85,14 +66,11 @@ def test_do_not_replay_uncertain_post(monkeypatch,failure):
             if failure=='tls':raise ssl.SSLEOFError()
             if failure=='http':raise urllib.error.HTTPError(req.full_url,504,'timeout',{},None)
             raise TimeoutError
-        return Reply(payload(read=4096 if len(calls)==2 else 0))
+        return Reply(payload())
     monkeypatch.setattr(pb.urllib.request,'urlopen',fake)
     r=pb.run_probe_suite(mode='http',suite='full',protocol='responses',endpoint=ENDPOINT,model='sample')
-    cache=r['cacheExperiment']
-    assert len(calls)==3 and r['completedSteps']==3 and cache['completed']==2
-    assert cache['quality']=='incomplete' and cache['rows'][3]['failure']=='skipped'
-    assert cache['rows'][1]['read']==4096 and cache['rows'][2]['read'] is None
-    assert r['transportFailures'] and r['capabilityScore'] is None and not r['cacheVerified']
+    assert len(calls)==3 and r['completedSteps']==3
+    assert r['transportFailures'] and r['capabilityScore'] is None and 'cacheVerified' not in r
 
 
 def test_cap_is_explicit_not_reasoning_sum(monkeypatch,tmp_path):
@@ -191,10 +169,7 @@ def test_api_contract_and_group_baselines(tmp_path,monkeypatch):
             assert client.post('/api/fingerprint/baseline',headers=headers,json={'runId':a['id']}).status_code==200
             assert run()['baselineDiff']['pairs']==4
             assert run(groupLabel='乙')['baselineDiff'] is None
-            case=run(suite='cache',simulateScenario='cache_control')
-            assert case['cacheExperiment']['state']=='control_high'
-            case=run(suite='cache',simulateScenario='cache_interrupt')
-            assert case['cacheExperiment']['completed']==2 and case['transportFailures']
+            assert client.post('/api/fingerprint/probe',headers=headers,json=dict(body,suite='cache')).status_code in (400,422)
             case=run(suite='full',simulateScenario='budget_over')
             assert case['budgetAudit']['over'][0]['reported']==2184
     finally:
@@ -202,22 +177,22 @@ def test_api_contract_and_group_baselines(tmp_path,monkeypatch):
 
 
 @pytest.mark.parametrize('bad', ['http','shape','timeout'])
-def test_stop_after_cache_keep_previous_metrics(monkeypatch, bad):
+def test_stop_after_failure_keep_previous_metrics(monkeypatch, bad):
     seen=[]
     def fake(req,timeout):
         seen.append(1)
-        if len(seen)==6:
+        if len(seen)==2:
             if bad=='http':
                 raise urllib.error.HTTPError(req.full_url,503,'busy',{},None)
             if bad=='timeout':
                 raise TimeoutError
             return Reply(dict(output=1))
-        return Reply(payload(read=4096 if len(seen) in (2,4) else 0))
+        return Reply(payload())
     monkeypatch.setattr(pb.urllib.request,'urlopen',fake)
     r=pb.run_probe_suite(mode='http',suite='full',protocol='responses',endpoint=ENDPOINT,model='sample')
-    assert len(seen)==6
-    assert r['cacheExperiment']['state']=='observed' and r['budgetAudit']['checked']==5
-    assert r['capabilityScore'] is None and r['notStarted']==r['totalSteps']-6
+    assert len(seen)==2
+    assert r['budgetAudit']['checked']==1
+    assert r['capabilityScore'] is None and r['notStarted']==r['totalSteps']-2
     assert len(r['transportFailures'])==1 and not r['tokenCounts']
 
 

@@ -1,4 +1,4 @@
-"""Six independent report dimensions. Observations are not identity certificates."""
+"""Five independent report dimensions. Observations are not identity certificates."""
 from __future__ import annotations
 
 from collections import Counter
@@ -13,12 +13,11 @@ import secrets
 import time
 
 import bench_tasks as BT
-import cache_experiment as CE
 import dubias_detector as DD
 import probe_runner as PB
 
-VERSION = 'ab-six-1'
-NAMES = ('模型家族','精确版本','混合路由','推理能力','工具调用','缓存')
+VERSION = 'ab-five-1'
+NAMES = ('模型家族','精确版本','混合路由','推理能力','工具调用')
 DATA = Path(__file__).resolve().parent / 'data'
 KBF = DATA / 'kbf-brief.json'
 DOMAINS = {'math':'数学','programming':'编程史','pop_culture':'文化',
@@ -354,7 +353,7 @@ def finish(owner, run):
                                        'calibration':owner.pamela.get('calibration')})
     run['scorerDigest']=digest([ref_hash(DATA.parent/name) for name in
          ('six_checks.py','model_identifier.py','dubias_detector.py','probe_runner.py',
-          'bench_tasks.py','cache_experiment.py')])
+          'bench_tasks.py')])
     run['tokenizerDigest']=digest(owner.tokenizer_raw) if tk.get('supported') else None
     run['setupDigest']=digest(dict(engine=run.get('engine'),schema=VERSION,
                                    tokenizer=run['tokenizerDigest'],scorer=run['scorerDigest'],
@@ -430,19 +429,10 @@ def finish(owner, run):
         graded=sum(x['passed'] is not None for x in items)
         passed=sum(x['passed'] is True for x in items)
         if not graded:
-            row('缺测' if items else '未测','未返回可判分结果' if items else 'HTTP 六项联检可采集')
+            row('缺测' if items else '未测','未返回可判分结果' if items else 'HTTP 五项联检可采集')
         else:
             row(f'{passed}/{graded} 通过',label+(f' · 缺 {len(items)-graded}' if len(items)>graded else ''),
                 'ok' if passed==len(items) else 'warn','实测' if not run['simulated'] else '模拟')
-    cache=audit.get('cache')
-    if not cache:
-        row('未测','HTTP 六项联检可采集')
-    else:
-        status=cache['state']
-        label={'observed':'复用可见','zero':'未见读取','partial':'部分复用','missing':'缺少计量',
-               'changed':'标识变化','interrupted':'对照中断','timeout':'对照超时'}.get(status,'待核对')
-        row(label,cache['label'],'ok' if status=='observed' else 'muted' if status=='missing' else 'warn',
-            ('模拟' if run['simulated'] else '实测') if status in ('observed','zero','partial') else '有限')
     run['checks']=rows
     seal(run)
 
@@ -496,7 +486,60 @@ def paired_source(owner,source_id,sim,protocol,model):
 
 def request_limit(model,include):
     ref=find_reference(model)
-    return 24+(11 if include else 0)+(sum(bool(items) for items in ref['groups'].values()) if ref else 0)
+    return 20+(11 if include else 0)+(sum(bool(items) for items in ref['groups'].values()) if ref else 0)
+
+
+def _extract_http_error(exc: Exception, api_key: str) -> tuple[int | None, str]:
+    """Parse HTTP status and a redacted summary without retaining secrets."""
+    match = re.match(r'HTTP ([0-9]{3}):\s*(.*)', str(exc), re.DOTALL)
+    if not match:
+        return None, ''
+    status_code = int(match.group(1))
+    raw_msg = match.group(2).strip()
+    detail = raw_msg
+    try:
+        parsed = json.loads(raw_msg)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        err_obj = parsed.get('error')
+        if isinstance(err_obj, dict) and err_obj.get('message'):
+            detail = str(err_obj['message'])
+        elif parsed.get('message'):
+            detail = str(parsed['message'])
+        elif parsed.get('detail'):
+            detail = str(parsed['detail'])
+    clean = PB._redact(' '.join(str(detail).split()), api_key)[:120].strip()
+    if clean == '***REDACTED***':
+        clean = ''
+    return status_code, clean
+
+
+def _batch_zero_failure_message(
+    observations: list[dict[str, Any]],
+    details: list[tuple[int | None, str]],
+) -> str:
+    """Build an accurate early-stop reason for batch-0 failures."""
+    codes = [c for c, _ in details if c is not None]
+    if codes:
+        code = codes[0]
+        note = next((msg for c, msg in details if c == code and msg), '')
+        suffix = f'（{note}）' if note else ''
+        if code in (401, 403):
+            return f'首批请求均被拒绝（HTTP {code}）{suffix}，请检查密钥权限或账户余额，未继续联检。'
+        if code == 429:
+            return f'首批请求均触发限流（HTTP 429）{suffix}，请稍后重试，未继续联检。'
+        if code in (400, 404, 422):
+            return f'首批请求均失败（HTTP {code}）{suffix}，请核对模型名、协议或端点，未继续联检。'
+        return f'首批请求均失败（HTTP {code}）{suffix}，上游服务异常，未继续联检。'
+    statuses = {x.get('status') for x in observations}
+    if statuses == {'timeout'}:
+        return '首批请求均超时（>55s），上游响应过慢，未继续联检。'
+    if 'timeout' in statuses and statuses <= {'timeout', 'transport', 'http'}:
+        return '首批请求均失败（含超时与网络中断），未继续联检。'
+    if statuses == {'truncated'}:
+        return '首批请求输出均被截断，未获得完整数列，未继续联检。'
+    return '首批请求均失败（网络连接中断），请核对端点或网络环境，未继续联检。'
 
 
 def six(owner,p,allow_network,progress,cancel):
@@ -524,6 +567,7 @@ def six(owner,p,allow_network,progress,cancel):
     api_key=str(p.get('apiKey') or '')
     lock=threading.Lock()
     observations=[]
+    error_details=[]
     fp_groups={}
     session=PB._new_opencode_session_id() if not sim and PB._is_opencode_url(endpoint) else None
     closed=False
@@ -540,6 +584,7 @@ def six(owner,p,allow_network,progress,cancel):
                 return dict(failure='skipped')
             entry={'index':len(observations)+1,'stage':tag}
             observations.append(entry)
+        http_err: tuple[int | None, str] = (None, '')
         try:
             if sim:
                 resp=dict(fixture or {},responseModel=model)
@@ -549,15 +594,17 @@ def six(owner,p,allow_network,progress,cancel):
         except TimeoutError:
             resp=dict(failure='timeout',timedOut=True)
         except Exception as exc:
-            # Never retain upstream error bodies or credentials.
-            resp=dict(failure='transport')
-            code=re.match(r'HTTP ([0-9]{3}):',str(exc))
-            if code:
-                entry['httpStatus']=int(code[1])
-                if entry['httpStatus'] in (401,403,429):
-                    closed=True
+            # Never retain upstream error bodies or credentials in stored observations.
+            http_err = _extract_http_error(exc, api_key)
+            resp = dict(failure='http' if http_err[0] is not None else 'transport')
+            if http_err[0] is not None:
+                entry['httpStatus'] = http_err[0]
+                if http_err[0] in (401, 403, 429):
+                    closed = True
         check()
         with lock:
+            if http_err[0] is not None:
+                error_details.append(http_err)
             entry.update(status=resp.get('failure') or ('truncated' if resp.get('truncated') else 'ok'),
                          responseModel=PB._redact(str(resp.get('responseModel') or ''),api_key)[:125],
                          attempts=0 if sim else 1,elapsedMs=resp.get('elapsedMs'))
@@ -581,8 +628,10 @@ def six(owner,p,allow_network,progress,cancel):
         with ThreadPoolExecutor(max_workers=3) as ex:
             outputs=list(ex.map(number,enumerate(cases)))
         batches.append(owner.dubias.analyze_outputs(outputs,allow_partial=True))
-        if no==0 and not batches[0]['used_outputs'] and all(x['status']=='transport' for x in observations):
-            raise ValueError('首批请求均失败，请核对协议和端点，未继续联检。')
+        if no == 0 and not batches[0]['used_outputs'] and observations and all(
+            x.get('status') in ('http', 'transport', 'timeout', 'truncated') for x in observations
+        ):
+            raise ValueError(_batch_zero_failure_message(observations, error_details))
 
     tok=stability(owner,call,model,scenario) if include else dict(supported=False,reason='本轮未启用词表复测')
     seed=previous['audit']['seed'] if previous else (314159 if sim else secrets.randbits(32))
@@ -599,11 +648,6 @@ def six(owner,p,allow_network,progress,cancel):
             tasks.append(dict(test=BT.NAMES[key],group=j+1,passed=passed))
     tools=tools_test(call,seed)
     kb=knowledge(call,model)
-    reads=iter([0,6020,0,0 if scenario=='ds1214_triple' else 6020])
-    def invoke(prompt,stage,**opts):
-        return call(stage,prompt=prompt,fixture=dict(promptTokens=6144,cacheReadTokens=next(reads),
-                    reportedOutput=2,elapsedMs=260),**opts)
-    cache=CE.run(invoke,lambda _:None)
     check()
     run=owner._build_dubias_result(analysis=batches[0],tok_report=tok,claimed_model=model,mode='http',
         target=endpoint or 'https://relay-demo.invalid/v1/chat/completions',
@@ -627,12 +671,12 @@ def six(owner,p,allow_network,progress,cancel):
     run['cells'].extend(dict(id='challenge-'+str(x['index']+1),language='num',
            valid=x['parsed_numbers'],requested=x['minimum_numbers'],
            mode='通过' if x['accepted'] else '不足',counts={}) for x in more)
-    run.update(profile='six',profileLabel='六项联检',protocol=protocol,samplesRequested=6,
+    run.update(profile='six',profileLabel='五项联检',protocol=protocol,samplesRequested=6,
                sampling=dict(numeric=[3,3],singleAttempt=True,deadlineSec=240,includeTokenizer=include,
-                             taskSeed=seed,mockTools=True,cacheOrder=[x[0] for x in CE.STAGES],
+                             taskSeed=seed,mockTools=True,
                              source='offline-replay-and-fixtures' if sim else 'http'),
                samplesValid=sum(b['used_outputs'] for b in batches),cellsRequested=6,
-               audit=dict(seed=seed,version=BT.VERSION,taskVersion=task_version(),tasks=tasks,tools=tools,cache=cache,
+               audit=dict(seed=seed,version=BT.VERSION,taskVersion=task_version(),tasks=tasks,tools=tools,
                           knowledge=kb,knowledgeDigest=ref_hash(KBF) if kb else None,
                           requests=len(observations),limit=limit,observations=public_observations(observations),
                           batches=ranked,batchTops=batch_tops,batchConflict=conflict,

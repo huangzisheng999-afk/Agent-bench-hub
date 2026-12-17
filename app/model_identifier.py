@@ -41,6 +41,7 @@ import uuid
 from typing import Any, Callable
 
 import dubias_detector as DD
+import bench_tasks as BT
 import six_checks as SC
 import probe_runner as PB
 
@@ -724,6 +725,7 @@ class ModelIdentifier:
         self.custom_bank_path = Path(custom_bank_path)
         self.runs_store_path = Path(runs_store_path)
         self.snapshots_store_path = Path(snapshots_store_path) if snapshots_store_path else self.runs_store_path.with_name('ident-snapshots.json')
+        self.groups_store_path = self.runs_store_path.with_name('fingerprint-groups.json')
         self.bank_updates_dir = Path(bank_updates_dir) if bank_updates_dir else self.runs_store_path.with_name('bank-updates')
         self._bundled_tokenizer_path = Path(tokenizer_path)
         self._lock = threading.RLock()
@@ -742,6 +744,7 @@ class ModelIdentifier:
         self.custom_models: dict[str, dict[str, Any]] = {}
         self.ident_runs: list[dict[str, Any]] = []
         self.ident_snapshots: dict[str, dict[str, Any]] = {}
+        self.groups: list[dict[str, Any]] = []
         self.bank_update_state: dict[str, Any] = {'active': None, 'previous': None}
         self._load_state()
 
@@ -767,6 +770,19 @@ class ModelIdentifier:
                     self.ident_snapshots = raw['snapshots']
             except (OSError, ValueError):
                 self.ident_snapshots = {}
+        if self.groups_store_path.is_file():
+            try:
+                raw = json.loads(self.groups_store_path.read_text(encoding='utf-8'))
+                if isinstance(raw, dict) and isinstance(raw.get('groups'), list):
+                    loaded = []
+                    for g in raw['groups']:
+                        if isinstance(g, dict):
+                            item = dict(g)
+                            item['channel'] = self.normalize_channel(item.get('channel'))
+                            loaded.append(item)
+                    self.groups = loaded
+            except (OSError, ValueError):
+                self.groups = []
         upd_state_path = self.bank_updates_dir / 'state.json'
         if upd_state_path.is_file():
             try:
@@ -826,6 +842,312 @@ class ModelIdentifier:
             tmp.replace(self.snapshots_store_path)
         except OSError:
             pass
+
+    def _save_groups(self) -> None:
+        try:
+            self.groups_store_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                'schemaVersion': 1,
+                'updatedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'groups': self.groups,
+            }
+            tmp = self.groups_store_path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+            tmp.replace(self.groups_store_path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _clean_label(raw: Any, label: str, max_len: int) -> str:
+        clean = re.sub(r'[\r\n\t]+', ' ', str(raw or '')).strip()
+        if not clean:
+            raise ValueError(f'请输入{label}')
+        if len(clean) > max_len:
+            raise ValueError(f'{label}长度不能超过 {max_len} 个字符')
+        if 'sk-' in clean.lower() or 'bearer ' in clean.lower():
+            raise ValueError(f'{label}不能包含密钥内容')
+        return clean
+
+    @staticmethod
+    def normalize_channel(raw: Any = '') -> str:
+        s = re.sub(r'[\r\n\t]+', ' ', str(raw or '')).strip().lower()
+        if not s:
+            return 'http:go'
+        if s in ('go', 'd1', 'custom'):
+            return f'http:{s}'
+        return s
+
+    @classmethod
+    def resolve_payload_channel(cls, payload: dict[str, Any] | None) -> str:
+        p = payload or {}
+        if p.get('channel'):
+            return cls.normalize_channel(p.get('channel'))
+        mode = str(p.get('mode') or 'http').strip().lower()
+        if mode == 'cli':
+            cli = str(p.get('cliAgent') or 'codex').strip().lower() or 'codex'
+            return f'cli:{cli}'
+        if mode == 'desktop':
+            cli = str(p.get('client') or p.get('cliAgent') or 'antigravity').strip().lower() or 'antigravity'
+            return f'desktop:{cli}'
+        prov = str(p.get('provider') or 'go').strip().lower() or 'go'
+        return f'http:{prov}'
+
+    def list_groups(self, channel: str | None = None) -> list[dict[str, Any]]:
+        ch = self.normalize_channel(channel) if (channel is not None and str(channel).strip()) else None
+        with self._lock:
+            out = []
+            for g in self.groups:
+                g_ch = self.normalize_channel(g.get('channel'))
+                if ch is not None and g_ch != ch:
+                    continue
+                item = json.loads(json.dumps(g, ensure_ascii=False))
+                item['channel'] = g_ch
+                out.append(item)
+            return out
+
+    def get_group_model(
+        self,
+        group_id: str,
+        model_id: str,
+        *,
+        channel: str | None = None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        gid = str(group_id or '').strip()
+        mid = str(model_id or '').strip()
+        ch = self.normalize_channel(channel) if (channel is not None and str(channel).strip()) else None
+        if not gid:
+            return None, None
+        with self._lock:
+            grp = next((g for g in self.groups if g.get('id') == gid), None)
+            if not grp:
+                return None, None
+            g_ch = self.normalize_channel(grp.get('channel'))
+            if ch is not None and g_ch != ch:
+                return None, None
+            mdl = next((m for m in (grp.get('models') or []) if m.get('id') == mid), None) if mid else None
+            grp_copy = json.loads(json.dumps(grp, ensure_ascii=False))
+            grp_copy['channel'] = g_ch
+            return grp_copy, (json.loads(json.dumps(mdl, ensure_ascii=False)) if mdl else None)
+
+    def create_group(self, name: str, *, channel: str = '') -> dict[str, Any]:
+        clean = self._clean_label(name, '分组名称', 40)
+        ch = self.normalize_channel(channel)
+        with self._lock:
+            if any(
+                self.normalize_channel(g.get('channel')) == ch
+                and str(g.get('name') or '').casefold() == clean.casefold()
+                for g in self.groups
+            ):
+                raise ValueError(f'当前渠道下分组「{clean}」已存在')
+            grp = {
+                'id': f'grp-{uuid.uuid4().hex[:8]}',
+                'channel': ch,
+                'name': clean,
+                'createdAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'models': [],
+            }
+            self.groups.append(grp)
+            self._save_groups()
+            return json.loads(json.dumps(grp, ensure_ascii=False))
+
+    def delete_group(self, group_id: str) -> bool:
+        gid = str(group_id or '').strip()
+        with self._lock:
+            idx = next((i for i, g in enumerate(self.groups) if g.get('id') == gid), -1)
+            if idx < 0:
+                return False
+            self.groups.pop(idx)
+            prefix = f'group:{gid}::'
+            for k in [k for k in self.ident_snapshots if k.startswith(prefix)]:
+                del self.ident_snapshots[k]
+            self._save_snapshots()
+            self._save_groups()
+            return True
+
+    def create_group_model(self, group_id: str, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        gid = str(group_id or '').strip()
+        clean = self._clean_label(name, '模型名称', 80)
+        with self._lock:
+            grp = next((g for g in self.groups if g.get('id') == gid), None)
+            if not grp:
+                raise ValueError('未找到指定分组')
+            models = grp.setdefault('models', [])
+            if any(str(m.get('name') or '').casefold() == clean.casefold() for m in models):
+                raise ValueError(f'分组「{grp["name"]}」下已存在模型「{clean}」')
+            mdl = {
+                'id': f'mdl-{uuid.uuid4().hex[:8]}',
+                'name': clean,
+                'createdAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'snapshot': None,
+                'snapshots': [],
+                'probeBaselines': {},
+                'probeBaseline': None,
+            }
+            models.append(mdl)
+            self._save_groups()
+            return json.loads(json.dumps(mdl, ensure_ascii=False)), json.loads(json.dumps(grp, ensure_ascii=False))
+
+    def delete_group_model(self, group_id: str, model_id: str) -> bool:
+        gid = str(group_id or '').strip()
+        mid = str(model_id or '').strip()
+        with self._lock:
+            grp = next((g for g in self.groups if g.get('id') == gid), None)
+            if not grp:
+                return False
+            models = grp.get('models') or []
+            idx = next((i for i, m in enumerate(models) if m.get('id') == mid), -1)
+            if idx < 0:
+                return False
+            models.pop(idx)
+            ck = self._channel_key('', '', '', group_id=gid, group_model_id=mid)
+            if ck in self.ident_snapshots:
+                del self.ident_snapshots[ck]
+                self._save_snapshots()
+            self._save_groups()
+            return True
+
+    def save_group_probe_baseline(self, group_id: str, model_id: str, snap: dict[str, Any]) -> dict[str, Any] | None:
+        gid = str(group_id or '').strip()
+        mid = str(model_id or '').strip()
+        if not gid or not mid or not isinstance(snap, dict):
+            return None
+        with self._lock:
+            grp = next((g for g in self.groups if g.get('id') == gid), None)
+            if not grp:
+                return None
+            mdl = next((m for m in (grp.get('models') or []) if m.get('id') == mid), None)
+            if not mdl:
+                return None
+            suite = str(snap.get('suite') or 'quick')
+            entry = json.loads(json.dumps(snap, ensure_ascii=False))
+            mdl.setdefault('probeBaselines', {})[suite] = entry
+            mdl['probeBaseline'] = entry
+            self._save_groups()
+            return entry
+
+    def build_probe_snapshot_compare(self, group_id: str, model_id: str, probe_run: dict[str, Any]) -> dict[str, Any] | None:
+        grp, mdl = self.get_group_model(group_id, model_id)
+        if not grp or not mdl:
+            return None
+        snap = mdl.get('snapshot')
+        if not isinstance(snap, dict):
+            return None
+
+        snap_target = str(snap.get('top1Model') or snap.get('claimedModel') or '').strip()
+        snap_claimed = str(snap.get('claimedModel') or '').strip()
+        probe_resp = [str(m).strip() for m in (probe_run.get('responseModels') or []) if str(m).strip()]
+        model_matched: bool | None = None
+        if snap_target and probe_resp:
+            model_matched = all(model_basename(m) == model_basename(snap_target) for m in probe_resp)
+        elif snap_claimed and probe_resp:
+            model_matched = all(model_basename(m) == model_basename(snap_claimed) for m in probe_resp)
+
+        snap_tok_top = str(snap.get('tokTopId') or '').strip()
+        snap_tok_vec = list(snap.get('tokenizerVector') or [])
+        probe_tok_vec = list(probe_run.get('tokenizerVector') or [])
+        diff = probe_run.get('baselineDiff') or {}
+        tok_matched: bool | None = diff.get('tokenizerMatched')
+        if tok_matched is None and snap_tok_vec and probe_tok_vec:
+            tok_matched = (snap_tok_vec == probe_tok_vec)
+
+        snap_tasks = snap.get('taskItems') if isinstance(snap.get('taskItems'), dict) else {}
+        probe_items = probe_run.get('items') if isinstance(probe_run.get('items'), dict) else {}
+        task_paired = None
+        if snap_tasks and probe_items and probe_run.get('seed') == snap.get('taskSeed'):
+            task_paired = BT.paired(snap_tasks, probe_items)
+
+        snap_ms = snap.get('elapsedMs')
+        probe_ms = probe_run.get('meanRequestMs')
+        cap_score = probe_run.get('capabilityScore')
+        failures = probe_run.get('transportFailures') or []
+        over_budget = (probe_run.get('budgetAudit') or {}).get('over') or []
+
+        notes: list[str] = []
+        status = 'ok'
+        if model_matched is False:
+            status = 'alert'
+            notes.append(f'探针响应模型 {", ".join(probe_resp)} 与快照 {snap_target or snap_claimed} 不一致')
+        if tok_matched is False:
+            status = 'alert'
+            notes.append('分词向量较分组基线发生变化')
+        if task_paired and task_paired.get('lost', 0) > 0:
+            status = 'alert'
+            notes.append(f'同题能力出现 {task_paired["lost"]} 题退步')
+        elif diff and diff.get('lost', 0) > 0:
+            status = 'alert'
+            notes.append(f'同题基线对比出现 {diff["lost"]} 题退步')
+
+        if status == 'ok' and (failures or over_budget or (cap_score is not None and cap_score < 100)):
+            status = 'warn'
+            if failures:
+                notes.append('存在采样中断，未完成项不计错')
+            elif over_budget:
+                notes.append('响应输出超出设定上限')
+            elif cap_score is not None and cap_score < 100:
+                notes.append(f'本轮能力得分 {cap_score} 分')
+
+        status_label = {'ok': '与分组快照一致', 'warn': '存在波动待核查', 'alert': '模型或能力偏离'}[status]
+        snap_time = str(snap.get('savedAt') or snap.get('timestamp') or '')
+        if not notes:
+            summary = f'已直接比对「{grp["name"]} / {mdl["name"]}」信道快照（{snap_time}）：响应模型与可用能力项一致。'
+        else:
+            summary = f'对比「{grp["name"]} / {mdl["name"]}」信道快照（{snap_time}）：' + '；'.join(notes) + '。'
+
+        snap_task_valid = [v for v in snap_tasks.values() if isinstance(v, bool)]
+        snap_cap_txt = (
+            f'{sum(snap_task_valid)}/{len(snap_task_valid)} 题通过'
+            if snap_task_valid
+            else (snap.get('verdictLabel') or '身份快照（无能力题）')
+        )
+        cur_cap_txt = f'能力 {cap_score} 分' if cap_score is not None else '未判分'
+        if task_paired and task_paired.get('pairs'):
+            cur_cap_txt += f'（同题对→错 {task_paired["lost"]} · 错→对 {task_paired["gained"]}）'
+
+        items = [
+            {
+                'label': '模型标识',
+                'snapshot': snap_target or snap_claimed or '—',
+                'current': ', '.join(probe_resp) if probe_resp else (probe_run.get('identityLabel') or '未上报'),
+                'tone': 'alert' if model_matched is False else ('ok' if model_matched is True else 'muted'),
+            },
+            {
+                'label': '分词特征',
+                'snapshot': snap_tok_top or (' / '.join(str(x) for x in snap_tok_vec) if snap_tok_vec else '未采集'),
+                'current': ' / '.join(str(x) for x in probe_tok_vec) if probe_tok_vec else '未上报',
+                'tone': 'alert' if tok_matched is False else ('ok' if tok_matched is True or (probe_tok_vec and model_matched is not False) else 'muted'),
+            },
+            {
+                'label': '能力表现',
+                'snapshot': snap_cap_txt,
+                'current': cur_cap_txt,
+                'tone': 'alert' if (task_paired and task_paired.get('lost', 0) > 0) else ('warn' if (cap_score is not None and cap_score < 100) else ('ok' if cap_score == 100 else 'muted')),
+            },
+            {
+                'label': '分布与耗时',
+                'snapshot': f'{round(float(snap_ms))} ms' if isinstance(snap_ms, (int, float)) and snap_ms > 0 else '—',
+                'current': (f'D_JS={probe_run["jsd"]:.3f} · ' if probe_run.get('jsd') is not None else '') + (f'{round(float(probe_ms))} ms' if isinstance(probe_ms, (int, float)) else '—'),
+                'tone': 'warn' if over_budget else 'ok',
+            },
+        ]
+
+        return {
+            'groupId': grp['id'],
+            'groupName': grp['name'],
+            'modelId': mdl['id'],
+            'modelName': mdl['name'],
+            'snapshotRunId': snap.get('runId') or '',
+            'snapshotSavedAt': snap_time,
+            'snapshotTop1': snap_target,
+            'snapshotVerdictLabel': snap.get('verdictLabel') or '',
+            'probeResponseModels': probe_resp,
+            'modelMatched': model_matched,
+            'tokenizerMatched': tok_matched,
+            'taskPaired': task_paired,
+            'status': status,
+            'statusLabel': status_label,
+            'summary': summary,
+            'items': items,
+        }
 
     @staticmethod
     def _file_digests(path: Path) -> tuple[str, str]:
@@ -2067,6 +2389,7 @@ class ModelIdentifier:
                 sim_scenario=sim_scenario,
             )
             result['protocol']=protocol if mode=='http' else mode
+            self._attach_group_context(result, payload)
             SC.finish(self,result)
             if record:
                 self._record_run(result)
@@ -2218,6 +2541,20 @@ class ModelIdentifier:
             self._record_run(result)
         return result
 
+    def _attach_group_context(self, result: dict[str, Any], payload: dict[str, Any]) -> None:
+        ch = self.resolve_payload_channel(payload)
+        result['channel'] = ch
+        gid = str(payload.get('groupId') or '').strip()
+        mid = str(payload.get('groupModelId') or '').strip()
+        if gid and mid:
+            grp, mdl = self.get_group_model(gid, mid, channel=ch)
+            if grp and mdl:
+                result['groupId'] = grp['id']
+                result['groupName'] = grp['name']
+                result['groupChannel'] = grp.get('channel') or ch
+                result['groupModelId'] = mdl['id']
+                result['groupModelName'] = mdl['name']
+
     def run_identification(
         self,
         payload: dict[str, Any],
@@ -2234,8 +2571,9 @@ class ModelIdentifier:
 
         if payload.get('sixChecks') is True:
             if mode != 'http' or payload.get('engine') != 'dubias':
-                raise ValueError('六项联检仅支持 HTTP 数值引擎')
+                raise ValueError('五项联检仅支持 HTTP 数值引擎')
             result = SC.six(self,payload,allow_network,on_progress,cancel_event)
+            self._attach_group_context(result, payload)
             SC.finish(self,result)
             if record:
                 self._record_run(result)
@@ -2248,13 +2586,17 @@ class ModelIdentifier:
             else:
                 raw_engine = 'pamela'
         if raw_engine == 'dubias':
-            return self._run_dubias_identification(
+            res = self._run_dubias_identification(
                 payload,
                 allow_network=allow_network,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
-                record=record,
+                record=False,
             )
+            self._attach_group_context(res, payload)
+            if record:
+                self._record_run(res)
+            return res
 
         profile_key = str(payload.get('profile') or 'quick').lower()
         if profile_key not in IDENT_PROFILES:
@@ -2295,6 +2637,7 @@ class ModelIdentifier:
                 except Exception:
                     pass
             result['protocol']=protocol if mode=='http' else mode
+            self._attach_group_context(result, payload)
             SC.finish(self,result)
             if record:
                 self._record_run(result)
@@ -2511,6 +2854,7 @@ class ModelIdentifier:
         }
         result['protocol']=protocol if mode=='http' else mode
         result['observations'] = SC.public_observations(observations)
+        self._attach_group_context(result, payload)
         SC.finish(self,result)
         if record:
             self._record_run(result)
@@ -2632,7 +2976,11 @@ class ModelIdentifier:
         return result
 
     @staticmethod
-    def _channel_key(mode: str, target: str, claimed_model: str) -> str:
+    def _channel_key(mode: str, target: str, claimed_model: str, *, group_id: str = '', group_model_id: str = '') -> str:
+        gid = str(group_id or '').strip()
+        mid = str(group_model_id or '').strip()
+        if gid and mid:
+            return f'group:{gid}::model:{mid}'
         m = str(mode or 'http').strip().lower()
         t = str(target or '').strip()
         if m == 'http':
@@ -2648,21 +2996,41 @@ class ModelIdentifier:
         tok = run.get('tokenizer') or {}
         tv_top = (tok.get('verdict') or {}).get('top') or {}
         baselines = tok.get('baselines') or []
-        ck = run.get('channelKey') or cls._channel_key(
+        gid = str(run.get('groupId') or '').strip()
+        mid = str(run.get('groupModelId') or '').strip()
+        ck = cls._channel_key(
             str(run.get('mode') or 'http'),
             str(run.get('target') or ''),
             str(run.get('claimedModel') or ''),
+            group_id=gid,
+            group_model_id=mid,
         )
+        audit = run.get('audit') or {}
+        task_items = {}
+        for t in (audit.get('tasks') or []):
+            if t.get('group') == 1:
+                k = next((key for key, lbl in BT.NAMES.items() if lbl == t.get('test')), None)
+                if k:
+                    task_items[k] = t.get('passed')
         return {
             'channelKey': ck,
+            'channel': str(run.get('groupChannel') or run.get('channel') or ''),
+            'groupId': gid,
+            'groupName': str(run.get('groupName') or ''),
+            'groupModelId': mid,
+            'groupModelName': str(run.get('groupModelName') or ''),
             'comparisonKey': SC.digest({k:run.get(k) for k in
                     ('engine','mode','profile','protocol','simulated','referenceDigest','samplesRequested','setupDigest')}),
             'runId': str(run.get('id') or ''),
             'timestamp': str(run.get('timestamp') or ''),
             'engine': str(run.get('engine') or ('dubias' if run.get('metricMode') == 'prob' else 'pamela')),
             'mode': str(run.get('mode') or 'http'),
+            'protocol': str(run.get('protocol') or ''),
             'target': str(run.get('target') or ''),
             'claimedModel': str(run.get('claimedModel') or ''),
+            'responseModels': list(run.get('responseModels') or []),
+            'verdict': str(run.get('verdict') or ''),
+            'verdictLabel': str(run.get('verdictLabel') or ''),
             'top1Model': str(top1.get('model') or ''),
             'top1Pct': float(
                 top1['probabilityPct'] if top1.get('probabilityPct') is not None
@@ -2672,6 +3040,9 @@ class ModelIdentifier:
             'top1Jsd': float(top1['meanJsd']) if top1.get('meanJsd') is not None else None,
             'tokTopId': str(tv_top.get('id') or '') if tok.get('supported') else '',
             'tokBaseline': int(baselines[0]) if baselines else None,
+            'taskSeed': audit.get('seed'),
+            'taskVersion': audit.get('taskVersion'),
+            'taskItems': task_items,
             'elapsedMs': float(run.get('elapsedMs') or 0.0),
         }
 
@@ -2775,23 +3146,60 @@ class ModelIdentifier:
             'summary': summary,
         }
 
-    def save_ident_snapshot(self, run_id: str) -> dict[str, Any]:
-        """Pin a completed blind identification run as the relative drift baseline for its (host, model) channel."""
+    def save_ident_snapshot(
+        self,
+        run_id: str,
+        *,
+        group_id: str = '',
+        group_model_id: str = '',
+        channel: str = '',
+    ) -> dict[str, Any]:
+        """Pin a completed blind identification run as the drift baseline under a specific channel's (group, model) or legacy channel."""
         with self._lock:
             run = next((r for r in self.ident_runs if r.get('id') == run_id), None)
             if not run:
                 raise ValueError('未找到对应的盲测识别记录')
             if run.get('canSnapshot') is False:
                 raise ValueError('本次盲测结果不能设为信道快照')
-            snap = self._extract_snapshot_summary(run)
-            snap['savedAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
-            ck = snap['channelKey']
+
+            gid = str(group_id or run.get('groupId') or '').strip()
+            mid = str(group_model_id or run.get('groupModelId') or '').strip()
+            req_ch = self.normalize_channel(channel) if str(channel or '').strip() else ''
+            if gid or mid:
+                grp = next((g for g in self.groups if g.get('id') == gid), None)
+                mdl = next((m for m in ((grp or {}).get('models') or []) if m.get('id') == mid), None)
+                if not grp or not mdl:
+                    raise ValueError('找不到目标分组或模型，请先新建或选择分组下的模型')
+                grp_ch = self.normalize_channel(grp.get('channel'))
+                if req_ch and grp_ch != req_ch:
+                    raise ValueError('目标分组不属于当前渠道，请重新选择或创建分组')
+                run['channel'] = grp_ch
+                run['groupChannel'] = grp_ch
+                run['groupId'] = grp['id']
+                run['groupName'] = grp['name']
+                run['groupModelId'] = mdl['id']
+                run['groupModelName'] = mdl['name']
+                snap = self._extract_snapshot_summary(run)
+                snap['savedAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
+                ck = snap['channelKey']
+                mdl['snapshot'] = json.loads(json.dumps(snap, ensure_ascii=False))
+                hist = [s for s in (mdl.get('snapshots') or []) if s.get('runId') != snap['runId']]
+                hist.insert(0, json.loads(json.dumps(snap, ensure_ascii=False)))
+                mdl['snapshots'] = hist[:10]
+                self._save_groups()
+            else:
+                snap = self._extract_snapshot_summary(run)
+                snap['savedAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
+                ck = snap['channelKey']
+
+            run['channelKey'] = ck
             self.ident_snapshots[ck] = snap
             self._save_snapshots()
             # Re-evaluate driftCompare on other runs sharing this channel
             for r in self.ident_runs:
                 r_ck = r.get('channelKey') or self._channel_key(
                     str(r.get('mode') or 'http'), str(r.get('target') or ''), str(r.get('claimedModel') or ''),
+                    group_id=str(r.get('groupId') or ''), group_model_id=str(r.get('groupModelId') or ''),
                 )
                 r['channelKey'] = r_ck
                 if r_ck == ck:
@@ -2806,6 +3214,8 @@ class ModelIdentifier:
                 str(run.get('mode') or 'http'),
                 str(run.get('target') or ''),
                 str(run.get('claimedModel') or ''),
+                group_id=str(run.get('groupId') or ''),
+                group_model_id=str(run.get('groupModelId') or ''),
             )
             run['driftCompare'] = self._compute_drift_compare(run)
             self.ident_runs.insert(0, run)
@@ -2874,8 +3284,25 @@ class ModelIdentifier:
             return False
 
     def seed_demo_runs(self) -> None:
-        """Seed deterministic demo identification runs showcasing ds1214 + cross-time relay drift + Pamela swap."""
+        """Seed deterministic demo identification runs + default group/model showcasing snapshot + drift + Pamela swap."""
         with self._lock:
+            if not self.groups:
+                self.groups = [{
+                    'id': 'grp-demo-default',
+                    'channel': 'http:go',
+                    'name': 'Demo 默认分组',
+                    'createdAt': '2026-12-14 21:30:00',
+                    'models': [{
+                        'id': 'mdl-demo-ds1214',
+                        'name': 'deepseek-v4.1-flash-1214',
+                        'createdAt': '2026-12-14 21:30:00',
+                        'snapshot': None,
+                        'snapshots': [],
+                        'probeBaselines': {},
+                        'probeBaseline': None,
+                    }],
+                }]
+                self._save_groups()
             if self.ident_runs:
                 return
             r_ds1214 = self._run_dubias_identification(
@@ -2889,13 +3316,24 @@ class ModelIdentifier:
                 },
                 allow_network=False,
             )
-            # Pin the genuine ds1214 run as the channel drift snapshot so the stale 1017 run demonstrates cross-time detection
+            # Pin the genuine ds1214 run under the default demo group/model so stale 1017 demonstrates cross-time detection
             r_ds1214['timestamp'] = '2026-12-14 21:30:00'
+            r_ds1214['channel'] = 'http:go'
+            r_ds1214['groupChannel'] = 'http:go'
+            r_ds1214['groupId'] = 'grp-demo-default'
+            r_ds1214['groupName'] = 'Demo 默认分组'
+            r_ds1214['groupModelId'] = 'mdl-demo-ds1214'
+            r_ds1214['groupModelName'] = 'deepseek-v4.1-flash-1214'
+            r_ds1214['channelKey'] = self._channel_key('http', '', '', group_id='grp-demo-default', group_model_id='mdl-demo-ds1214')
             SC.seal(r_ds1214)
             snap = self._extract_snapshot_summary(r_ds1214)
             snap['savedAt'] = '2026-12-14 21:30:00'
             self.ident_snapshots[snap['channelKey']] = snap
             self._save_snapshots()
+            demo_mdl = self.groups[0]['models'][0]
+            demo_mdl['snapshot'] = json.loads(json.dumps(snap, ensure_ascii=False))
+            demo_mdl['snapshots'] = [json.loads(json.dumps(snap, ensure_ascii=False))]
+            self._save_groups()
 
             r_ds_stale = self._run_dubias_identification(
                 {
@@ -2908,6 +3346,13 @@ class ModelIdentifier:
                 },
                 allow_network=False,
             )
+            r_ds_stale['channel'] = 'http:go'
+            r_ds_stale['groupChannel'] = 'http:go'
+            r_ds_stale['groupId'] = 'grp-demo-default'
+            r_ds_stale['groupName'] = 'Demo 默认分组'
+            r_ds_stale['groupModelId'] = 'mdl-demo-ds1214'
+            r_ds_stale['groupModelName'] = 'deepseek-v4.1-flash-1214'
+            r_ds_stale['channelKey'] = snap['channelKey']
             r_swap = self._simulate_identification(
                 scenario='swap_claude_to_qwen',
                 mode='http',
@@ -2929,6 +3374,7 @@ class ModelIdentifier:
                 'bank': self.bank_summary(),
                 'bankStatus': self.dubias_bank_status(),
                 'snapshots': dict(self.ident_snapshots),
+                'groups': self.list_groups(),
                 'profiles': [
                     {'key': k, 'label': v['label'], 'cells': v['cells'], 'samples': v['samples']}
                     for k, v in IDENT_PROFILES.items()

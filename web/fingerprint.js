@@ -77,6 +77,11 @@
     selectedAgent: null,
     selectedRunId: null,
     selectedIdentId: null,
+    selectedGroupId: '',
+    selectedGroupModelId: '',
+    selectedGroupByChannel: {},
+    selectedModelByChannel: {},
+    groupDrawerOpen: false,
     enrollOpen: false,
     // L1 Blind Identification form state
     identMode: 'http', // 'http' | 'cli' | 'desktop'
@@ -158,7 +163,7 @@
     }
     const useTok = local.identMode === 'http' && ($('fp-id-tok-select')?.value || 'on') === 'on';
     if(local.six && local.identMode==='http' && local.identEngine==='dubias'){
-      return '<strong>六项联检 · 最多 '+(useTok?41:30)+' 次请求</strong><div class="fp-time-note">两批数值、8 道推理、6 次模拟工具选择、4 次长前缀对照。匹配参考时加测知识。仅手动启动，长前缀输入量较大。</div>';
+      return '<strong>五项联检 · 最多 '+(useTok?37:26)+' 次请求</strong><div class="fp-time-note">两批数值、8 道推理、6 次模拟工具选择。匹配参考时加测知识。仅手动启动。</div>';
     }
     const tokCalls = useTok ? 12 : 0;
     const cli = $('fp-id-cli-select')?.value || local.identCli;
@@ -191,7 +196,7 @@
     const isCli = local.probeMode === 'cli';
     const isFull = local.probeSuite === 'full';
     const runs = isCli ? 1 : Number($('fp-runs-select')?.value || local.probeRuns || 2);
-    const baseSteps = local.probeSuite === 'cache' ? 4 : 3 * runs + 4 + (!isCli && isFull ? 4 : 0);
+    const baseSteps = 3 * runs + 4;
     const tokSamples = isFull ? (isCli ? 12 : 18) : 0;
     const cli = $('fp-cli-select')?.value || local.probeCli;
     const total = isFull ? baseSteps + tokSamples + 1 + (!isCli || cli === 'codex' ? 2 : 0) : baseSteps;
@@ -202,10 +207,8 @@
     const batches = serial + (tokSamples ? tokSamples / workers : 0);
     const minS = Math.max(2, Math.round(batches * perMin));
     const maxS = Math.max(minS + 3, Math.round(batches * perMax));
-    if (!isCli && local.probeSuite === 'cache') return etaMarkup(4, 4, 120, 62, '120 秒采样预算');
-    if (!isCli && isFull) return etaMarkup(total, minS, maxS+280, Math.round((minS+maxS+280)/2), '含 4 次缓存请求');
     const typS = Math.round((minS + maxS) / 2);
-    const extra = isCli && isFull ? `单 Token ${workers} 路并发` : '';
+    const extra = isCli && isFull ? `单 Token ${workers} 路并发` : (!isCli && !isFull ? '固定当前模型，每批采样预算 120 秒' : '');
     return etaMarkup(total, minS, maxS, typS, extra);
   }
 
@@ -295,11 +298,172 @@
         ? `Dubias ${dubiasCnt} 旗舰 + Pamela ${pamelaCnt} + 自收录 ${customCnt}`
         : `Dubias 2026-12 (${dubiasCnt} 旗舰含 ds1214) + Pamela ${pamelaCnt}`;
     }
-    const badge = $('fp-bank-badge');
-    if (badge) {
-      badge.textContent = customCnt > 0
-        ? `${dubiasCnt} 旗舰 + ${pamelaCnt} 历史 + 自收录 ${customCnt}`
-        : `${dubiasCnt} 旗舰 (含 ds1214) + ${pamelaCnt} 历史 + ${tokCand} 分词`;
+  }
+
+  function normalizeGroupChannel(ch) {
+    const s = String(ch || '').trim().toLowerCase();
+    if (!s) return 'http:go';
+    if (s === 'go' || s === 'd1' || s === 'custom') return `http:${s}`;
+    return s;
+  }
+
+  function activeChannel() {
+    let mode = 'http';
+    if (local.activeTab === 'identify') mode = local.identMode;
+    else if (local.activeTab === 'probe') mode = local.probeMode;
+    if (mode === 'cli') {
+      const sel = local.activeTab === 'probe' ? $('fp-cli-select') : $('fp-id-cli-select');
+      const cli = (sel?.value || (local.activeTab === 'probe' ? local.probeCli : local.identCli) || 'codex').trim().toLowerCase();
+      const optText = sel?.selectedOptions?.[0]?.textContent?.replace(/\s*\([^)]*\)\s*$/, '').trim();
+      return { key: `cli:${cli}`, label: `CLI · ${optText || cli}` };
+    }
+    if (mode === 'desktop') {
+      const sel = $('fp-desk-client');
+      const client = (sel?.value || local.deskClient || 'antigravity').trim().toLowerCase();
+      const optText = sel?.selectedOptions?.[0]?.textContent?.trim();
+      return { key: `desktop:${client}`, label: `桌面端 · ${optText || client}` };
+    }
+    const prov = (local.provider || 'go').trim().toLowerCase();
+    const labels = { go: 'OpenCode Go', d1: 'D1 API', custom: '自定义配置' };
+    return { key: `http:${prov}`, label: labels[prov] || prov };
+  }
+
+  function channelGroups(ident = local.data?.identification) {
+    const ch = activeChannel().key;
+    return (ident?.groups || []).filter((g) => normalizeGroupChannel(g.channel) === ch);
+  }
+
+  function currentGroupModel() {
+    const ch = activeChannel().key;
+    const groups = channelGroups();
+    const savedGid = local.selectedGroupByChannel[ch] || '';
+    const grp = groups.find((g) => g.id === savedGid) || groups[0] || null;
+    const models = grp?.models || [];
+    const savedMid = local.selectedModelByChannel[`${ch}::${grp?.id || ''}`] || '';
+    const mdl = models.find((m) => m.id === savedMid) || models[0] || null;
+    return { ch, groups, grp, mdl };
+  }
+
+  function applyGroupModelInputs(mdl) {
+    if (!mdl || !mdl.name) return;
+    if ($('fp-id-model')) $('fp-id-model').value = mdl.name;
+    if ($('fp-model-input')) $('fp-model-input').value = mdl.name;
+  }
+
+  function syncChannelView() {
+    syncGroupControls(local.data?.identification);
+    if (local.data) {
+      renderIdentResult(local.data.identification);
+      renderProbeResult(local.data.probeRuns, local.data.probeBaselines);
+    }
+  }
+
+  function syncGroupControls(ident) {
+    const { key: ch, label: chLabel } = activeChannel();
+    const groups = channelGroups(ident);
+    let gid = local.selectedGroupByChannel[ch] || '';
+    if (!groups.some((g) => g.id === gid)) {
+      gid = groups[0]?.id || '';
+    }
+    local.selectedGroupByChannel[ch] = gid;
+    local.selectedGroupId = gid;
+
+    const activeGrp = groups.find((g) => g.id === gid) || null;
+    const models = activeGrp?.models || [];
+    const mMemKey = `${ch}::${gid}`;
+    let mid = local.selectedModelByChannel[mMemKey] || '';
+    if (!models.some((m) => m.id === mid)) {
+      mid = models[0]?.id || '';
+    }
+    local.selectedModelByChannel[mMemKey] = mid;
+    local.selectedGroupModelId = mid;
+    const activeMdl = models.find((m) => m.id === mid) || null;
+
+    const gSel = $('fp-group-select');
+    if (gSel) {
+      const gSig = `${ch}::` + groups.map((g) => `${g.id}:${g.name}:${(g.models || []).length}`).join('|');
+      if (gSel.dataset.sig !== gSig) {
+        gSel.dataset.sig = gSig;
+        gSel.innerHTML = groups.length
+          ? groups.map((g) => `<option value="${esc(g.id)}">${esc(g.name)} (${(g.models || []).length})</option>`).join('')
+          : '<option value="">暂无分组</option>';
+      }
+      gSel.disabled = !groups.length;
+      gSel.value = gid || '';
+      window.BenchSelect?.refresh(gSel);
+    }
+
+    const mSel = $('fp-group-model-select');
+    if (mSel) {
+      const mSig = `${ch}::${gid}::` + models.map((m) => `${m.id}:${m.name}:${Boolean(m.snapshot)}`).join('|');
+      if (mSel.dataset.sig !== mSig) {
+        mSel.dataset.sig = mSig;
+        mSel.innerHTML = models.length
+          ? models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}${m.snapshot ? ' · 快照' : ''}</option>`).join('')
+          : '<option value="">暂无模型</option>';
+      }
+      mSel.disabled = !models.length;
+      mSel.value = mid || '';
+      window.BenchSelect?.refresh(mSel);
+    }
+
+    const snapTotal = groups.reduce((acc, g) => acc + (g.models || []).filter((m) => m.snapshot).length, 0);
+    const togBtn = $('fp-group-toggle-btn');
+    if (togBtn) {
+      togBtn.textContent = snapTotal > 0 ? `分组快照 (${snapTotal})` : '分组快照';
+      togBtn.setAttribute('aria-expanded', String(local.groupDrawerOpen));
+    }
+    const chBadge = $('fp-group-channel-badge');
+    if (chBadge) chBadge.textContent = chLabel;
+    const newGroupInput = $('fp-new-group-input');
+    if (newGroupInput) {
+      newGroupInput.placeholder = `在「${chLabel}」下新增分组（如 官方订阅 / 主力组）`;
+    }
+    const drawer = $('fp-group-drawer');
+    if (drawer) drawer.classList.toggle('hidden', !local.groupDrawerOpen);
+
+    const newModelBtn = $('fp-new-model-submit');
+    if (newModelBtn) newModelBtn.disabled = !activeGrp;
+    const newModelInput = $('fp-new-model-input');
+    if (newModelInput) {
+      newModelInput.disabled = !activeGrp;
+      newModelInput.placeholder = activeGrp
+        ? `在「${activeGrp.name}」下新增模型（如 deepseek-v4.1-flash-1214）`
+        : `请先在「${chLabel}」下创建分组后再新增模型`;
+    }
+
+    const listEl = $('fp-group-list');
+    if (listEl) {
+      listEl.innerHTML = groups.length ? groups.map((g) => {
+        const isCurG = g.id === activeGrp?.id;
+        const mHtml = (g.models || []).map((m) => {
+          const isCurM = isCurG && m.id === activeMdl?.id;
+          const snap = m.snapshot;
+          const base = m.probeBaseline;
+          const snapBadge = snap
+            ? `<span class="fp-badge" data-tone="ok" title="${esc(snap.savedAt || snap.timestamp || '')}">快照：${esc(snap.top1Model || snap.claimedModel || '已存')}</span>`
+            : '<span class="fp-badge" data-tone="muted">暂无快照</span>';
+          const baseBadge = base
+            ? `<span class="fp-badge" data-tone="accent">基线 ${base.capabilityScore ?? '—'} 分</span>`
+            : '';
+          return `
+            <div class="fp-group-model-row" data-group-id="${esc(g.id)}" data-group-model-id="${esc(m.id)}" data-active="${String(isCurM)}" tabindex="0">
+              <div class="fp-group-model-meta">
+                <span class="fp-group-model-name" title="${esc(m.name)}">${esc(m.name)}</span>
+                <div class="fp-row-actions">${snapBadge}${baseBadge}</div>
+              </div>
+              <button type="button" class="fp-mini-btn" data-del-group-id="${esc(g.id)}" data-del-model-id="${esc(m.id)}">移除</button>
+            </div>`;
+        }).join('') || '<span class="muted-label">该分组下暂无模型，可在上方新增</span>';
+        return `
+          <div class="fp-group-card" data-active="${String(isCurG)}">
+            <div class="fp-group-card-head">
+              <strong>${esc(g.name)} <span class="muted-label">(${(g.models || []).length} 模型)</span></strong>
+              <button type="button" class="fp-mini-btn" data-del-group="${esc(g.id)}">删除分组</button>
+            </div>
+            <div class="fp-group-models">${mHtml}</div>
+          </div>`;
+      }).join('') : `<span class="muted-label">当前渠道「${esc(chLabel)}」尚未创建分组，请点击「+ 新增分组」创建分组及模型。</span>`;
     }
   }
 
@@ -607,6 +771,7 @@
     }
     showCustomState();
     syncFormVisibility();
+    syncChannelView();
   }
 
   function selectProvider(button) {
@@ -641,6 +806,7 @@
       else local.probeMode='http';
     }
     syncFormVisibility();
+    syncChannelView();
   }
 
   function bindProvider() {
@@ -750,7 +916,7 @@
     if (idBtn) {
       idBtn.disabled = local.identRunning;
       idBtn.setAttribute('aria-busy', String(local.identRunning));
-      idBtn.textContent = local.identRunning ? '采样与归因中…' : (canSix && local.six ? '开始六项联检' : '执行模型身份盲测');
+      idBtn.textContent = local.identRunning ? '采样与归因中…' : (canSix && local.six ? '开始五项联检' : '执行模型身份盲测');
     }
     const deskHarvBtn = $('fp-desk-harvest-btn');
     if (deskHarvBtn) {
@@ -760,14 +926,6 @@
 
     // Degradation Probe controls
     const isHttp = local.probeMode === 'http';
-    if (!isHttp && local.probeSuite === 'cache') local.probeSuite = 'quick';
-    const cacheOnly = local.probeSuite === 'cache';
-    $('fp-suite-cache')?.classList.toggle('hidden', !isHttp);
-    $('fp-suite-cache')?.setAttribute('aria-selected', String(cacheOnly));
-    $('fp-runs-select')?.closest('.fp-field')?.classList.toggle('hidden', cacheOnly);
-    $('fp-cache-hint').textContent = !isHttp ? 'CLI 无法控制系统前缀，缓存对照仅在 HTTP 可用。'
-      : local.probeSuite === 'quick' ? '固定当前模型，每批四道能力题和分词计量。每批采样预算 120 秒。'
-      : '只测当前模型。每批 4 次长前缀请求，约 1.7–3.1 万输入 Token。长前缀会增加输入量，请按需执行。';
     $('fp-http-fields')?.classList.toggle('hidden', !isHttp);
     $('fp-cli-fields')?.classList.toggle('hidden', isHttp);
     $('fp-probe-fetch-models')?.classList.toggle('hidden', !isHttp);
@@ -781,11 +939,12 @@
     if (pBtn) {
       pBtn.disabled = local.running;
       pBtn.setAttribute('aria-busy', String(local.running));
-      pBtn.textContent = local.running ? '探针执行中…' : (cacheOnly ? '执行缓存对照' : '执行探针');
+      pBtn.textContent = local.running ? '探针执行中…' : '执行探针';
     }
 
     renderEtaBanners();
     renderProgressBox();
+    syncGroupControls(local.data?.identification);
   }
 
   function renderCliOptions(opts) {
@@ -858,7 +1017,7 @@
 
   function checkPanel(run) {
     const checks = run.checks || [];
-    if (!checks.length) return '<div class="fp-diff-banner">历史结果 · 未采集六项证据</div>';
+    if (!checks.length) return '<div class="fp-diff-banner">历史结果 · 未采集五项证据</div>';
     const a = run.audit, tok = run.tokenizer || {}, kb = a?.knowledge, mix = run.mixScreen;
     const open = local.proofId === run.id;
     const paired = run.pairedComparison;
@@ -873,8 +1032,8 @@
       r.winner ? r.winner+' · 声明分差 '+signed(r.claimGap)+' · 近邻距离 '+Number(r.distance).toFixed(3)+(r.shapeOk?'':' · 形态异常')+(r.raw_out_of_range_count?' · 存在越界数值':'') : '有效数字不足')).join('');
     const grouped = data => (data||[]).map(i=>i.test+(i.passed==null?'缺测':' '+(i.passed?'✓':'×'))).join(' / ');
     const total = a ? (run.simulated?'离线回放 · ':'本轮 ') + a.requests + ' 步' : '快速归因';
-    return `<section class="six-report" aria-label="六项核验">
-      <header><strong>六项核验</strong><span>${esc(total)}</span>
+    return `<section class="six-report" aria-label="五项核验">
+      <header><strong>五项核验</strong><span>${esc(total)}</span>
         <button type="button" class="fp-mini-btn" data-six="proof" aria-expanded="${open}" aria-controls="six-why">${open?'收起依据 ↑':'查看依据 ↓'}</button></header>
       <div class="six-grid">${checks.map(card).join('')}</div>
       <div id="six-why" class="six-why" ${open?'':'hidden'}>
@@ -887,7 +1046,6 @@
        ${tok.repeatCounts?evidence('词表复测',tok.repeatCounts.map((x,i)=>'AB'[i]+' '+x.map(v=>v??'—').join(' → ')).join('  /  ')):''}
        ${a?evidence('知识参考',kb?(kb.valid?'KBF 短版 '+kb.match+'/'+kb.valid+' 相符 · 共 '+kb.total+' 项 · 仅辅助，未复用原阈值':'KBF 缺少可判分的回答'):'未覆盖当前精确版本，已跳过 KBF'):''}
        ${a?evidence('推理第一组',grouped(a.tasks.slice(0,4)))+evidence('推理第二组',grouped(a.tasks.slice(4)))+evidence('工具判分',grouped(a.tools))+
-              evidence('缓存读取',a.cache.rows.map(x=>x.tag+' '+(x.read??'缺测')).join(' → '))+
               evidence('采集情况',a.observations.filter(x=>x.status!=='ok').length+' 项异常'+(a.stopped?' · 达到停止条件':'')+' · 未执行真实工具'):''}
        ${a?.identifiers ? evidence('响应标识','模型名 '+a.identifiers.models+' 种 · 环境标识 '+(a.identifiers.fingerprints?a.identifiers.fingerprints+' 种':'未提供')+' · 仅供核对') : ''}
        ${paired?evidence('同题对照',(paired.sameEndpoint?'同一地址':'不同地址')+' · 参考 '+paired.referenceId.slice(-5)+' · 参考来源由使用者核实')+
@@ -918,8 +1076,14 @@
     const customList = ident?.bank?.customList || [];
     const alreadyEnrolled = customList.some((c) => c.sourceRunId === run.id);
     const snapshots = ident?.snapshots || {};
-    const curSnap = run.channelKey ? snapshots[run.channelKey] : null;
+    const { ch: curCh, grp: curGroupObj, mdl: curGroupModelObj } = currentGroupModel();
+    const curSnap = curGroupModelObj
+      ? curGroupModelObj.snapshot
+      : (!curGroupObj && (!run.channel || normalizeGroupChannel(run.channel) === curCh) && run.channelKey ? snapshots[run.channelKey] : null);
     const isPinnedSnapshot = Boolean(curSnap && curSnap.runId === run.id);
+    const snapTargetHint = curGroupObj && curGroupModelObj
+      ? `将快照存放在「${curGroupObj.name} / ${curGroupModelObj.name}」下`
+      : `当前渠道暂无选中模型，将自动在「${activeChannel().label}」下创建默认分组存放`;
 
     const headlineModel = run.verdict === 'INCONCLUSIVE' ? '无法归因' : top1?.model || '无法归因';
     const source = `${run.mode === 'desktop' ? '桌面端回采' : (run.mode || '').toUpperCase()} · ${isDubias ? 'Dubias 2026-12' : 'Pamela 老/小模型'}`;
@@ -1049,11 +1213,18 @@
     }).join('');
 
     const histHtml = runs.slice(0, 6).map((r) => {
-      const topShort = (r.topMatches?.[0]?.model || '—').split('/').pop();
+      const top1 = r.topMatches?.[0];
+      const topShort = (top1?.model || '—').split('/').pop();
+      const topDisp = (top1?.displayName || '').trim();
       const tag = r.mode === 'desktop' ? '桌面' : (r.openSetRejected ? '拒识' : (r.verdictLabel || '盲测').replace('模型真身', '').split(' / ')[0]);
+      const hasTopInTag = topShort !== '—' && (
+        tag.toLowerCase().includes(topShort.toLowerCase()) ||
+        (topDisp && tag.toLowerCase().includes(topDisp.toLowerCase()))
+      );
+      const chipText = hasTopInTag ? tag : `${tag} · ${topShort}`;
       return `
         <button type="button" class="fp-hist-chip" data-fp-ident="${esc(r.id)}" aria-selected="${String(r.id === run.id)}">
-          ${esc(tag)} · ${esc(topShort)}${r.simulated ? ' · 模拟' : ''}
+          ${esc(chipText)}${r.simulated ? ' · 模拟' : ''}
         </button>
       `;
     }).join('');
@@ -1088,6 +1259,7 @@
           <div class="fp-ident-caption">
             <span class="fp-badge" data-tone="${esc(run.tone || 'muted')}">${esc(run.verdictLabel)}</span>
             <span>${esc(source)}${run.simulated ? ' · 离线演示' : ''}</span>
+            ${run.groupName && run.groupModelName ? `<span class="fp-badge" data-tone="accent">${esc(run.groupName)} / ${esc(run.groupModelName)}</span>` : ''}
           </div>
           <div class="fp-ident-anchor">
             <span>${run.openSetRejected ? '最近候选' : run.audit ? '首批候选' : 'Top-1'}</span>
@@ -1095,7 +1267,7 @@
           </div>
         </div>
         <div class="fp-row-actions">
-          <button type="button" class="soft-btn" id="fp-ident-snapshot-btn" data-run-id="${esc(run.id)}" ${isPinnedSnapshot || run.canSnapshot === false ? 'disabled' : ''} title="记录本次为该中转站/模型的相对漂移快照（不污染官方指纹库）">
+          <button type="button" class="soft-btn" id="fp-ident-snapshot-btn" data-run-id="${esc(run.id)}" ${isPinnedSnapshot || run.canSnapshot === false ? 'disabled' : ''} title="${esc(snapTargetHint)}">
             ${isPinnedSnapshot ? '已存为信道快照' : '设为信道快照'}
           </button>
           ${enrollBtnHtml}
@@ -1141,29 +1313,46 @@
     const run = list.find((r) => r.id === local.selectedRunId) || list[0];
     const isSavedBase = (baselines || []).some((b) => b.runId === run.id);
 
-    const cacheOnly = run.suite === 'cache';
-    const cache = run.cacheExperiment;
     const diff = run.baselineDiff;
     const diffBanner = diff ? `
       <div class="fp-diff-banner" data-alert="${String(diff.tokenizerMatched === false)}">
         <span>同题复测 · ${diff.pairs} 对 · 对→错 ${diff.lost} · 错→对 ${diff.gained} · 单侧精确 p = ${Number(diff.p).toFixed(3)}<br>
         分词向量${diff.tokenizerMatched == null ? '不可比' : diff.tokenizerMatched ? '相同' : '变化'} · 样本有限，不判定长期退化。</span>
       </div>` : '';
+    const cmp = run.snapshotCompare;
+    const { grp: activeGrp, mdl: activeMdl } = currentGroupModel();
+    const cmpHtml = cmp ? `
+      <div class="fp-snap-compare" data-status="${esc(cmp.status || 'ok')}">
+        <div class="fp-snap-compare-head">
+          <div class="fp-row-actions">
+            <span class="fp-badge" data-tone="${cmp.status === 'alert' ? 'alert' : (cmp.status === 'warn' ? 'warn' : 'ok')}">${esc(cmp.statusLabel || '快照比对')}</span>
+            <strong>${esc(cmp.groupName)} / ${esc(cmp.modelName)}</strong>
+          </div>
+          <span class="muted-label num">快照于 ${esc(cmp.snapshotSavedAt || '—')}</span>
+        </div>
+        <div class="fp-snap-compare-summary">${esc(cmp.summary)}</div>
+        <div class="fp-snap-grid">
+          ${(cmp.items || []).map((it) => `
+            <div class="fp-snap-cell" data-tone="${esc(it.tone || 'muted')}">
+              <strong>${esc(it.label)}</strong>
+              <span class="muted-label">快照：${esc(it.snapshot)}</span>
+              <span>本次：${esc(it.current)}</span>
+            </div>
+          `).join('')}
+        </div>
+      </div>` : (activeGrp && activeMdl && !activeMdl.snapshot ? `
+      <div class="fp-probe-item-detail">当前分组模型「${esc(activeGrp.name)} / ${esc(activeMdl.name)}」暂无信道快照；可在模型身份盲测中点击「设为信道快照」后直接比对。</div>` : '');
     const number = n => n == null ? '—' : Number(n).toLocaleString('en-US');
-    const protocolLabel = ({responses:'Responses',openai:'Chat',anthropic:'Messages'})[run.protocol] || run.protocol;
     const audit = run.budgetAudit;
     const exceeded = audit?.over || [];
     const failures = run.transportFailures || [];
     const budgetState = exceeded.length ? 'anomaly' : !audit?.checked || audit.unavailable || failures.length ? 'unknown' : 'normal';
-    const cacheState = cache?.state === 'observed' ? 'normal'
-      : ['invalid','control_high','changed'].includes(cache?.state) ? 'anomaly' : 'unknown';
-    const checks = (cache || (run.mode === 'http' && audit)) ? `<section class="check-results" aria-label="测试结果" data-cache-state="${esc(cache?.state || '')}">
-       ${cache ? resultStatus('前缀缓存',cacheState,'cache') : ''}
-       ${run.mode === 'http' && audit ? resultStatus('输出上限',budgetState,'budget') : ''}
+    const checks = (run.mode === 'http' && audit) ? `<section class="check-results" aria-label="测试结果">
+       ${resultStatus('输出上限',budgetState,'budget')}
     </section>` : '';
     const interrupt = failures.length ? `<div class="fp-probe-item-detail" role="status">采样中断，部分请求未发送。重测前请核对已发请求的费用。</div>` : '';
 
-    const probesHtml = (run.probes || []).filter(p => !cache || p.key !== 'prompt_cache').map((p) => {
+    const probesHtml = (run.probes || []).map((p) => {
       const tone = p.status === 'info' ? 'muted' : p.status === 'pass' ? 'ok' : (p.status === 'warn' ? 'warn' : 'alert');
       return `
         <div class="fp-probe-item">
@@ -1181,30 +1370,32 @@
 
     const histHtml = list.slice(0, 6).map((r) => `
       <button type="button" class="fp-hist-chip" data-fp-run="${esc(r.id)}" aria-selected="${String(r.id === run.id)}">
-        ${esc(r.mode.toUpperCase())}${r.groupLabel ? ' / '+esc(r.groupLabel) : ''} · ${esc(r.declaredModel)} · ${r.suite === 'cache' ? '缓存' : '能力 ' + (r.capabilityScore ?? '—')}${r.simulated ? ' · 模拟' : ''}
+        ${esc(r.mode.toUpperCase())}${r.groupLabel ? ' / '+esc(r.groupLabel) : ''} · ${esc(r.declaredModel)} · 能力 ${r.capabilityScore ?? '—'}${r.simulated ? ' · 模拟' : ''}
       </button>
     `).join('');
 
     box.innerHTML = `
       <div class="fp-result-top">
         <div class="fp-result-title">
-          <span class="fp-score-big num">${cacheOnly ? '缓存专项' : '能力 ' + (run.capabilityScore ?? '—')}</span>
-          <span class="fp-badge" data-tone="${authTone(run.authenticity)}">${cacheOnly ? esc(run.declaredModel) : esc(run.verdictLabel)}</span>
+          <span class="fp-score-big num">能力 ${run.capabilityScore ?? '—'}</span>
+          <span class="fp-badge" data-tone="${authTone(run.authenticity)}">${esc(run.verdictLabel)}</span>
+          ${run.groupName && run.groupModelName ? `<span class="fp-badge" data-tone="accent">${esc(run.groupName)} / ${esc(run.groupModelName)}</span>` : ''}
           ${run.simulated ? '<span class="fp-badge" data-tone="accent">离线演示</span>' : ''}
           ${run.safetyBuffering ? '<span class="fp-badge" data-tone="warn">触发安全缓冲</span>' : ''}
         </div>
-        <div class="fp-row-actions ${cacheOnly || exceeded.length || failures.length || run.timeoutCount || Object.values(run.items || {}).includes(null) ? 'hidden' : ''}">
+        <div class="fp-row-actions ${exceeded.length || failures.length || run.timeoutCount || Object.values(run.items || {}).includes(null) ? 'hidden' : ''}">
           <button type="button" class="soft-btn" id="fp-save-baseline" data-run-id="${esc(run.id)}" ${isSavedBase ? 'disabled' : ''}>
             ${isSavedBase ? '已设为参考基线' : '设为参考基线'}
           </button>
         </div>
       </div>
-      <div class="fp-meta-strip ${cacheOnly ? 'hidden' : ''}">
+      <div class="fp-meta-strip">
         <div class="fp-meta-cell"><span>响应标识</span><strong>${esc(run.identityLabel || '—')}</strong></div>
-        <div class="fp-meta-cell"><span>${cacheOnly ? '请求模型' : '分词 EN/ZH/MIX'}</span><strong>${esc(cacheOnly ? run.declaredModel : (run.tokenizerVector || []).join(' / ') || '—')}</strong></div>
-        <div class="fp-meta-cell"><span>${cacheOnly ? '协议' : '单 Token JSD'}</span><strong>${cacheOnly ? esc(protocolLabel) : run.jsd != null ? Number(run.jsd).toFixed(3) : '—'}</strong></div>
+        <div class="fp-meta-cell"><span>分词 EN/ZH/MIX</span><strong>${esc((run.tokenizerVector || []).join(' / ') || '—')}</strong></div>
+        <div class="fp-meta-cell"><span>单 Token JSD</span><strong>${run.jsd != null ? Number(run.jsd).toFixed(3) : '—'}</strong></div>
         <div class="fp-meta-cell"><span>总耗时</span><strong>${run.simulated ? '模拟' : number(run.durationSeconds) + ' s'}</strong></div>
       </div>
+      ${cmpHtml}
       ${checks}
       ${interrupt}
       ${diffBanner}
@@ -1224,6 +1415,7 @@
     }
     local.data = data;
     if (data.progress) local.progress = data.progress;
+    syncGroupControls(data.identification);
     renderKpis(data.summary, data.identification);
     renderCliOptions(data.cliOptions);
     renderMatrix(data.rows);
@@ -1289,9 +1481,13 @@
     local.enrollOpen = false;
     syncFormVisibility();
     try {
+      const { ch, grp, mdl } = currentGroupModel();
       const body = await apiPost('/api/fingerprint/identify', {
         mode: local.identMode,
         engine: local.identEngine,
+        channel: ch,
+        groupId: grp?.id || '',
+        groupModelId: mdl?.id || '',
         pairRunId: local.six ? ($('fp-pair-ref')?.value || '') : '',
         sixChecks: local.six && local.identMode==='http' && local.identEngine==='dubias',
         profile: local.identProfile,
@@ -1476,11 +1672,132 @@
     }
   }
 
+  async function createGroupFromInput() {
+    const input = $('fp-new-group-input');
+    const name = (input?.value || '').trim();
+    if (!name) {
+      local.onToast('请输入新分组名称');
+      input?.focus();
+      return;
+    }
+    const { key: ch, label: chLabel } = activeChannel();
+    try {
+      const body = await apiPost('/api/fingerprint/groups', { name, channel: ch });
+      if (input) input.value = '';
+      if (body.group?.id) {
+        local.selectedGroupByChannel[ch] = body.group.id;
+        local.selectedModelByChannel[`${ch}::${body.group.id}`] = '';
+        local.selectedGroupId = body.group.id;
+        local.selectedGroupModelId = '';
+      }
+      if (body.overview) render(body.overview);
+      local.onToast(`已在「${chLabel}」创建分组「${body.group?.name || name}」`);
+      $('fp-new-model-input')?.focus();
+    } catch (err) {
+      local.onToast(`创建分组失败：${err.message}`);
+    }
+  }
+
+  async function createModelInGroupFromInput() {
+    const { ch, grp } = currentGroupModel();
+    if (!grp) {
+      local.onToast('请先在当前渠道下创建分组');
+      return;
+    }
+    const input = $('fp-new-model-input');
+    const name = (input?.value || '').trim();
+    if (!name) {
+      local.onToast('请输入分组下的模型名称');
+      input?.focus();
+      return;
+    }
+    try {
+      const body = await apiPost(`/api/fingerprint/groups/${encodeURIComponent(grp.id)}/models`, { name });
+      if (input) input.value = '';
+      if (body.model?.id) {
+        local.selectedGroupByChannel[ch] = grp.id;
+        local.selectedModelByChannel[`${ch}::${grp.id}`] = body.model.id;
+        local.selectedGroupId = grp.id;
+        local.selectedGroupModelId = body.model.id;
+        applyGroupModelInputs(body.model);
+      }
+      if (body.overview) render(body.overview);
+      local.onToast(`已在「${grp.name}」下新增模型「${body.model?.name || name}」`);
+    } catch (err) {
+      local.onToast(`新增模型失败：${err.message}`);
+    }
+  }
+
+  async function deleteGroupById(groupId) {
+    const ch = activeChannel().key;
+    try {
+      const res = await fetch(`/api/fingerprint/groups/${encodeURIComponent(groupId)}`, {
+        method: 'DELETE',
+        headers: { 'X-Bench-Fingerprint': '1' },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+      if (local.selectedGroupByChannel[ch] === groupId) {
+        local.selectedGroupByChannel[ch] = '';
+      }
+      delete local.selectedModelByChannel[`${ch}::${groupId}`];
+      if (local.selectedGroupId === groupId) {
+        local.selectedGroupId = '';
+        local.selectedGroupModelId = '';
+      }
+      if (body.overview) render(body.overview);
+      local.onToast('已删除分组');
+    } catch (err) {
+      local.onToast(`删除分组失败：${err.message}`);
+    }
+  }
+
+  async function deleteGroupModelById(groupId, modelId) {
+    const ch = activeChannel().key;
+    try {
+      const res = await fetch(`/api/fingerprint/groups/${encodeURIComponent(groupId)}/models/${encodeURIComponent(modelId)}`, {
+        method: 'DELETE',
+        headers: { 'X-Bench-Fingerprint': '1' },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+      if (local.selectedModelByChannel[`${ch}::${groupId}`] === modelId) {
+        local.selectedModelByChannel[`${ch}::${groupId}`] = '';
+      }
+      if (local.selectedGroupModelId === modelId) local.selectedGroupModelId = '';
+      if (body.overview) render(body.overview);
+      local.onToast('已移除分组下模型');
+    } catch (err) {
+      local.onToast(`移除模型失败：${err.message}`);
+    }
+  }
+
   async function saveIdentSnapshot(runId) {
     try {
-      const body = await apiPost('/api/fingerprint/ident-snapshot', { runId });
+      const { ch } = currentGroupModel();
+      let { grp, mdl } = currentGroupModel();
+      const run = (local.data?.identification?.runs || []).find((r) => r.id === runId);
+      if (!grp) {
+        const gRes = await apiPost('/api/fingerprint/groups', { name: '默认分组', channel: ch });
+        grp = gRes.group;
+        local.selectedGroupByChannel[ch] = grp.id;
+        local.selectedGroupId = grp.id;
+      }
+      if (!mdl) {
+        const mName = (run?.claimedModel || run?.topMatches?.[0]?.model || $('fp-id-model')?.value || '默认模型').trim();
+        const mRes = await apiPost(`/api/fingerprint/groups/${encodeURIComponent(grp.id)}/models`, { name: mName });
+        mdl = mRes.model;
+        local.selectedModelByChannel[`${ch}::${grp.id}`] = mdl.id;
+        local.selectedGroupModelId = mdl.id;
+      }
+      const body = await apiPost('/api/fingerprint/ident-snapshot', {
+        runId,
+        channel: ch,
+        groupId: grp.id,
+        groupModelId: mdl.id,
+      });
       if (body.overview) render(body.overview);
-      local.onToast('已将该次实测保存为信道漂移快照（后续同端点盲测将自动对比）');
+      local.onToast(`已将信道快照存入「${grp.name} / ${mdl.name}」`);
     } catch (err) {
       local.onToast(`保存信道快照失败：${err.message}`);
     }
@@ -1558,9 +1875,13 @@
     syncFormVisibility();
     try {
       const isCli = local.probeMode === 'cli';
+      const { ch, grp, mdl } = currentGroupModel();
       const body = await apiPost('/api/fingerprint/probe', {
         mode: local.probeMode,
         suite: local.probeSuite,
+        channel: ch,
+        groupId: grp?.id || '',
+        groupModelId: mdl?.id || '',
         protocol: $('fp-protocol-select')?.value || local.probeProtocol,
         ...(isCli ? {} : httpConfig()),
         cliAgent: $('fp-cli-select')?.value || local.probeCli,
@@ -1583,7 +1904,13 @@
 
   async function saveBaseline(runId) {
     try {
-      const body = await apiPost('/api/fingerprint/baseline', { runId });
+      const { ch, grp, mdl } = currentGroupModel();
+      const body = await apiPost('/api/fingerprint/baseline', {
+        runId,
+        channel: ch,
+        groupId: grp?.id || '',
+        groupModelId: mdl?.id || '',
+      });
       if (body.overview) render(body.overview);
       local.onToast('已将该次探针保存为参考基线（仅隔离目录）');
     } catch (err) {
@@ -1620,17 +1947,96 @@
       syncFormVisibility();
       if (local.bankOpen) refreshBankList();
     });
+    $('fp-group-toggle-btn')?.addEventListener('click', () => {
+      local.groupDrawerOpen = !local.groupDrawerOpen;
+      syncGroupControls(local.data?.identification);
+    });
+    $('fp-group-add-btn')?.addEventListener('click', () => {
+      local.groupDrawerOpen = true;
+      syncGroupControls(local.data?.identification);
+      $('fp-new-group-input')?.focus();
+    });
+    $('fp-model-add-btn')?.addEventListener('click', () => {
+      local.groupDrawerOpen = true;
+      syncGroupControls(local.data?.identification);
+      if (local.selectedGroupId) $('fp-new-model-input')?.focus();
+      else $('fp-new-group-input')?.focus();
+    });
+    $('fp-new-group-submit')?.addEventListener('click', createGroupFromInput);
+    $('fp-new-model-submit')?.addEventListener('click', createModelInGroupFromInput);
+    $('fp-new-group-input')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); createGroupFromInput(); }
+    });
+    $('fp-new-model-input')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); createModelInGroupFromInput(); }
+    });
+    $('fp-group-select')?.addEventListener('change', (ev) => {
+      const ch = activeChannel().key;
+      local.selectedGroupByChannel[ch] = ev.target.value;
+      local.selectedModelByChannel[`${ch}::${ev.target.value}`] = '';
+      local.selectedGroupId = ev.target.value;
+      local.selectedGroupModelId = '';
+      syncGroupControls(local.data?.identification);
+      const { mdl } = currentGroupModel();
+      applyGroupModelInputs(mdl);
+      if (local.data) {
+        renderIdentResult(local.data.identification);
+        renderProbeResult(local.data.probeRuns, local.data.probeBaselines);
+      }
+    });
+    $('fp-group-model-select')?.addEventListener('change', (ev) => {
+      const ch = activeChannel().key;
+      const gid = local.selectedGroupByChannel[ch] || local.selectedGroupId;
+      local.selectedModelByChannel[`${ch}::${gid}`] = ev.target.value;
+      local.selectedGroupModelId = ev.target.value;
+      syncGroupControls(local.data?.identification);
+      const { mdl } = currentGroupModel();
+      applyGroupModelInputs(mdl);
+      if (local.data) {
+        renderIdentResult(local.data.identification);
+        renderProbeResult(local.data.probeRuns, local.data.probeBaselines);
+      }
+    });
+    $('fp-group-list')?.addEventListener('click', (ev) => {
+      const delGrp = ev.target.closest('[data-del-group]');
+      if (delGrp) {
+        ev.stopPropagation();
+        deleteGroupById(delGrp.dataset.delGroup);
+        return;
+      }
+      const delMdl = ev.target.closest('[data-del-model-id]');
+      if (delMdl) {
+        ev.stopPropagation();
+        deleteGroupModelById(delMdl.dataset.delGroupId, delMdl.dataset.delModelId);
+        return;
+      }
+      const row = ev.target.closest('.fp-group-model-row');
+      if (row) {
+        const ch = activeChannel().key;
+        local.selectedGroupByChannel[ch] = row.dataset.groupId;
+        local.selectedModelByChannel[`${ch}::${row.dataset.groupId}`] = row.dataset.groupModelId;
+        local.selectedGroupId = row.dataset.groupId;
+        local.selectedGroupModelId = row.dataset.groupModelId;
+        syncGroupControls(local.data?.identification);
+        const { mdl } = currentGroupModel();
+        applyGroupModelInputs(mdl);
+        if (local.data) {
+          renderIdentResult(local.data.identification);
+          renderProbeResult(local.data.probeRuns, local.data.probeBaselines);
+        }
+      }
+    });
     $('fp-bank-update-btn')?.addEventListener('click', updateDubiasBank);
     $('fp-bank-rollback-btn')?.addEventListener('click', rollbackDubiasBank);
 
-    $('fp-tab-identify')?.addEventListener('click', () => { local.activeTab = 'identify'; syncFormVisibility(); });
-    $('fp-tab-probe')?.addEventListener('click', () => { local.activeTab = 'probe'; syncFormVisibility(); });
-    $('fp-tab-desktop-tools')?.addEventListener('click', () => { local.activeTab = 'desktop-tools'; syncFormVisibility(); });
+    $('fp-tab-identify')?.addEventListener('click', () => { local.activeTab = 'identify'; syncFormVisibility(); syncChannelView(); });
+    $('fp-tab-probe')?.addEventListener('click', () => { local.activeTab = 'probe'; syncFormVisibility(); syncChannelView(); });
+    $('fp-tab-desktop-tools')?.addEventListener('click', () => { local.activeTab = 'desktop-tools'; syncFormVisibility(); syncChannelView(); });
 
     // Blind Identification controls
-    $('fp-id-mode-http')?.addEventListener('click', () => { local.identMode = 'http'; syncFormVisibility(); });
-    $('fp-id-mode-cli')?.addEventListener('click', () => { local.identMode = 'cli'; syncFormVisibility(); });
-    $('fp-id-mode-desktop')?.addEventListener('click', () => { local.identMode = 'desktop'; syncFormVisibility(); });
+    $('fp-id-mode-http')?.addEventListener('click', () => { local.identMode = 'http'; syncFormVisibility(); syncChannelView(); });
+    $('fp-id-mode-cli')?.addEventListener('click', () => { local.identMode = 'cli'; syncFormVisibility(); syncChannelView(); });
+    $('fp-id-mode-desktop')?.addEventListener('click', () => { local.identMode = 'desktop'; syncFormVisibility(); syncChannelView(); });
     $('fp-id-eng-dubias')?.addEventListener('click', () => {
       local.identEngine = 'dubias';
       const simEl = $('fp-id-sim-select');
@@ -1673,7 +2079,7 @@
     $('fp-id-prof-standard')?.addEventListener('click', () => { local.identProfile = 'standard'; syncFormVisibility(); });
     $('fp-id-prof-deep')?.addEventListener('click', () => { local.identProfile = 'deep'; syncFormVisibility(); });
     $('fp-id-tok-select')?.addEventListener('change', renderEtaBanners);
-    $('fp-id-cli-select')?.addEventListener('change', renderEtaBanners);
+    $('fp-id-cli-select')?.addEventListener('change', (ev) => { local.identCli = ev.target.value; renderEtaBanners(); syncChannelView(); });
     for(const [id,value] of [['fp-check-six',true],['fp-check-short',false]]){
       $(id)?.addEventListener('click',()=>{local.six=value;syncFormVisibility()});
     }
@@ -1681,7 +2087,7 @@
     $('fp-id-cancel-btn')?.addEventListener('click', cancelActive);
 
     // Desktop Harvest controls
-    $('fp-desk-client')?.addEventListener('change', (ev) => { local.deskClient = ev.target.value; });
+    $('fp-desk-client')?.addEventListener('change', (ev) => { local.deskClient = ev.target.value; syncChannelView(); });
     $('fp-desk-pack-mode')?.addEventListener('change', (ev) => {
       local.deskPackMode = ev.target.value;
       renderDesktopHarvestPanel(local.data?.desktopHarvest);
@@ -1722,9 +2128,8 @@
     });
 
     // Degradation Probe controls
-    $('fp-mode-http')?.addEventListener('click', () => { local.probeMode = 'http'; syncFormVisibility(); });
-    $('fp-mode-cli')?.addEventListener('click', () => { local.probeMode = 'cli'; syncFormVisibility(); });
-    $('fp-suite-cache')?.addEventListener('click', () => { local.probeSuite = 'cache'; syncFormVisibility(); });
+    $('fp-mode-http')?.addEventListener('click', () => { local.probeMode = 'http'; syncFormVisibility(); syncChannelView(); });
+    $('fp-mode-cli')?.addEventListener('click', () => { local.probeMode = 'cli'; syncFormVisibility(); syncChannelView(); });
     $('fp-suite-quick')?.addEventListener('click', () => { local.probeSuite = 'quick'; syncFormVisibility(); });
     $('fp-suite-full')?.addEventListener('click', () => { local.probeSuite = 'full'; syncFormVisibility(); });
     $('fp-id-protocol')?.addEventListener('change', () => {
@@ -1736,7 +2141,7 @@
       syncFormVisibility();
     });
     $('fp-runs-select')?.addEventListener('change', renderEtaBanners);
-    $('fp-cli-select')?.addEventListener('change', renderEtaBanners);
+    $('fp-cli-select')?.addEventListener('change', (ev) => { local.probeCli = ev.target.value; renderEtaBanners(); syncChannelView(); });
     $('fp-run-btn')?.addEventListener('click', executeProbe);
     $('fp-probe-cancel-btn')?.addEventListener('click', cancelActive);
 
@@ -1895,15 +2300,15 @@
           if (!$('fp-provider-drawer').hidden) document.activeElement?.blur();
         }
         $('page-fingerprint').scrollTop=0;
-      } else if (target.startsWith('fingerprint-cache') || target === 'fingerprint-budget' || target === 'fingerprint-quick') {
+      } else if (target === 'fingerprint-budget' || target === 'fingerprint-quick') {
         local.activeTab = 'probe';
         local.probeMode = 'http';
-        local.probeSuite = target === 'fingerprint-quick' ? 'quick' : target === 'fingerprint-budget' ? 'full' : 'cache';
+        local.probeSuite = target === 'fingerprint-quick' ? 'quick' : 'full';
         syncFormVisibility();
         if (local.data?.useLiveHost === false && local.data?.isCapture === true) {
-          $('fp-protocol-select').value = target.endsWith('control') || target.endsWith('budget') ? 'responses' : 'openai';
+          $('fp-protocol-select').value = target.endsWith('budget') ? 'responses' : 'openai';
           $('fp-protocol-select').dispatchEvent(new Event('change'));
-          $('fp-sim-select').value = target.endsWith('missing') ? 'cache_missing' : target.endsWith('control') ? 'cache_control' : target.endsWith('interrupt') ? 'cache_interrupt' : target.endsWith('budget') ? 'budget_over' : 'verified';
+          $('fp-sim-select').value = target.endsWith('budget') ? 'budget_over' : 'verified';
           $('fp-sim-select').dispatchEvent(new Event('change'));
           await executeProbe();
         }

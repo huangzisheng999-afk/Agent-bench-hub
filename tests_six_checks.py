@@ -45,7 +45,7 @@ def verify_export(run):
     assert data['checks'] == run['checks'] and len(data['referenceDigest']) == 64
     assert not any(s in body for s in (FAKE, 'http://', 'https://', '"apiKey"', '"prompt"', '"text"', '"errors"', '"target"'))
     assert [r['name'] for r in run['checks']] == list(S.NAMES)
-    assert len(run['checks']) == 6
+    assert len(run['checks']) == 5
     inspected=verify_report.verify({'record':body,'sha256':run['evidenceDigest']})
     assert inspected['verdict']==run['verdict']
     return data
@@ -84,19 +84,19 @@ def test_six_cases_and_budget(bench, scenario, verdict):
     a = verify_export(r)['audit']
     assert r['verdict']==verdict and r['simulated']
     assert len(r['challengeEvidence']) == r['samplesRequested'] == r['samplesValid'] == 6
-    assert a['requests']==a['limit']==35 and len(a['observations'])==35
-    assert [s[0] for s in steps] == list(range(1,36)) and all(t==35 for _,t,_ in steps)
-    assert len(a['tasks'])==8 and len(a['tools'])==6 and len(a['cache']['rows'])==4
+    assert a['requests']==a['limit']==31 and len(a['observations'])==31
+    assert [s[0] for s in steps] == list(range(1,32)) and all(t==31 for _,t,_ in steps)
+    assert len(a['tasks'])==8 and len(a['tools'])==6 and 'cache' not in a
     assert all(t['passed'] for t in a['tools'])
     assert len(r['tokenizer']['baselines'])==3 and [len(x) for x in r['tokenizer']['repeatCounts']]==[3,3]
     assert a['knowledge'] is None and len(a['batchTops'])==2
     if scenario=='ds1214_triple':
         assert r['tokenizer']['repeatChanges']==2
-        assert a['cache']['state']=='partial' and r['checks'][3]['value']=='6/8 通过'
+        assert r['checks'][3]['value']=='6/8 通过'
         assert r['checks'][2]['tone']=='alert' and not r['crossCheck']['agreed']
     else:
         assert r['tokenizer']['repeatChanges']==0
-        assert a['cache']['state']=='observed' and r['checks'][3]['value']=='8/8 通过'
+        assert r['checks'][3]['value']=='8/8 通过'
 
 
 def test_pamela_bimodal_and_custom_provenance(bench):
@@ -122,7 +122,7 @@ def test_no_cross_profile_history_or_stale_scores(bench):
     bench.save_ident_snapshot(r['id'])
     other = bench.run_identification(payload(includeTokenizer=False))
     assert other.get('driftCompare') is None
-    assert other['audit']['requests']==24 and not other['tokenizer']['supported']
+    assert other['audit']['requests']==20 and not other['tokenizer']['supported']
     repeat = bench.run_identification(payload(includeTokenizer=False,simScenario='ds1214_stale_1017'))
     assert repeat['driftCompare']['basis']=='previous' and repeat['driftCompare']['top1Changed']
     changed = deepcopy(r)
@@ -134,13 +134,13 @@ def test_no_cross_profile_history_or_stale_scores(bench):
 def test_short_alias_not_a_snapshot_and_only_exact_kbf(bench):
     alias = bench.run_identification(payload(model='ds1214',includeTokenizer=False),record=False)
     assert alias['referenceMode']=='alias' and alias['checks'][1]['value']=='别名映射'
-    assert alias['audit']['knowledge'] is None and alias['audit']['limit']==24
+    assert alias['audit']['knowledge'] is None and alias['audit']['limit']==20
     assert not S.find_reference('gpt-6.2-astra-latest')
     assert not S.find_reference('incorrect-provider/gpt-6.2-astra')
     k = bench.run_identification(payload(model='gpt-6.2-astra'),record=False)
     kb = k['audit']['knowledge']
     assert kb['valid']==kb['match']==kb['total']>0 and len(kb['groups'])==6
-    assert k['audit']['limit']==41 and k['audit']['requests']==41
+    assert k['audit']['limit']==37 and k['audit']['requests']==37
     assert 'knowledgeDigest' in verify_export(k)['audit']
 
 
@@ -160,7 +160,29 @@ def test_bad_config_pre_cancel_and_auth_stops(bench,monkeypatch):
     monkeypatch.setattr(PB,'_http_call',reject)
     with pytest.raises(ValueError,match='首批') as err:
         bench.run_identification(payload(endpoint=LOCAL))
-    assert 0<len(called)<=3 and FAKE not in str(err.value)
+    assert 0<len(called)<=3 and 'HTTP 401' in str(err.value) and FAKE not in str(err.value)
+    assert not bench.ident_runs
+
+
+@pytest.mark.parametrize('exc_factory,expected_parts', [
+    (lambda: RuntimeError('HTTP 403: {"error":{"message":"Insufficient account balance ' + FAKE + '"}}'),
+     ('HTTP 403', 'Insufficient account balance', '余额')),
+    (lambda: RuntimeError('HTTP 429: rate limit exceeded'), ('HTTP 429', '限流')),
+    (lambda: TimeoutError('探针请求超时'), ('超时',)),
+    (lambda: PB.ProbeTransportError('网络连接中断'), ('网络连接中断',)),
+])
+def test_six_batch_zero_reports_exact_failure_and_redacts(bench, monkeypatch, exc_factory, expected_parts):
+    calls = []
+    def fail(**kwargs):
+        calls.append(1)
+        raise exc_factory()
+    monkeypatch.setattr(PB, '_http_call', fail)
+    with pytest.raises(ValueError) as err:
+        bench.run_identification(payload(endpoint=LOCAL))
+    msg = str(err.value)
+    assert len(calls) <= 3 and FAKE not in msg
+    for part in expected_parts:
+        assert part in msg
     assert not bench.ident_runs
 
 
@@ -277,7 +299,7 @@ def test_pair_same_questions_only_and_unsupported_pairs_rejected(bench):
         bench.run_identification(payload(pairRunId=original['id']))
 
 
-@pytest.mark.parametrize('case',['ok','missing','partial','duplicate','bad_range','identity','limited'])
+@pytest.mark.parametrize('case',['ok','partial','duplicate','bad_range','identity','limited'])
 def test_http_six_complete_flow(monkeypatch,bench,case):
     data={}
     n=iter([0,1])
@@ -308,10 +330,7 @@ def test_http_six_complete_flow(monkeypatch,bench,case):
                  text=data.get(p,'{}'),toolCalls=[],systemFingerprint=FAKE,attempts=1)
         if p=='group 1 challenge 2' and case=='partial':
             out.update(truncated=True)
-        if kw.get('cache_system'):
-            if case!='missing':
-                out.update(promptTokens=2030,cacheReadTokens=1800 if p in ('Reply A2','Reply A3') else 0)
-        elif kw.get('tools'):
+        if kw.get('tools'):
             out.update(toolCalls=[],text='未调用')
         return out
     monkeypatch.setattr(PB,'_http_call',stub)
@@ -320,14 +339,13 @@ def test_http_six_complete_flow(monkeypatch,bench,case):
     x=verify_export(result)
     assert FAKE not in json.dumps(result)
     assert len(x['challengeEvidence'])==6
-    assert len(calls)==x['audit']['requests']==(7 if case=='limited' else 24)
-    assert x['audit']['cache']['state']==('missing' if case=='missing' else 'interrupted' if case=='limited' else 'observed')
+    assert len(calls)==x['audit']['requests']==(7 if case=='limited' else 20)
+    assert 'cache' not in x['audit']
     if case=='limited':
         assert x['audit']['stopped'] and x['audit']['observations'][-1]['httpStatus']==429
         assert all(i['passed'] is None for i in x['audit']['tasks']+x['audit']['tools'])
     else:
         assert x['checks'][4]['value']=='0/6 通过' and x['checks'][3]['value']=='0/8 通过'
-        assert len({q['system'] for q in calls[-4:]})==2
     if case in ('partial','duplicate','bad_range','identity'):
         assert x['verdict']=='WATCH_DRIFT'
         if case!='identity':
@@ -349,17 +367,12 @@ def test_abort_mid_run_leaves_no_snapshot(bench):
 def test_local_verifier_can_detect_inconsistent_and_modified_record(bench):
     r=bench.run_identification(payload(),record=False)
     env=dict(record=r['evidenceJSON'],sha256=r['evidenceDigest'])
-    assert verify_report.verify(env)['cache']=='observed'
+    assert verify_report.verify(env)['requests']==31
     with pytest.raises(ValueError,match='摘要'):
         verify_report.verify(dict(env,record=env['record']+' '))
     r['audit']['tasks'][0]['passed']=False
     S.seal(r)
     with pytest.raises(ValueError,match='通过数'):
-        verify_report.verify(dict(record=r['evidenceJSON'],sha256=r['evidenceDigest']))
-    r['audit']['tasks'][0]['passed']=True
-    r['audit']['cache']['rows'][0]['read']=6000
-    S.seal(r)
-    with pytest.raises(ValueError,match='缓存'):
         verify_report.verify(dict(record=r['evidenceJSON'],sha256=r['evidenceDigest']))
 
 

@@ -9,7 +9,7 @@ from collab_design import HEX, MAX_UPLOAD
 
 PAGE = 'Agent Bench · 苔石工作台'
 BASELINE = Path(__file__).with_name('focus-baseline.json')
-KEYS = frozenset('sidebar brand nav source banner gauge metrics analysis track bar scope table drawer model warning cachebase meter provider providerpick customapi sixcell sixproof'.split())
+KEYS = frozenset('sidebar brand nav source banner gauge metrics analysis track bar scope table drawer model warning meter provider providerpick customapi sixcell sixproof'.split())
 LINES={'arc','ice','rain','cloud','sun','bolt','sunlight','mist','beam'}
 TAG = re.compile(r'\[bench\.focus\.([a-z]+)\]$')
 

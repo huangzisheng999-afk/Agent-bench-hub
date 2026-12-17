@@ -707,15 +707,27 @@ class BenchBackendState:
             model = str(payload.get('model') or '').strip()
             runs = int(payload.get('runs') or 1)
             sim_scene = payload.get('simulateScenario') if not self.use_live_host else None
-            if not self.use_live_host and sim_scene not in ('verified', 'degraded', 'relay_swap', 'cache_missing', 'cache_control', 'budget_over', 'cache_interrupt'):
+            if not self.use_live_host and sim_scene not in ('verified', 'degraded', 'relay_swap', 'budget_over'):
                 sim_scene = 'verified'
 
             eta_info = self.PB.estimate_probe_eta(mode=mode, suite=suite, runs=runs, cli_agent=cli_agent)
             started_mono = self._begin_fp_progress('probe', mode, eta_info)
 
             group_label = self.PB.group_name(payload.get('groupLabel'), api_key) if mode == 'http' else ''
+            channel = self.model_identifier.resolve_payload_channel(payload)
+            group_id = str(payload.get('groupId') or '').strip()
+            group_model_id = str(payload.get('groupModelId') or '').strip()
+            grp, mdl = self.model_identifier.get_group_model(group_id, group_model_id, channel=channel) if (group_id and group_model_id) else (None, None)
             _, target_key = self.PB.probe_target(mode, protocol, cli_agent, model, endpoint, group_label)
             baseline = self.fingerprint_engine.get_probe_baseline(target_key + ':' + suite)
+            seed_override = None
+            if mdl:
+                grp_base = (mdl.get('probeBaselines') or {}).get(suite)
+                if isinstance(grp_base, dict) and grp_base.get('key') == target_key:
+                    baseline = grp_base
+                snap = mdl.get('snapshot')
+                if not baseline and isinstance(snap, dict) and isinstance(snap.get('taskSeed'), int) and snap.get('taskVersion') == self.MI.SC.task_version():
+                    seed_override = snap['taskSeed']
             result = self.PB.run_probe_suite(
                 group_label=group_label,
                 mode=mode,
@@ -726,12 +738,21 @@ class BenchBackendState:
                 cli_agent=cli_agent,
                 model=model,
                 runs=runs,
+                seed=seed_override,
                 baseline=baseline,
                 allow_network=self.use_live_host,
                 simulate_scenario=sim_scene,
                 on_progress=lambda d, t, s: self._step_fp_progress(started_mono, eta_info['typicalSec'], d, t, s),
                 cancel_event=self._probe_cancel,
             )
+            result['channel'] = channel
+            if grp and mdl:
+                result['groupId'] = grp['id']
+                result['groupName'] = grp['name']
+                result['groupChannel'] = grp.get('channel') or channel
+                result['groupModelId'] = mdl['id']
+                result['groupModelName'] = mdl['name']
+                result['snapshotCompare'] = self.model_identifier.build_probe_snapshot_compare(grp['id'], mdl['id'], result)
             self.fingerprint_engine.record_probe_run(result)
         finally:
             with self._lock:
@@ -742,10 +763,25 @@ class BenchBackendState:
         self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
         return {'run': result, 'overview': overview}
 
-    def save_probe_baseline(self, run_id: str) -> dict[str, Any]:
+    def save_probe_baseline(
+        self,
+        run_id: str,
+        *,
+        group_id: str = '',
+        group_model_id: str = '',
+        channel: str = '',
+    ) -> dict[str, Any]:
         snap = self.fingerprint_engine.set_probe_baseline(run_id)
         if snap is None:
             raise ValueError('未找到对应的探针记录')
+        run_obj = next((r for r in self.fingerprint_engine.list_probe_runs() if r.get('id') == run_id), None)
+        gid = str(group_id or (run_obj or {}).get('groupId') or '').strip()
+        mid = str(group_model_id or (run_obj or {}).get('groupModelId') or '').strip()
+        ch = str(channel or (run_obj or {}).get('groupChannel') or (run_obj or {}).get('channel') or '').strip()
+        if gid and mid:
+            grp, mdl = self.model_identifier.get_group_model(gid, mid, channel=ch or None)
+            if grp and mdl:
+                self.model_identifier.save_group_probe_baseline(gid, mid, snap)
         overview = self.build_fingerprint_payload()
         self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
         return {'baseline': snap, 'overview': overview}
@@ -1292,11 +1328,17 @@ def create_app(state: BenchBackendState) -> FastAPI:
     @api.post('/api/fingerprint/baseline')
     async def post_fingerprint_baseline(request: Request, payload: dict[str, Any]):
         guard_fingerprint(request)
-        run_id = str((payload or {}).get('runId') or '').strip()
+        p = payload or {}
+        run_id = str(p.get('runId') or '').strip()
         if not run_id:
             raise HTTPException(status_code=422, detail='runId required')
         try:
-            res = state.save_probe_baseline(run_id)
+            res = state.save_probe_baseline(
+                run_id,
+                group_id=str(p.get('groupId') or '').strip(),
+                group_model_id=str(p.get('groupModelId') or '').strip(),
+                channel=str(p.get('channel') or p.get('provider') or '').strip(),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
         return JSONResponse(res, headers={'Cache-Control': 'no-store'})
@@ -1400,17 +1442,75 @@ def create_app(state: BenchBackendState) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return JSONResponse({**res, 'overview': state.build_fingerprint_payload()}, headers={'Cache-Control': 'no-store'})
 
+    @api.get('/api/fingerprint/groups')
+    async def get_fingerprint_groups(channel: str = ''):
+        return JSONResponse(
+            {'groups': state.model_identifier.list_groups(channel=channel or None)},
+            headers={'Cache-Control': 'no-store'},
+        )
+
+    @api.post('/api/fingerprint/groups')
+    async def post_fingerprint_group(request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        p = payload or {}
+        try:
+            channel = str(p.get('channel') or p.get('provider') or '').strip()
+            grp = state.model_identifier.create_group(str(p.get('name') or ''), channel=channel)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        overview = state.build_fingerprint_payload()
+        state.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return JSONResponse({'group': grp, 'overview': overview}, headers={'Cache-Control': 'no-store'})
+
+    @api.delete('/api/fingerprint/groups/{group_id}')
+    async def delete_fingerprint_group(request: Request, group_id: str):
+        guard_fingerprint(request)
+        if not state.model_identifier.delete_group(group_id):
+            raise HTTPException(status_code=404, detail='未找到指定分组')
+        overview = state.build_fingerprint_payload()
+        state.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return JSONResponse({'removed': group_id, 'overview': overview}, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/groups/{group_id}/models')
+    async def post_fingerprint_group_model(request: Request, group_id: str, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        p = payload or {}
+        try:
+            mdl, grp = state.model_identifier.create_group_model(group_id, str(p.get('name') or ''))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        overview = state.build_fingerprint_payload()
+        state.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return JSONResponse({'model': mdl, 'group': grp, 'overview': overview}, headers={'Cache-Control': 'no-store'})
+
+    @api.delete('/api/fingerprint/groups/{group_id}/models/{model_id}')
+    async def delete_fingerprint_group_model(request: Request, group_id: str, model_id: str):
+        guard_fingerprint(request)
+        if not state.model_identifier.delete_group_model(group_id, model_id):
+            raise HTTPException(status_code=404, detail='未找到指定模型')
+        overview = state.build_fingerprint_payload()
+        state.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return JSONResponse({'removed': model_id, 'overview': overview}, headers={'Cache-Control': 'no-store'})
+
     @api.post('/api/fingerprint/ident-snapshot')
     async def post_fingerprint_ident_snapshot(request: Request, payload: dict[str, Any]):
         guard_fingerprint(request)
-        run_id = str((payload or {}).get('runId') or '').strip()
+        p = payload or {}
+        run_id = str(p.get('runId') or '').strip()
         if not run_id:
             raise HTTPException(status_code=422, detail='runId required')
         try:
-            snap = state.model_identifier.save_ident_snapshot(run_id)
+            snap = state.model_identifier.save_ident_snapshot(
+                run_id,
+                group_id=str(p.get('groupId') or '').strip(),
+                group_model_id=str(p.get('groupModelId') or '').strip(),
+                channel=str(p.get('channel') or p.get('provider') or '').strip(),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-        return JSONResponse({'snapshot': snap, 'overview': state.build_fingerprint_payload()}, headers={'Cache-Control': 'no-store'})
+        overview = state.build_fingerprint_payload()
+        state.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return JSONResponse({'snapshot': snap, 'overview': overview}, headers={'Cache-Control': 'no-store'})
 
     @api.post('/api/fingerprint/cancel')
     async def post_fingerprint_cancel(request: Request):
