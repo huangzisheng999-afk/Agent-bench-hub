@@ -1,0 +1,12 @@
+{
+  "action": "#2c5a79",
+  "hover": "#2f5f7f",
+  "pressed": "#173346",
+  "radius": "10px",
+  "segment": "#f9fdff",
+  "tray": "#e8f0f5",
+  "winhover": "#cfe6f9",
+  "winradius": "8px",
+  "winring": "#214965",
+  "winwidth": "2px"
+}

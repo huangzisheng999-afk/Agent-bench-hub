@@ -1,0 +1,1950 @@
+/* Model Fingerprint, Blind Attribution (HTTP / CLI / Desktop Harvest), Local Proxy, MCP & Degradation Controller */
+(function () {
+  const $ = (id) => document.getElementById(id);
+
+  function esc(v) {
+    return String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtDur(sec) {
+    const s = Math.max(1, Math.round(Number(sec) || 0));
+    if (s < 60) return `${s} 秒`;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return r ? `${m} 分 ${String(r).padStart(2, '0')} 秒` : `${m} 分钟`;
+  }
+
+  function fmtFinishClock(offsetSec) {
+    const dt = new Date(Date.now() + Math.max(0, Number(offsetSec) || 0) * 1000);
+    const hh = String(dt.getHours()).padStart(2, '0');
+    const mm = String(dt.getMinutes()).padStart(2, '0');
+    const ss = String(dt.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  const copyTimers = new WeakMap();
+
+  async function copyText(text, label, button) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        try {
+          ta.select();
+          if (!document.execCommand('copy')) throw new Error('Copy unavailable');
+        } finally {
+          ta.remove();
+          button.focus({ preventScroll: true });
+        }
+      }
+      const original = button.dataset.label || button.textContent;
+      clearTimeout(copyTimers.get(button));
+      button.dataset.label = original;
+      button.textContent = '已复制';
+      copyTimers.set(button, setTimeout(() => {
+        button.textContent = original;
+        delete button.dataset.label;
+        copyTimers.delete(button);
+      }, 1500));
+      local.onToast(`已复制${label}`);
+    } catch {
+      local.onToast(`复制${label}失败，请手动全选文本框复制`);
+    }
+  }
+
+  const local = {
+    data: null,
+    provider: 'go',
+    providerModels: { go:{}, d1:{}, custom:{} },
+    custom: {}, profile: null, drafts: new Map(),
+    activeTab: 'identify', // 'identify' | 'probe' | 'desktop-tools'
+    bankOpen: false,
+    bankQuery: '',
+    bankItems: [],
+    bankTotalMatched: 0,
+    filter: 'all',
+    search: '',
+    selectedAgent: null,
+    selectedRunId: null,
+    selectedIdentId: null,
+    enrollOpen: false,
+    // L1 Blind Identification form state
+    identMode: 'http', // 'http' | 'cli' | 'desktop'
+    identEngine: 'dubias', // 'dubias' | 'pamela'
+    six: false, proofId:null,
+    identProfile: 'standard',
+    identProtocol: 'openai',
+    identCli: 'codex',
+    identSim: 'ds1214_match',
+    identRunning: false,
+    // Desktop Harvest state
+    deskClient: 'antigravity',
+    deskPackMode: 'dubias',
+    deskBusy: false,
+    // L1 Degradation probe form state
+    probeMode: 'http',
+    probeSuite: 'quick',
+    probeProtocol: 'openai',
+    probeCli: 'codex',
+    probeRuns: 1,
+    probeSim: 'verified',
+    running: false,
+    // Real-time progress from backend
+    progress: { active: false },
+    // Proxy poll timer
+    proxyBusy: false,
+    // Fetched /v1/models lists per workbench tab
+    fetchedModels: { identify: [], probe: [] },
+    fetchingModels: false,
+    onToast: () => {},
+  };
+
+  function riskTone(level) {
+    if (level === 'degraded') return 'alert';
+    if (level === 'watch') return 'warn';
+    if (level === 'normal') return 'ok';
+    return 'muted';
+  }
+
+  function identityTone(st) {
+    if (st === 'mismatch') return 'alert';
+    if (st === 'multi' || st === 'override') return 'accent';
+    if (st === 'matched') return 'ok';
+    return 'muted';
+  }
+
+  function authTone(auth) {
+    if (auth === 'verified') return 'ok';
+    if (auth === 'watch') return 'warn';
+    if (auth === 'suspicious' || auth === 'mismatch') return 'alert';
+    return 'muted';
+  }
+
+  function fmtPct(v) {
+    return v == null || !Number.isFinite(Number(v)) ? '—' : `${(Number(v) * 100).toFixed(1)}%`;
+  }
+
+  function fmtNum(v, suffix = '') {
+    return v == null || !Number.isFinite(Number(v)) ? '—' : `${Number(v).toFixed(1)}${suffix}`;
+  }
+
+  // ---- ETA & Estimated Finish Clock calculators (aligned with backend) ----
+  function etaMarkup(total, minS, maxS, typS, extra) {
+    return `<div class="fp-time-grid">
+      <span>预计步骤<strong>${total} 步</strong></span>
+      <span>预估耗时<strong>${fmtDur(minS)} – ${fmtDur(maxS)}</strong></span>
+      <span>预计结束<strong>${fmtFinishClock(typS)}</strong></span>
+    </div>${extra ? `<div class="fp-time-note">${extra}</div>` : ''}`;
+  }
+
+  function computeIdentEta() {
+    if (local.identMode === 'desktop') {
+      if (local.deskPackMode === 'dubias') {
+        return '开 3 个新对话发送 Dubias 挑战（或粘贴 1–3 条回答），即可识别 <strong>ds1214 / 1017 / 6.3-astra</strong> 等 83 旗舰，免 API Key。';
+      }
+      const profMap = { quick: [4, 5], standard: [8, 5], deep: [8, 10] };
+      const [cells, samples] = profMap[local.identProfile] || [8, 5];
+      return `建议用 4–5 个新对话或子代理采集 <strong>${cells} 组 · ${cells * samples} 条</strong>，无需 API Key。`;
+    }
+    const useTok = local.identMode === 'http' && ($('fp-id-tok-select')?.value || 'on') === 'on';
+    if(local.six && local.identMode==='http' && local.identEngine==='dubias'){
+      return '<strong>六项联检 · 最多 '+(useTok?41:30)+' 次请求</strong><div class="fp-time-note">两批数值、8 道推理、6 次模拟工具选择、4 次长前缀对照。匹配参考时加测知识。仅手动启动，长前缀输入量较大。</div>';
+    }
+    const tokCalls = useTok ? 12 : 0;
+    const cli = $('fp-id-cli-select')?.value || local.identCli;
+    if (local.identEngine === 'dubias') {
+      const total = 3 + tokCalls;
+      const minS = local.identMode === 'http' ? (useTok ? 7 : 4) : (cli === 'ollama' ? 6 : 12);
+      const maxS = local.identMode === 'http' ? (useTok ? 18 : 11) : (cli === 'ollama' ? 14 : 28);
+      const typS = Math.round((minS + maxS) / 2);
+      const extra = local.identMode === 'cli'
+        ? 'Dubias 2026-12（3 题并发 · 含 ds1214 / 6.3-astra）'
+        : 'Dubias 2026-12（每批 3 题 · 支持 ds1214 vs 1017 批次分辨）';
+      return etaMarkup(total, minS, maxS, typS, extra);
+    }
+    const profMap = { quick: [4, 5], standard: [8, 5], deep: [8, 10] };
+    const [cells, samples] = profMap[local.identProfile] || [8, 5];
+    const behCalls = cells * samples;
+    const total = behCalls + tokCalls;
+    const workers = local.identMode === 'http' ? 4 : 3;
+    const perMin = local.identMode === 'http' ? 0.7 : (cli === 'ollama' ? 2.0 : 4.5);
+    const perMax = local.identMode === 'http' ? 1.8 : (cli === 'ollama' ? 5.0 : 11.0);
+    const batches = behCalls / workers + (tokCalls ? tokCalls / 4 : 0);
+    const minS = Math.max(3, Math.round(batches * perMin));
+    const maxS = Math.max(minS + 4, Math.round(batches * perMax));
+    const typS = Math.round((minS + maxS) / 2);
+    const extra = local.identMode === 'cli' ? '3 路并发 · Codex 使用 --ephemeral 隔离会话' : '';
+    return etaMarkup(total, minS, maxS, typS, extra);
+  }
+
+  function computeProbeEta() {
+    const isCli = local.probeMode === 'cli';
+    const isFull = local.probeSuite === 'full';
+    const runs = isCli ? 1 : Number($('fp-runs-select')?.value || local.probeRuns || 2);
+    const baseSteps = local.probeSuite === 'cache' ? 4 : 3 * runs + 4 + (!isCli && isFull ? 4 : 0);
+    const tokSamples = isFull ? (isCli ? 12 : 18) : 0;
+    const cli = $('fp-cli-select')?.value || local.probeCli;
+    const total = isFull ? baseSteps + tokSamples + 1 + (!isCli || cli === 'codex' ? 2 : 0) : baseSteps;
+    const serial = total - tokSamples;
+    const workers = isCli ? (cli === 'ollama' ? 2 : 3) : 3;
+    const perMin = !isCli ? 0.7 : (cli === 'ollama' ? 2.0 : 4.5);
+    const perMax = !isCli ? 1.8 : (cli === 'ollama' ? 5.0 : 11.0);
+    const batches = serial + (tokSamples ? tokSamples / workers : 0);
+    const minS = Math.max(2, Math.round(batches * perMin));
+    const maxS = Math.max(minS + 3, Math.round(batches * perMax));
+    if (!isCli && local.probeSuite === 'cache') return etaMarkup(4, 4, 120, 62, '120 秒采样预算');
+    if (!isCli && isFull) return etaMarkup(total, minS, maxS+280, Math.round((minS+maxS+280)/2), '含 4 次缓存请求');
+    const typS = Math.round((minS + maxS) / 2);
+    const extra = isCli && isFull ? `单 Token ${workers} 路并发` : '';
+    return etaMarkup(total, minS, maxS, typS, extra);
+  }
+
+  function renderEtaBanners() {
+    const idEta = $('fp-id-eta-bar');
+    if (idEta) idEta.innerHTML = computeIdentEta();
+    const pEta = $('fp-probe-eta-bar');
+    if (pEta) pEta.innerHTML = computeProbeEta();
+  }
+
+  function renderProgressBox() {
+    const prog = local.progress || { active: false };
+    const idBox = $('fp-id-progress-box');
+    const pBox = $('fp-probe-progress-box');
+    const showId = Boolean(prog.active && prog.kind === 'identify') || local.identRunning;
+    const showProbe = Boolean(prog.active && prog.kind === 'probe') || local.running;
+
+    const buildHtml = (p) => {
+      const done = Number(p.completed || 0);
+      const tot = Math.max(1, Number(p.total || 1));
+      const pct = Math.max(0, Math.min(100, Number(p.pct ?? Math.round(done / tot * 100))));
+      const elapsed = p.elapsedSec > 0 ? fmtDur(p.elapsedSec) : '0 秒';
+      const remaining = p.etaSec == null ? '计算中' : (p.etaSec > 0 ? fmtDur(p.etaSec) : '0 秒');
+      const finish = p.estimatedFinishClock || (p.etaSec != null ? fmtFinishClock(p.etaSec) : '计算中');
+      return `
+        <div class="fp-progress-top num">
+          <strong>${esc(p.stage || '探针采样中')}</strong>
+          <span>${done} / ${tot} 步 · <strong>${pct}%</strong></span>
+        </div>
+        <div class="fp-progress-track" role="progressbar" aria-label="采样进度" aria-valuenow="${pct}">
+          <div class="fp-progress-fill" style="width:${pct}%"></div>
+        </div>
+        <div class="fp-progress-times"><span>已耗时 ${elapsed}</span><span>预估剩余 ${remaining}</span><span>预计结束 <strong>${esc(finish)}</strong></span></div>
+      `;
+    };
+
+    $('fp-id-eta-bar')?.classList.toggle('hidden', showId);
+    $('fp-probe-eta-bar')?.classList.toggle('hidden', showProbe);
+    if (idBox) {
+      idBox.classList.toggle('hidden', !showId);
+      if (showId) idBox.innerHTML = buildHtml(prog.active && prog.kind === 'identify' ? prog : { stage: '正在启动盲测…', completed: 0, total: 1 });
+    }
+    if (pBox) {
+      pBox.classList.toggle('hidden', !showProbe);
+      if (showProbe) pBox.innerHTML = buildHtml(prog.active && prog.kind === 'probe' ? prog : { stage: '正在启动微探针…', completed: 0, total: 1 });
+    }
+    $('fp-id-cancel-btn')?.classList.toggle('hidden', !local.identRunning);
+    $('fp-probe-cancel-btn')?.classList.toggle('hidden', !local.running);
+  }
+
+  function filteredRows(rows) {
+    const q = local.search.trim().toLowerCase();
+    return (rows || []).filter((r) => {
+      if (local.filter === 'alerts') {
+        if (r.riskLevel !== 'degraded' && r.riskLevel !== 'watch' && r.identityState !== 'mismatch') return false;
+      } else if (local.filter === 'running') {
+        if (!r.runtimeActive && !r.sessionCount) return false;
+      }
+      if (q) {
+        const hay = [r.name, r.agent, r.declaredModel, r.observedModel, r.provider, r.protocol].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderKpis(summary, ident) {
+    const s = summary || {};
+    const bank = ident?.bank || {};
+    const mm = $('fp-kpi-mismatch');
+    mm.textContent = String(s.mismatchCount ?? 0);
+    mm.dataset.tone = (s.mismatchCount || 0) > 0 ? 'error' : 'success';
+
+    const deg = $('fp-kpi-degraded');
+    deg.textContent = `${s.degradedCount ?? 0} 告警 · ${s.watchCount ?? 0} 关注`;
+    deg.dataset.tone = (s.degradedCount || 0) > 0 ? 'error' : ((s.watchCount || 0) > 0 ? 'warning' : 'success');
+
+    const dubiasCnt = bank.dubiasModels ?? s.bankDubias ?? 83;
+    const pamelaCnt = bank.pamelaModels ?? s.bankPamela ?? 161;
+    const totalBeh = bank.totalBehavioralModels ?? s.bankBehavioral ?? (dubiasCnt + pamelaCnt);
+    const tokCand = bank.tokenizerCandidates ?? s.bankTokenizerCandidates ?? 280;
+    const customCnt = bank.customModels ?? s.customEnrolled ?? 0;
+    $('fp-kpi-baselines').textContent = `${totalBeh} 型号 · ${tokCand} 分词`;
+    const bankSub = $('fp-kpi-bank-sub');
+    if (bankSub) {
+      bankSub.textContent = customCnt > 0
+        ? `Dubias ${dubiasCnt} 旗舰 + Pamela ${pamelaCnt} + 自收录 ${customCnt}`
+        : `Dubias 2026-12 (${dubiasCnt} 旗舰含 ds1214) + Pamela ${pamelaCnt}`;
+    }
+    const badge = $('fp-bank-badge');
+    if (badge) {
+      badge.textContent = customCnt > 0
+        ? `${dubiasCnt} 旗舰 + ${pamelaCnt} 历史 + 自收录 ${customCnt}`
+        : `${dubiasCnt} 旗舰 (含 ds1214) + ${pamelaCnt} 历史 + ${tokCand} 分词`;
+    }
+  }
+
+  function renderDetail(row) {
+    const panel = $('fp-detail-panel');
+    if (!panel) return;
+    if (!row) {
+      panel.classList.add('hidden');
+      return;
+    }
+    panel.classList.remove('hidden');
+    const ph = row.drift || {};
+    const cu = row.cusum || {};
+    const signalsHtml = (row.signals || []).map((sig) => `
+      <div class="fp-signal-box" data-status="${esc(sig.status)}">
+        <span class="fp-signal-k">${esc(sig.label)}</span>
+        <span class="fp-signal-v num">${esc(sig.value)}</span>
+        <span class="fp-signal-d">${esc(sig.detail)}</span>
+      </div>
+    `).join('') || '<p class="muted-label">该 Agent 当前暂无活跃会话日志，仅显示配置摘要。</p>';
+
+    const confHtml = (row.confounders || []).map((c) => `<span class="fp-note-chip">防误报注记：${esc(c)}</span>`).join('');
+    const evHtml = (row.evidence || []).map((e) => `<span class="fp-note-chip">证据：${esc(e)}</span>`).join('');
+
+    panel.innerHTML = `
+      <div class="fp-detail-head">
+        <div>
+          <strong>${esc(row.name)} · L0 被动诊断画像</strong>
+          <span class="muted-label">画像摘要 <code>${esc(row.fingerprintDigest)}</code> · 协议 ${esc(row.protocol)} · 推理档位 ${esc(row.effort)}</span>
+        </div>
+        <div class="fp-row-actions">
+          <span class="fp-badge" data-tone="${riskTone(row.riskLevel)}">${esc(row.riskLabel)} · 风险 ${row.riskScore}</span>
+          <button type="button" class="fp-mini-btn" data-fp-fill="${esc(row.agent)}">带入 L1 盲测</button>
+        </div>
+      </div>
+      <div class="fp-signal-grid">${signalsHtml}</div>
+      <div class="fp-notes-row">
+        <span class="fp-note-chip num">Page-Hinkley: ${esc(ph.status || 'insufficient')} (stat=${ph.stat ?? 0}, n=${ph.samples ?? 0})</span>
+        <span class="fp-note-chip num">CUSUM: ${esc(cu.status || 'insufficient')} (dir=${esc(cu.direction || 'none')}, n=${cu.samples ?? 0})</span>
+        ${evHtml}${confHtml}
+      </div>
+    `;
+  }
+
+  function renderMatrix(rows) {
+    const tbody = $('fp-l0-tbody');
+    if (!tbody) return;
+    const list = filteredRows(rows);
+    $('fp-l0-count').textContent = `${list.length} / ${(rows || []).length} 个 Agent`;
+
+    if (!local.selectedAgent || !list.some((r) => r.agent === local.selectedAgent)) {
+      local.selectedAgent = (list[0] && list[0].agent) || null;
+    }
+
+    tbody.innerHTML = list.map((r) => {
+      const sel = r.agent === local.selectedAgent;
+      const phTxt = r.drift && r.drift.status === 'drifted'
+        ? `下降漂移 (PH ${r.drift.stat})`
+        : (r.tps != null ? `${Number(r.tps).toFixed(1)} tok/s` : '—');
+      const lastCacheVal = r.lastCacheHitRate ?? r.cacheHitRate;
+      const cacheTxt = lastCacheVal != null ? `缓存 ${fmtPct(lastCacheVal)}` : '缓存 —';
+      const cacheTitle = lastCacheVal != null
+        ? `最近一次调用缓存 ${fmtPct(lastCacheVal)}` + (r.avgCacheHitRate != null ? ` · 会话平均 ${fmtPct(r.avgCacheHitRate)}` : '')
+        : '暂无缓存统计';
+      const effortTxt = r.effort && r.effort !== '未配置' ? `档位 ${r.effort}` : '档位 —';
+      return `
+        <tr data-fp-agent="${esc(r.agent)}" data-selected="${String(sel)}" tabindex="0">
+          <td>
+            <div class="fp-model-main">${esc(r.name)}</div>
+            <div class="fp-model-sub">${esc(r.kind)} · ${r.sessionCount} 会话</div>
+          </td>
+          <td>
+            <div class="fp-model-pair">
+              <span class="fp-model-main" title="${esc(r.observedModel)}">${esc(r.observedModel)}</span>
+              <span class="fp-model-sub" title="声明：${esc(r.declaredModel)} · 上游：${esc(r.provider)}">声明 ${esc(r.declaredModel)} · ${esc(r.provider)}</span>
+            </div>
+          </td>
+          <td><span class="fp-badge" data-tone="${identityTone(r.identityState)}">${esc(r.identityLabel)}</span></td>
+          <td class="num">
+            <div title="${esc(cacheTitle)}">${esc(cacheTxt)}</div>
+            <div class="fp-model-sub">${esc(effortTxt)}</div>
+          </td>
+          <td class="num">
+            <div>${esc(phTxt)}</div>
+            <div class="fp-model-sub">基线中位 ${fmtNum(r.tpsMedian, ' tok/s')}</div>
+          </td>
+          <td><span class="fp-badge" data-tone="${riskTone(r.riskLevel)}">${esc(r.riskLabel)} (${r.riskScore})</span></td>
+          <td>
+            <div class="fp-row-actions">
+              <button type="button" class="fp-mini-btn" data-fp-fill="${esc(r.agent)}">L1 盲测</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('') || '<tr><td colspan="7" class="muted-label" style="text-align:center;padding:18px">当前筛选范围内暂无匹配 Agent</td></tr>';
+
+    const selectedRow = list.find((r) => r.agent === local.selectedAgent) || null;
+    renderDetail(selectedRow);
+  }
+
+  function renderDesktopHarvestPanel(desk) {
+    if (!desk) return;
+    const sel = $('fp-desk-client');
+    if (sel && Array.isArray(desk.clients)) {
+      const sig = desk.clients.map((c) => c.key).join('|');
+      if (sel.dataset.sig !== sig) {
+        sel.dataset.sig = sig;
+        sel.innerHTML = desk.clients.map((c) => `<option value="${esc(c.key)}">${esc(c.label)}</option>`).join('');
+      }
+      if (desk.clients.some((c) => c.key === local.deskClient)) sel.value = local.deskClient;
+    }
+    const badge = $('fp-desk-session-badge');
+    if (badge) {
+      badge.textContent = `会话 #${desk.sessionCode || '—'} · ${desk.roundsHarvested || 0} 轮 / ${desk.totalSamples || 0} 样本`;
+    }
+    const pbox = $('fp-desk-prompt-box');
+    const pack = desk.promptPack || {};
+    if ($('fp-desk-pack-mode')) $('fp-desk-pack-mode').value = local.deskPackMode;
+    if (pbox) {
+      if (local.deskPackMode === 'dubias') {
+        pbox.value = pack.dubiasAllPrompt || pack.dubiasPrompt || '';
+      } else if (local.deskPackMode === 'batch') {
+        pbox.value = pack.batchPrompt || '';
+      } else {
+        pbox.value = pack.singleTurnPrompt || '';
+      }
+    }
+  }
+
+  function renderDesktopToolsTab(proxy, mcp) {
+    const isLive = Boolean(local.data && local.data.useLiveHost);
+    const p = proxy || {};
+    const running = Boolean(p.running);
+
+    const stBadge = $('fp-proxy-status-badge');
+    if (stBadge) {
+      stBadge.textContent = running ? `监听中 ${p.listenUrl}` : '未启动';
+      stBadge.dataset.tone = running ? 'ok' : 'muted';
+    }
+    const togBtn = $('fp-proxy-toggle-btn');
+    if (togBtn) {
+      togBtn.textContent = running ? '停止代理' : '启动代理';
+      togBtn.disabled = local.proxyBusy;
+    }
+    $('fp-proxy-copy-btn')?.classList.toggle('hidden', !running);
+    $('fp-proxy-sim-btn')?.classList.toggle('hidden', isLive);
+
+    const listenBar = $('fp-proxy-listen-bar');
+    if (listenBar) {
+      listenBar.innerHTML = running
+        ? `桌面端请将自定义 Base URL 设为 <strong>${esc(p.listenUrl)}</strong> → 透明转发至 <code>${esc(p.upstreamUrl)}</code>（支持 SSE 流式，不存 Key / 不记正文）`
+        : '仅监听 127.0.0.1，默认关闭。支持 OpenAI / Anthropic SSE，不记录密钥与正文。启动后，请将桌面端的 Base URL 指向监听地址。';
+    }
+
+    const alertsBox = $('fp-proxy-alerts');
+    if (alertsBox) {
+      const alerts = p.alerts || [];
+      alertsBox.innerHTML = alerts.length ? `
+        <strong>观测提醒 · ${alerts.length}</strong>
+        <ul>${alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : '';
+    }
+
+    const tbody = $('fp-proxy-tbody');
+    if (tbody) {
+      const evs = p.events || [];
+      tbody.innerHTML = evs.map((e) => {
+        const hdrs = Object.entries(e.notableHeaders || {});
+        const clues = hdrs.map(([k, v]) => `<div>${esc(k)}=<wbr>${esc(v)}</div>`).join('');
+        return `
+          <tr>
+            <td class="num">
+              <div>${esc(e.at)}</div>
+              <div class="fp-model-sub">${esc(e.protocol.toUpperCase())}</div>
+              ${e.simulated ? '<div class="fp-model-sub">模拟</div>' : ''}
+            </td>
+            <td>
+              <div>${esc(e.requestedModel)}</div>
+              <div class="fp-model-main" data-alert="${Boolean(e.modelMismatch)}">→ ${esc(e.responseModel)}</div>
+              <div class="fp-model-sub">${e.modelComparable === false ? '缺少模型名' : e.modelMismatch ? '模型名不一致' : '名称一致'}${e.systemFingerprint ? ` · <wbr>${esc(e.systemFingerprint)}` : ''}</div>
+            </td>
+            <td class="num">
+              <div>输入 ${e.promptTokens} <wbr>· 输出 ${e.completionTokens}</div>
+              <div class="fp-model-sub">缓存 ${e.cacheReadTokens ?? '—'} <wbr>· 思考 ${e.reasoningTokens}</div>
+            </td>
+            <td class="num">
+              <div>${e.ttftMs != null ? `${Math.round(e.ttftMs)} ms` : '—'}${e.tps != null ? ` · 全程 ${e.tps}&nbsp;tok/s` : ''}</div>
+              <div class="fp-model-sub">${clues || esc(e.path)}</div>
+            </td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="4" class="muted-label" style="text-align:center;padding:14px">暂无代理抓包记录（启动代理后在桌面端发送请求，或在演示模式点「模拟桌面端流量」）</td></tr>';
+    }
+
+    if (mcp) {
+      if ($('fp-mcp-json')) $('fp-mcp-json').value = mcp.mcpConfigJson || '';
+      if ($('fp-mcp-skill')) $('fp-mcp-skill').value = mcp.skillPrompt || '';
+    }
+  }
+
+  function setProviderOpen(open, restore = false) {
+    const toggle = $('fp-provider-toggle');
+    const drawer = $('fp-provider-drawer');
+    toggle.setAttribute('aria-expanded', String(open));
+    drawer.hidden = !open;
+    if (open) drawer.querySelector('[aria-pressed=true]').focus({ preventScroll:true });
+    else if (restore) toggle.focus({ preventScroll:true });
+  }
+
+  function syncProviderLock() {
+    const busy = local.fetchingModels || local.running || local.identRunning || local.progress.active || local.custom.busy;
+    $('fp-custom-url').disabled = !!busy;
+    $('fp-custom-key').disabled = !!busy;
+    $('fp-custom-reset').disabled = !!busy;
+    $('fp-custom-save').disabled = !!busy || !local.data?.useLiveHost || local.custom.saved || !$('fp-custom-url').value.trim();
+    if (busy && !$('fp-provider-drawer').hidden) setProviderOpen(false);
+    $('fp-provider-toggle').disabled = !!busy;
+  }
+
+  function httpConfig() {
+    const provider = local.provider;
+    if (local.profile !== currentSlot()) throw new Error('请确认当前 API 配置');
+    if (local.custom.busy) throw new Error('正在读取或保存配置，请稍候');
+    const endpoint = $('fp-custom-url').value.trim();
+    if (!endpoint) throw new Error('请填写自定义接口地址');
+    const apiKey = $('fp-custom-key').value.trim();
+    return {provider, endpoint, apiKey, useSavedKey: local.custom.storedKey && !apiKey};
+  }
+
+  function showCustomState() {
+    const c = local.custom;
+    $('fp-custom-note').textContent = c.busy ? '正在处理…' : c.saved ? '已保存到 Windows 凭据管理器'
+      : local.data?.useLiveHost ? '仅本次使用' : '离线演示，不保存凭据';
+    $('fp-custom-key').placeholder = c.storedKey ? '已保存密钥，输入可替换' : '无需密钥时可留空';
+    syncProviderLock();
+  }
+
+  function activeProtocol() {
+    return $(local.activeTab === 'identify' ? 'fp-id-protocol' : 'fp-protocol-select').value;
+  }
+
+  function currentSlot() {
+    return local.provider === 'go' && activeProtocol() === 'anthropic' ? 'go-messages' : local.provider;
+  }
+
+  function switchProfile() {
+    if (!local.data) return;
+    const slot = currentSlot();
+    if (slot === local.profile) return;
+    const url = $('fp-custom-url'), key = $('fp-custom-key');
+    if (local.profile) {
+      Object.assign(local.custom, {url:url.value, key:key.value});
+    }
+    local.profile = slot;
+    if (!local.drafts.has(slot)) {
+      local.drafts.set(slot, {url:local.data.providerDefaults[slot], key:'', loaded:false});
+    }
+    const c = local.custom = local.drafts.get(slot);
+    url.value = c.url;
+    key.value = c.key;
+    $('fp-profile-label').textContent = $('fp-provider-name').textContent +
+      (slot === 'go-messages' ? ' · Messages' : '') + ' 接口地址';
+    showCustomState();
+    if (!c.loaded && !c.busy) customSettings('load');
+  }
+
+  async function customSettings(action) {
+    const c = local.custom;
+    if (c.busy) return;
+    const live = local.data?.useLiveHost;
+    if (!live && action === 'load') { c.loaded = true; return; }
+    if (action === 'reset' && !window.confirm('恢复当前配置的默认地址，并清除该配置已保存的密钥？')) return;
+    const request = {action, provider:local.provider, protocol:activeProtocol()};
+    if (action === 'save') {
+      request.endpoint = $('fp-custom-url').value.trim();
+      request.apiKey = $('fp-custom-key').value.trim();
+    }
+    c.busy = true;
+    showCustomState();
+    try {
+      const body = await apiPost('/api/fingerprint/custom', request);
+      Object.assign(c, {loaded:true, saved:body.saved, storedKey:body.hasKey, url:body.endpoint, key:''});
+      if (c !== local.custom) return;
+      $('fp-custom-url').value = c.url;
+      $('fp-custom-key').value = '';
+      if (action === 'reset') editCustom({target:$('fp-custom-url')});
+      if (action !== 'load') local.onToast(body.saved ? '已保存当前配置' : '已恢复默认地址');
+    } catch (e) {
+      local.onToast(e.message);
+    } finally {
+      c.busy = false;
+      if (c === local.custom) showCustomState();
+    }
+  }
+
+  function editCustom(event) {
+    const c = local.custom;
+    c.storedKey = false;
+    c.saved = false;
+    c.loaded = true;
+    if (event.target === $('fp-custom-url')) $('fp-custom-key').value = '';
+    for (const [scope,prefix] of [['identify','fp-id'],['probe','fp-probe']]) {
+      local.fetchedModels[scope] = [];
+      $(prefix+'-model-picker').replaceChildren();
+      $(prefix+'-models-count').textContent = '';
+    }
+    showCustomState();
+    syncFormVisibility();
+  }
+
+  function selectProvider(button) {
+    if ($('fp-provider-toggle').disabled) return;
+    const next = button.dataset.provider;
+    if (local.provider !== next) {
+      for (const [scope,prefix,field,mode] of [
+        ['identify','fp-id','fp-id-model',local.identMode],
+        ['probe','fp-probe','fp-model-input',local.probeMode],
+      ]) {
+        const input = $(field);
+        if (mode === 'http') {
+          local.providerModels[local.provider][scope] = input.value;
+          input.value = local.providerModels[next][scope] ?? (local.data?.useLiveHost ? '' : input.defaultValue);
+        }
+        local.fetchedModels[scope] = [];
+        $(prefix+'-model-picker').replaceChildren();
+        $(prefix+'-models-count').textContent = '';
+      }
+      local.provider = next;
+      const label = button.textContent.trim();
+      $('fp-provider-name').textContent = label;
+      $('fp-provider-toggle').setAttribute('aria-label','切换 API 配置，当前 '+label);
+      for (const b of $('fp-provider-drawer').querySelectorAll('button')) {
+        b.setAttribute('aria-pressed',String(b===button));
+      }
+    }
+    setProviderOpen(false,true);
+    {
+      if (local.activeTab === 'desktop-tools') local.activeTab = 'probe';
+      if (local.activeTab === 'identify') local.identMode='http';
+      else local.probeMode='http';
+    }
+    syncFormVisibility();
+  }
+
+  function bindProvider() {
+    $('fp-custom-url').addEventListener('input', editCustom);
+    $('fp-custom-key').addEventListener('input', editCustom);
+    $('fp-custom-reset').addEventListener('click', () => customSettings('reset'));
+    $('fp-custom-save').addEventListener('click', () => customSettings('save'));
+    const card = $('fp-provider-card');
+    const drawer = $('fp-provider-drawer');
+    $('fp-provider-toggle').addEventListener('click', () => setProviderOpen(drawer.hidden));
+    drawer.addEventListener('click', ev => {
+      const row = ev.target.closest('[data-provider]');
+      if (row) selectProvider(row);
+    });
+    card.addEventListener('keydown', ev => {
+      if (ev.key==='Escape' && !drawer.hidden) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setProviderOpen(false,true);
+      } else if (['ArrowDown','ArrowUp'].includes(ev.key)) {
+        ev.preventDefault();
+        if (drawer.hidden) setProviderOpen(true);
+        else {
+          const options = Array.from(drawer.querySelectorAll('button'));
+          const step = ev.key==='ArrowDown' ? 1 : -1;
+          options[(options.indexOf(document.activeElement)+step+options.length)%options.length].focus({preventScroll:true});
+        }
+      }
+    });
+    const outside = ev => {
+      if (!drawer.hidden && !card.contains(ev.target)) setProviderOpen(false);
+    };
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('focusin', outside);
+  }
+
+  function syncFormVisibility() {
+    syncProviderLock();
+    const isLive = Boolean(local.data && local.data.useLiveHost);
+    const isIdentTab = local.activeTab === 'identify';
+    const isProbeTab = local.activeTab === 'probe';
+    const isToolsTab = local.activeTab === 'desktop-tools';
+    const custom = $('fp-custom-fields');
+    const host = isIdentTab ? $('fp-id-http-fields') : $('fp-http-fields');
+    custom.hidden = isToolsTab ||
+      (isIdentTab ? local.identMode : local.probeMode) !== 'http';
+    if (!custom.hidden) switchProfile();
+    if (!custom.hidden && custom.parentElement !== host) host.appendChild(custom);
+
+    $('fp-tab-identify')?.setAttribute('aria-selected', String(isIdentTab));
+    $('fp-tab-probe')?.setAttribute('aria-selected', String(isProbeTab));
+    $('fp-tab-desktop-tools')?.setAttribute('aria-selected', String(isToolsTab));
+    $('fp-pane-identify')?.classList.toggle('hidden', !isIdentTab);
+    $('fp-pane-probe')?.classList.toggle('hidden', !isProbeTab);
+    $('fp-pane-desktop-tools')?.classList.toggle('hidden', !isToolsTab);
+    $('fp-bank-toggle-btn')?.setAttribute('aria-expanded', String(local.bankOpen));
+    $('fp-bank-drawer')?.classList.toggle('hidden', !local.bankOpen);
+
+    // Blind Identification controls
+    const idHttp = local.identMode === 'http';
+    const idCli = local.identMode === 'cli';
+    const idDesk = local.identMode === 'desktop';
+    const isDubias = local.identEngine === 'dubias';
+    const showProfile = idDesk ? (local.deskPackMode !== 'dubias') : !isDubias;
+    $('fp-id-engine-field')?.classList.toggle('hidden', idDesk);
+    $('fp-id-profile-field')?.classList.toggle('hidden', !showProfile);
+    $('fp-id-eng-dubias')?.setAttribute('aria-selected', String(isDubias));
+    $('fp-id-eng-pamela')?.setAttribute('aria-selected', String(!isDubias));
+    $('fp-id-http-fields')?.classList.toggle('hidden', !idHttp);
+    $('fp-id-cli-fields')?.classList.toggle('hidden', !idCli);
+    $('fp-id-desktop-fields')?.classList.toggle('hidden', !idDesk);
+    $('fp-id-fetch-models')?.classList.toggle('hidden', !idHttp);
+    $('fp-id-model-picker-wrap')?.classList.toggle('hidden', !idHttp || !local.fetchedModels.identify.length);
+    $('fp-id-demo-wrap')?.classList.toggle('hidden', isLive || idDesk);
+    $('fp-id-actions-default')?.classList.toggle('hidden', idDesk);
+    $('fp-id-actions-desktop')?.classList.toggle('hidden', !idDesk);
+    $('fp-id-mode-http')?.setAttribute('aria-selected', String(idHttp));
+    $('fp-id-mode-cli')?.setAttribute('aria-selected', String(idCli));
+    $('fp-id-mode-desktop')?.setAttribute('aria-selected', String(idDesk));
+    $('fp-id-prof-quick')?.setAttribute('aria-selected', String(local.identProfile === 'quick'));
+    $('fp-id-prof-standard')?.setAttribute('aria-selected', String(local.identProfile === 'standard'));
+    $('fp-id-prof-deep')?.setAttribute('aria-selected', String(local.identProfile === 'deep'));
+
+    const canSix = isDubias && idHttp;
+    $('fp-check-field')?.classList.toggle('hidden', !canSix);
+    const pair = $('fp-pair-ref');
+    const showPair = canSix && local.six;
+    $('fp-pair-wrap')?.classList.toggle('hidden', !showPair);
+    if (showPair && pair) {
+      const oldValue = pair.value;
+      const choices = (local.data?.identification?.runs || []).filter(r =>
+        r.profile==='six' && r.audit?.taskVersion && r.simulated===!isLive);
+      const optionKey = choices.map(r=>r.id).join('/') + String(isLive);
+      if (pair.dataset.key !== optionKey) {
+        pair.replaceChildren(new Option(isLive?'使用新题':'使用离线样题',''));
+        for (const r of choices) {
+          pair.add(new Option([r.timestamp,r.claimedModel,r.protocol,r.id.slice(-5)].join(' · '),r.id));
+        }
+        pair.dataset.key = optionKey;
+        if (choices.some(r=>r.id===oldValue)) pair.value = oldValue;
+      }
+      pair.disabled = local.identRunning || !choices.length;
+    }
+    $('fp-check-short')?.setAttribute('aria-selected',String(!local.six));
+    $('fp-check-six')?.setAttribute('aria-selected',String(local.six));
+    const idBtn = $('fp-id-run-btn');
+    if (idBtn) {
+      idBtn.disabled = local.identRunning;
+      idBtn.setAttribute('aria-busy', String(local.identRunning));
+      idBtn.textContent = local.identRunning ? '采样与归因中…' : (canSix && local.six ? '开始六项联检' : '执行模型身份盲测');
+    }
+    const deskHarvBtn = $('fp-desk-harvest-btn');
+    if (deskHarvBtn) {
+      deskHarvBtn.disabled = local.deskBusy;
+      deskHarvBtn.textContent = local.deskBusy ? '正在回采…' : (isLive ? '从日志回采' : '模拟日志回采');
+    }
+
+    // Degradation Probe controls
+    const isHttp = local.probeMode === 'http';
+    if (!isHttp && local.probeSuite === 'cache') local.probeSuite = 'quick';
+    const cacheOnly = local.probeSuite === 'cache';
+    $('fp-suite-cache')?.classList.toggle('hidden', !isHttp);
+    $('fp-suite-cache')?.setAttribute('aria-selected', String(cacheOnly));
+    $('fp-runs-select')?.closest('.fp-field')?.classList.toggle('hidden', cacheOnly);
+    $('fp-cache-hint').textContent = !isHttp ? 'CLI 无法控制系统前缀，缓存对照仅在 HTTP 可用。'
+      : local.probeSuite === 'quick' ? '固定当前模型，每批四道能力题和分词计量。每批采样预算 120 秒。'
+      : '只测当前模型。每批 4 次长前缀请求，约 1.7–3.1 万输入 Token。长前缀会增加输入量，请按需执行。';
+    $('fp-http-fields')?.classList.toggle('hidden', !isHttp);
+    $('fp-cli-fields')?.classList.toggle('hidden', isHttp);
+    $('fp-probe-fetch-models')?.classList.toggle('hidden', !isHttp);
+    $('fp-probe-model-picker-wrap')?.classList.toggle('hidden', !isHttp || !local.fetchedModels.probe.length);
+    $('fp-demo-sim-wrap')?.classList.toggle('hidden', isLive);
+    $('fp-mode-http')?.setAttribute('aria-selected', String(isHttp));
+    $('fp-mode-cli')?.setAttribute('aria-selected', String(!isHttp));
+    $('fp-suite-quick')?.setAttribute('aria-selected', String(local.probeSuite === 'quick'));
+    $('fp-suite-full')?.setAttribute('aria-selected', String(local.probeSuite === 'full'));
+    const pBtn = $('fp-run-btn');
+    if (pBtn) {
+      pBtn.disabled = local.running;
+      pBtn.setAttribute('aria-busy', String(local.running));
+      pBtn.textContent = local.running ? '探针执行中…' : (cacheOnly ? '执行缓存对照' : '执行探针');
+    }
+
+    renderEtaBanners();
+    renderProgressBox();
+  }
+
+  function renderCliOptions(opts) {
+    if (!Array.isArray(opts)) return;
+    const sig = opts.map((o) => `${o.key}:${o.installed}`).join('|');
+    const html = opts.map((o) => (
+      `<option value="${esc(o.key)}">${esc(o.label)} (${o.installed ? '已安装' : '未检测到'})</option>`
+    )).join('');
+
+    for (const [selId, stateKey] of [['fp-cli-select', 'probeCli'], ['fp-id-cli-select', 'identCli']]) {
+      const sel = $(selId);
+      if (!sel || sel.dataset.sig === sig) continue;
+      const prev = sel.value || local[stateKey];
+      sel.dataset.sig = sig;
+      sel.innerHTML = html;
+      if (opts.some((o) => o.key === prev)) sel.value = prev;
+      local[stateKey] = sel.value;
+    }
+  }
+
+  function renderBankDrawer() {
+    const listEl = $('fp-bank-list');
+    const metaEl = $('fp-bank-drawer-meta');
+    if (!listEl) return;
+    const ident = local.data?.identification || {};
+    const summary = ident.bank || {};
+    const status = ident.bankStatus || summary.dubiasStatus || {};
+    if (metaEl) {
+      metaEl.textContent = `Dubias 2026-12 (${summary.dubiasModels ?? 83} 旗舰) + Pamela ${summary.pamelaModels ?? 161} · 自收录 ${summary.customModels ?? 0} · 命中 ${local.bankTotalMatched} 项`;
+    }
+    const statusChip = $('fp-bank-status-chip');
+    if (statusChip) {
+      const src = status.sourceLabel || '内置官方库 (2026-12-14)';
+      const sha = status.shortSha ? ` · SHA ${status.shortSha}` : '';
+      const cnt = status.modelsCount ?? summary.dubiasModels ?? 83;
+      statusChip.textContent = `Dubias 官方库：${src} · ${cnt} 旗舰${sha}`;
+    }
+    const rbBtn = $('fp-bank-rollback-btn');
+    if (rbBtn) {
+      rbBtn.classList.toggle('hidden', !status.canRollback);
+      if (status.previousLabel) rbBtn.title = `回退至 ${status.previousLabel}`;
+    }
+    listEl.innerHTML = (local.bankItems || []).map((item) => {
+      const tone = item.source === 'custom' ? 'accent' : (item.source === 'dubias' ? 'ok' : 'muted');
+      const label = item.source === 'custom' ? '自收录' : (item.source === 'dubias' ? 'Dubias 12-14' : item.vendorName);
+      return `
+      <div class="fp-bank-item">
+        <span class="fp-bank-item-name" title="${esc(item.id)}">${esc(item.id)}</span>
+        <div class="fp-row-actions">
+          <span class="fp-badge" data-tone="${tone}">${esc(label)}</span>
+          ${item.removable ? `<button type="button" class="fp-mini-btn" data-fp-del-model="${esc(item.id)}">移除</button>` : ''}
+        </div>
+      </div>`;
+    }).join('') || '<span class="muted-label">没有匹配的参考库型号</span>';
+  }
+
+  async function refreshBankList() {
+    try {
+      const q = encodeURIComponent(local.bankQuery.trim());
+      const res = await fetch(`/api/fingerprint/bank?q=${q}&limit=90`);
+      if (!res.ok) return;
+      const body = await res.json();
+      local.bankItems = body.items || [];
+      local.bankTotalMatched = body.totalMatched ?? local.bankItems.length;
+      renderBankDrawer();
+    } catch {
+      // Ignore transient read errors
+    }
+  }
+
+  function checkPanel(run) {
+    const checks = run.checks || [];
+    if (!checks.length) return '<div class="fp-diff-banner">历史结果 · 未采集六项证据</div>';
+    const a = run.audit, tok = run.tokenizer || {}, kb = a?.knowledge, mix = run.mixScreen;
+    const open = local.proofId === run.id;
+    const paired = run.pairedComparison;
+    const stats = part => part.pairs+' 组可比 · 新通过 '+part.gained+' · 退步 '+part.lost+' · 缺测 '+part.unpaired;
+    const card = x => `<div class="six-item" data-tone="${esc(x.tone)}">
+      <div class="six-key"><i></i>${esc(x.name)}<small>${esc(x.level)}</small></div>
+      <b>${esc(x.value)}</b><span>${esc(x.note)}</span></div>`;
+    const evidence = (k,v) => `<div class="six-line"><b>${esc(k)}</b><span>${esc(v)}</span></div>`;
+    const signed = x => x==null ? '—' : (x>=0?'+':'') + Number(x).toFixed(3);
+    const seq = (run.challengeEvidence || []).map(r=>evidence(
+      '第 '+(r.index<3?'一':'二')+'批 · '+(r.index%3+1),
+      r.winner ? r.winner+' · 声明分差 '+signed(r.claimGap)+' · 近邻距离 '+Number(r.distance).toFixed(3)+(r.shapeOk?'':' · 形态异常')+(r.raw_out_of_range_count?' · 存在越界数值':'') : '有效数字不足')).join('');
+    const grouped = data => (data||[]).map(i=>i.test+(i.passed==null?'缺测':' '+(i.passed?'✓':'×'))).join(' / ');
+    const total = a ? (run.simulated?'离线回放 · ':'本轮 ') + a.requests + ' 步' : '快速归因';
+    return `<section class="six-report" aria-label="六项核验">
+      <header><strong>六项核验</strong><span>${esc(total)}</span>
+        <button type="button" class="fp-mini-btn" data-six="proof" aria-expanded="${open}" aria-controls="six-why">${open?'收起依据 ↑':'查看依据 ↓'}</button></header>
+      <div class="six-grid">${checks.map(card).join('')}</div>
+      <div id="six-why" class="six-why" ${open?'':'hidden'}>
+       ${evidence('参考来源',(run.referenceSource || '—')+' · '+(run.simulated?(a?'数值回放，其他项为模拟':'离线演示'):'当前采样')+' · '+(run.claimedRef || '声明未覆盖'))}
+       ${a ? evidence('分批首选',a.batchTops.map(x=>x||'缺测').join(' → ')) : ''}
+       ${a?.batches ? evidence('两批分差',a.batches.map(x=>signed(x.margin)).join('  /  ')+' · 各批第一名减第二名') : ''}
+       ${seq}
+       ${seq?evidence('判读范围','分差为声明减最强其他候选。近邻距离仅作参考，未校准库外阈值。'):''}
+       ${mix?evidence('混合筛查',mix.gain==null?'缺少可比参考或样本':('对最佳单模型的对数似然增益 '+signed(mix.gain)+' · '+mix.candidates+' 个候选取平均后 '+signed(mix.pooledGain)+' · 仅筛查，不估比例')):''}
+       ${tok.repeatCounts?evidence('词表复测',tok.repeatCounts.map((x,i)=>'AB'[i]+' '+x.map(v=>v??'—').join(' → ')).join('  /  ')):''}
+       ${a?evidence('知识参考',kb?(kb.valid?'KBF 短版 '+kb.match+'/'+kb.valid+' 相符 · 共 '+kb.total+' 项 · 仅辅助，未复用原阈值':'KBF 缺少可判分的回答'):'未覆盖当前精确版本，已跳过 KBF'):''}
+       ${a?evidence('推理第一组',grouped(a.tasks.slice(0,4)))+evidence('推理第二组',grouped(a.tasks.slice(4)))+evidence('工具判分',grouped(a.tools))+
+              evidence('缓存读取',a.cache.rows.map(x=>x.tag+' '+(x.read??'缺测')).join(' → '))+
+              evidence('采集情况',a.observations.filter(x=>x.status!=='ok').length+' 项异常'+(a.stopped?' · 达到停止条件':'')+' · 未执行真实工具'):''}
+       ${a?.identifiers ? evidence('响应标识','模型名 '+a.identifiers.models+' 种 · 环境标识 '+(a.identifiers.fingerprints?a.identifiers.fingerprints+' 种':'未提供')+' · 仅供核对') : ''}
+       ${paired?evidence('同题对照',(paired.sameEndpoint?'同一地址':'不同地址')+' · 参考 '+paired.referenceId.slice(-5)+' · 参考来源由使用者核实')+
+         evidence('推理变化',stats(paired.tasks))+evidence('工具变化',stats(paired.tools)):''}
+       ${evidence('证据摘要',run.evidenceDigest)}
+       <button type="button" class="fp-mini-btn" data-six="copy">复制脱敏记录</button>
+      </div>
+    </section>`;
+  }
+
+  function renderIdentResult(ident) {
+    const box = $('fp-ident-result');
+    if (!box) return;
+    const runs = ident?.runs || [];
+    if (!runs.length) {
+      box.innerHTML = '<div class="muted-label" style="padding:18px 4px">尚未执行模型身份盲测。可在左侧选择 HTTP API、本机 CLI 或桌面端回采，比对内置 161 模型行为指纹库与 280 模型分词器词表库。</div>';
+      return;
+    }
+    if (!local.selectedIdentId || !runs.some((r) => r.id === local.selectedIdentId)) {
+      local.selectedIdentId = runs[0].id;
+    }
+    const run = runs.find((r) => r.id === local.selectedIdentId) || runs[0];
+    const isDubias = run.metricMode === 'prob' || run.engine === 'dubias';
+    const topMatches = run.topMatches || [];
+    const top1 = topMatches[0] || null;
+    const threshold = run.threshold==null ? null : Number(run.threshold);
+    const thLabel = threshold==null ? '阈值不适用' : '阈值 ≤ '+threshold.toFixed(3);
+    const customList = ident?.bank?.customList || [];
+    const alreadyEnrolled = customList.some((c) => c.sourceRunId === run.id);
+    const snapshots = ident?.snapshots || {};
+    const curSnap = run.channelKey ? snapshots[run.channelKey] : null;
+    const isPinnedSnapshot = Boolean(curSnap && curSnap.runId === run.id);
+
+    const headlineModel = run.verdict === 'INCONCLUSIVE' ? '无法归因' : top1?.model || '无法归因';
+    const source = `${run.mode === 'desktop' ? '桌面端回采' : (run.mode || '').toUpperCase()} · ${isDubias ? 'Dubias 2026-12' : 'Pamela 老/小模型'}`;
+    const enrollPlaceholder = run.claimedModel || (top1 ? top1.model : 'custom/my-model');
+    const enrollBarHtml = local.enrollOpen ? `
+      <div class="fp-enroll-bar">
+        <span class="fp-enroll-warn">安全提示：仅限官方直连端点或自托管权重收录；第三方中转站请改用「设为信道快照」追踪跨时间漂移，切勿误录为官方指纹。</span>
+        <input id="fp-enroll-model-input" aria-label="官方模型标识" class="fp-input" type="text" value="${esc(enrollPlaceholder)}" placeholder="输入官方模型标识（如 openai/gpt-6-luna）" autocomplete="off">
+        <button type="button" id="fp-enroll-submit-btn" class="soft-btn primary" data-run-id="${esc(run.id)}">确认收录进本机库</button>
+        <button type="button" id="fp-enroll-cancel-btn" class="fp-mini-btn">取消</button>
+      </div>
+    ` : '';
+
+    const renderRank = (m, conflict = false) => {
+      const claimed = run.claimedRef === m.model;
+      const vendor = m.source === 'custom' ? '本机自收录' : m.vendorName;
+      if (isDubias) {
+        const pct = Math.max(0, Math.min(100, Number(m.probabilityPct ?? m.probPct ?? 0)));
+        const over = conflict ? true : Boolean(run.openSetRejected);
+        const note = conflict ? '声明批次 · 未居首位' : (claimed ? '声明型号' : vendor);
+        const scoreVal = m.score != null && Number.isFinite(Number(m.score)) ? Number(m.score).toFixed(2) : '—';
+        const pctTxt = m.probability == null ? '未标定' : pct >= 10 || pct === 0 ? `${pct.toFixed(0)}%` : `${pct.toFixed(1)}%`;
+        return `
+          <div class="fp-rank-row" data-top="${m === top1 && !over && run.tone==='ok'}" data-conflict="${conflict}">
+            <span class="fp-rank-num num">#${m.rank}</span>
+            <div class="fp-rank-name">
+              <span class="fp-rank-id" title="${esc(m.model)}">${esc(m.model)}</span>
+              <span class="fp-badge" data-tone="${conflict ? 'alert' : 'muted'}">${esc(note)}</span>
+            </div>
+            <div class="fp-rank-bar-wrap">
+              <div class="fp-rank-bar"><div class="fp-rank-bar-fill" style="width:${pct}%"></div></div>
+              <span class="num">${pctTxt}</span>
+            </div>
+            <span class="fp-rank-jsd num" data-over="${over}" title="Dubias 原始排名分差前的特征得分">${scoreVal}</span>
+          </div>`;
+      }
+      const over = threshold!=null && Number(m.meanJsd) > threshold;
+      const pct = Math.max(0, Math.min(100, Number(m.similarityPct || 0)));
+      const note = conflict ? (over ? '声明参考 · 严重偏离' : '声明参考 · 排名靠后') : (claimed ? '声明型号' : vendor);
+      return `
+        <div class="fp-rank-row" data-top="${m === top1 && !over && run.tone==='ok'}" data-conflict="${conflict}">
+          <span class="fp-rank-num num">#${m.rank}</span>
+          <div class="fp-rank-name">
+            <span class="fp-rank-id" title="${esc(m.model)}">${esc(m.model)}</span>
+            <span class="fp-badge" data-tone="${conflict && over ? 'alert' : 'muted'}">${esc(note)}</span>
+          </div>
+          <div class="fp-rank-bar-wrap">
+            <div class="fp-rank-bar"><div class="fp-rank-bar-fill" style="width:${pct}%"></div></div>
+            <span class="num">${pct.toFixed(0)}%</span>
+          </div>
+          <span class="fp-rank-jsd num" data-over="${over}" title="均值 Base-2 JSD（${thLabel}）">${Number(m.meanJsd ?? 0).toFixed(3)}</span>
+        </div>`;
+    };
+    const rankRows = topMatches.map(m => renderRank(m)).join('');
+    const claimedOutsideTop5 = run.claimedMatch && !topMatches.some(m => m.model === run.claimedMatch.model);
+    const claimedConflictRow = claimedOutsideTop5 ? renderRank(run.claimedMatch, true) : '';
+
+    const tok = run.tokenizer || {};
+    let tokHtml = '';
+    if (tok.supported) {
+      const tv = tok.verdict || {};
+      const tc = tv.claim;
+      const claimChip = tv.kind==='unknown' || tok.baselineDrift || tok.repeatChanges || tok.repeatIncomplete || (tok.baselines||[]).length<2
+        ? '<span class="fp-badge" data-tone="warn">词表未知或计量不稳</span>' : tc ? (
+        tc.status === 'consistent'
+          ? `<span class="fp-badge" data-tone="ok">声明 ${esc(tc.vendor)} 兼容 (${(tc.probability * 100).toFixed(1)}%)</span>`
+          : tc.status === 'inconsistent'
+            ? `<span class="fp-badge" data-tone="alert">与声明 ${esc(tc.vendor)} 冲突 (${(tc.probability * 100).toFixed(1)}%)</span>`
+            : `<span class="fp-badge" data-tone="warn">声明 ${esc(tc.vendor)} 待核 (${(tc.probability * 100).toFixed(1)}%)</span>`
+      ) : '';
+      const driftChip = tok.baselineDrift
+        ? `<span class="fp-badge" data-tone="alert">基线漂移 +${tok.baselineDriftDelta} tok</span>`
+        : (tok.baselines||[]).length<2 ? '<span class="fp-badge">基线不完整</span>' : `<span class="fp-badge" data-tone="ok">基线稳定 (${(tok.baselines || []).join('→')} tok)</span>`;
+
+      const barItems = [];
+      if (Number(tok.unknown || 0) >= 0.15) {
+        barItems.push({
+          label: '未公开闭源 / 库外分词器 (Unknown)',
+          pct: Number(tok.unknown || 0) * 100,
+        });
+      }
+      for (const cls of (tok.topClasses || []).slice(0, 3)) {
+        const p = Number(cls.total || cls.exact || 0) * 100;
+        if (p < 0.2 && barItems.length >= 2) continue;
+        barItems.push({
+          label: `${cls.labName} · ${cls.id} (${cls.series})`,
+          pct: p,
+        });
+      }
+      const barsHtml = barItems.slice(0, 3).map((b) => `
+        <div class="fp-tok-row">
+          <span class="fp-tok-label" title="${esc(b.label)}">${esc(b.label)}</span>
+          <div class="fp-rank-bar"><div class="fp-rank-bar-fill" style="width:${Math.max(0, Math.min(100, b.pct))}%"></div></div>
+          <span class="fp-tok-pct num">${b.pct.toFixed(1)}%</span>
+        </div>
+      `).join('');
+
+      tokHtml = `
+        <div class="fp-tok-card">
+          <div class="fp-tok-head">
+            <strong>分词器贝叶斯后验（Dubias 280 词表库 · ${tok.answered || 0} 探针）</strong>
+            <div class="fp-row-actions">${claimChip}${driftChip}</div>
+          </div>
+          <div class="fp-tok-bars">${barsHtml}</div>
+          ${run.crossCheck ? `<div class="fp-tok-note">交叉印证：${esc(run.crossCheck.note)}</div>` : ''}
+        </div>
+      `;
+    } else {
+      tokHtml = `
+        <div class="fp-tok-card">
+          <div class="fp-tok-head"><strong>分词器贝叶斯后验</strong><span class="fp-badge" data-tone="muted">已跳过</span></div>
+          <div class="fp-tok-note">${esc(tok.reason || '当前通道未启用分词器后验。')}</div>
+        </div>
+      `;
+    }
+
+    const cellsHtml = (run.cells || []).map((c) => {
+      const cid = String(c.id || '');
+      const label = cid.startsWith('dubias-ch')
+        ? `挑战 #${cid.slice('dubias-ch'.length)}`
+        : cid.replace('-random', '').replace('|', ' · ');
+      return `
+      <span class="fp-cell-chip num" title="${esc(cid)} · 有效 ${c.valid}/${c.requested}">
+        <span>${esc(label)}</span>
+        <strong dir="auto">${esc(c.mode)}</strong><span>${c.valid}/${c.requested}</span>
+      </span>`;
+    }).join('');
+
+    const histHtml = runs.slice(0, 6).map((r) => {
+      const topShort = (r.topMatches?.[0]?.model || '—').split('/').pop();
+      const tag = r.mode === 'desktop' ? '桌面' : (r.openSetRejected ? '拒识' : (r.verdictLabel || '盲测').replace('模型真身', '').split(' / ')[0]);
+      return `
+        <button type="button" class="fp-hist-chip" data-fp-ident="${esc(r.id)}" aria-selected="${String(r.id === run.id)}">
+          ${esc(tag)} · ${esc(topShort)}${r.simulated ? ' · 模拟' : ''}
+        </button>
+      `;
+    }).join('');
+
+    const metaRight = isDubias
+      ? `Dubias v2 · ${run.totalBankCompared ?? 83} 旗舰 · 有效回答 ${run.samplesValid}/${run.samplesRequested}`
+      : `${thLabel}${run.eerPct==null?"":" · 参考库 EER "+run.eerPct+"%"} · 样本 ${run.samplesValid}/${run.samplesRequested}`;
+    const rankHeading = isDubias
+      ? `Top-5 · ${run.audit?'首批 ':''}Dubias 闭集（${run.totalBankCompared ?? 83} 型号）`
+      : `Top-5 · Pamela 行为分布（${run.totalBankCompared ?? 161} 参考）`;
+    const rankHeadCols = isDubias
+      ? '<span>排名</span><span>候选模型</span><span>权重</span><span>得分</span>'
+      : '<span>排名</span><span>候选模型</span><span>相似度</span><span>JSD</span>';
+    const dc = run.driftCompare || null;
+    const driftTone = dc ? (dc.status === 'alert' ? 'alert' : (dc.status === 'warn' ? 'warn' : 'ok')) : 'muted';
+    const driftBadgeLabel = dc ? (dc.status === 'alert' ? '跨时间异动' : (dc.status === 'warn' ? '指标波动' : '首选未变')) : '';
+    const driftHtml = dc ? `
+      <div class="fp-drift-card" data-status="${esc(dc.status)}">
+        <span><span class="fp-badge" data-tone="${driftTone}">${esc(driftBadgeLabel)}</span> ${esc(dc.summary)}</span>
+        ${dc.latencyDeltaPct != null ? `<span class="num muted-label">耗时变化 ${dc.latencyDeltaPct >= 0 ? '+' : ''}${dc.latencyDeltaPct}%</span>` : ''}
+      </div>
+    ` : '';
+    const enrollBtnHtml = isDubias ? '' : `
+      <button type="button" class="soft-btn" id="fp-enroll-toggle-btn" ${(!run.canEnroll || alreadyEnrolled) ? 'disabled' : ''} title="仅限官方直连或自托管权重；第三方中转站请改用「设为信道快照」">
+        ${alreadyEnrolled ? '已收录至本机库' : '仅官方直连收录'}
+      </button>
+    `;
+
+    box.innerHTML = `
+      <div class="fp-ident-hero">
+        <div class="fp-result-title">
+          <div class="fp-ident-caption">
+            <span class="fp-badge" data-tone="${esc(run.tone || 'muted')}">${esc(run.verdictLabel)}</span>
+            <span>${esc(source)}${run.simulated ? ' · 离线演示' : ''}</span>
+          </div>
+          <div class="fp-ident-anchor">
+            <span>${run.openSetRejected ? '最近候选' : run.audit ? '首批候选' : 'Top-1'}</span>
+            <strong class="fp-ident-model">${esc(headlineModel)}</strong>
+          </div>
+        </div>
+        <div class="fp-row-actions">
+          <button type="button" class="soft-btn" id="fp-ident-snapshot-btn" data-run-id="${esc(run.id)}" ${isPinnedSnapshot || run.canSnapshot === false ? 'disabled' : ''} title="记录本次为该中转站/模型的相对漂移快照（不污染官方指纹库）">
+            ${isPinnedSnapshot ? '已存为信道快照' : '设为信道快照'}
+          </button>
+          ${enrollBtnHtml}
+        </div>
+      </div>
+      ${enrollBarHtml}
+      <div class="fp-diff-banner" data-alert="${String(['SUSPECTED_SWAP','SUSPECTED_ROUTING'].includes(run.verdict))}">
+        <span>${esc(run.summary)}</span>
+        <span class="num muted-label">${esc(metaRight)}</span>
+      </div>
+      ${checkPanel(run)}
+      ${driftHtml}
+      <div class="fp-sub-heading">
+        <strong>${esc(rankHeading)}</strong>
+        <span>声明 ${esc(run.claimedModel || '未指定')} · 响应模型 ${esc((run.responseModels || [])[0] || '—')}</span>
+      </div>
+      <div class="fp-rank-head">${rankHeadCols}</div>
+      <div class="fp-rank-list">${rankRows}${claimedConflictRow}</div>
+      ${tokHtml}
+      <div class="fp-cells-strip">${cellsHtml}</div>
+      <div class="fp-history-bar"><span class="muted-label" style="font-size:11px">最近盲测：</span>${histHtml}</div>
+    `;
+  }
+
+  function resultStatus(name,status,kind) {
+    const [label,tone] = ({normal:['未见异常','ok'],anomaly:['有异常','alert']})[status] || ['无法判断','muted'];
+    return `<div class="check-status" data-check="${kind}" data-state="${esc(status || 'unknown')}">
+      <strong>${name}</strong><span class="fp-badge" data-tone="${tone}">${label}</span>
+    </div>`;
+  }
+
+  function renderProbeResult(runs, baselines) {
+    const box = $('fp-result-panel');
+    if (!box) return;
+    const list = runs || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="muted-label" style="padding:18px 4px">尚未执行 L1 主动探针。可在左侧选择 HTTP API 端点或本机 CLI 手动发起一次低成本体检。</div>';
+      return;
+    }
+    if (!local.selectedRunId || !list.some((r) => r.id === local.selectedRunId)) {
+      local.selectedRunId = list[0].id;
+    }
+    const run = list.find((r) => r.id === local.selectedRunId) || list[0];
+    const isSavedBase = (baselines || []).some((b) => b.runId === run.id);
+
+    const cacheOnly = run.suite === 'cache';
+    const cache = run.cacheExperiment;
+    const diff = run.baselineDiff;
+    const diffBanner = diff ? `
+      <div class="fp-diff-banner" data-alert="${String(diff.tokenizerMatched === false)}">
+        <span>同题复测 · ${diff.pairs} 对 · 对→错 ${diff.lost} · 错→对 ${diff.gained} · 单侧精确 p = ${Number(diff.p).toFixed(3)}<br>
+        分词向量${diff.tokenizerMatched == null ? '不可比' : diff.tokenizerMatched ? '相同' : '变化'} · 样本有限，不判定长期退化。</span>
+      </div>` : '';
+    const number = n => n == null ? '—' : Number(n).toLocaleString('en-US');
+    const protocolLabel = ({responses:'Responses',openai:'Chat',anthropic:'Messages'})[run.protocol] || run.protocol;
+    const audit = run.budgetAudit;
+    const exceeded = audit?.over || [];
+    const failures = run.transportFailures || [];
+    const budgetState = exceeded.length ? 'anomaly' : !audit?.checked || audit.unavailable || failures.length ? 'unknown' : 'normal';
+    const cacheState = cache?.state === 'observed' ? 'normal'
+      : ['invalid','control_high','changed'].includes(cache?.state) ? 'anomaly' : 'unknown';
+    const checks = (cache || (run.mode === 'http' && audit)) ? `<section class="check-results" aria-label="测试结果" data-cache-state="${esc(cache?.state || '')}">
+       ${cache ? resultStatus('前缀缓存',cacheState,'cache') : ''}
+       ${run.mode === 'http' && audit ? resultStatus('输出上限',budgetState,'budget') : ''}
+    </section>` : '';
+    const interrupt = failures.length ? `<div class="fp-probe-item-detail" role="status">采样中断，部分请求未发送。重测前请核对已发请求的费用。</div>` : '';
+
+    const probesHtml = (run.probes || []).filter(p => !cache || p.key !== 'prompt_cache').map((p) => {
+      const tone = p.status === 'info' ? 'muted' : p.status === 'pass' ? 'ok' : (p.status === 'warn' ? 'warn' : 'alert');
+      return `
+        <div class="fp-probe-item">
+          <div class="fp-probe-item-top">
+            <strong>${esc(p.name)}</strong>
+            <div class="fp-row-actions">
+              <span class="num muted-label">${esc(p.metric)}</span>
+              <span class="fp-badge" data-tone="${tone}">${p.key === 'capability_ladder' && p.score != null ? p.score + ' 分' : p.status === 'info' ? '观察' : p.status === 'pass' ? '记录' : '复核'}</span>
+            </div>
+          </div>
+          <div class="fp-probe-item-detail">${esc(p.detail)}</div>
+        </div>
+      `;
+    }).join('');
+
+    const histHtml = list.slice(0, 6).map((r) => `
+      <button type="button" class="fp-hist-chip" data-fp-run="${esc(r.id)}" aria-selected="${String(r.id === run.id)}">
+        ${esc(r.mode.toUpperCase())}${r.groupLabel ? ' / '+esc(r.groupLabel) : ''} · ${esc(r.declaredModel)} · ${r.suite === 'cache' ? '缓存' : '能力 ' + (r.capabilityScore ?? '—')}${r.simulated ? ' · 模拟' : ''}
+      </button>
+    `).join('');
+
+    box.innerHTML = `
+      <div class="fp-result-top">
+        <div class="fp-result-title">
+          <span class="fp-score-big num">${cacheOnly ? '缓存专项' : '能力 ' + (run.capabilityScore ?? '—')}</span>
+          <span class="fp-badge" data-tone="${authTone(run.authenticity)}">${cacheOnly ? esc(run.declaredModel) : esc(run.verdictLabel)}</span>
+          ${run.simulated ? '<span class="fp-badge" data-tone="accent">离线演示</span>' : ''}
+          ${run.safetyBuffering ? '<span class="fp-badge" data-tone="warn">触发安全缓冲</span>' : ''}
+        </div>
+        <div class="fp-row-actions ${cacheOnly || exceeded.length || failures.length || run.timeoutCount || Object.values(run.items || {}).includes(null) ? 'hidden' : ''}">
+          <button type="button" class="soft-btn" id="fp-save-baseline" data-run-id="${esc(run.id)}" ${isSavedBase ? 'disabled' : ''}>
+            ${isSavedBase ? '已设为参考基线' : '设为参考基线'}
+          </button>
+        </div>
+      </div>
+      <div class="fp-meta-strip ${cacheOnly ? 'hidden' : ''}">
+        <div class="fp-meta-cell"><span>响应标识</span><strong>${esc(run.identityLabel || '—')}</strong></div>
+        <div class="fp-meta-cell"><span>${cacheOnly ? '请求模型' : '分词 EN/ZH/MIX'}</span><strong>${esc(cacheOnly ? run.declaredModel : (run.tokenizerVector || []).join(' / ') || '—')}</strong></div>
+        <div class="fp-meta-cell"><span>${cacheOnly ? '协议' : '单 Token JSD'}</span><strong>${cacheOnly ? esc(protocolLabel) : run.jsd != null ? Number(run.jsd).toFixed(3) : '—'}</strong></div>
+        <div class="fp-meta-cell"><span>总耗时</span><strong>${run.simulated ? '模拟' : number(run.durationSeconds) + ' s'}</strong></div>
+      </div>
+      ${checks}
+      ${interrupt}
+      ${diffBanner}
+      <div class="fp-probe-list">${probesHtml}</div>
+      <div class="fp-history-bar"><span class="muted-label" style="font-size:11px">最近探针：</span>${histHtml}</div>
+    `;
+  }
+
+  function render(data) {
+    if (!data) return;
+    if (!local.data && data.useLiveHost) {
+      // Do not suggest a fixture model for a live provider.
+      for (const field of ['fp-id-model','fp-model-input']) {
+        const input = $(field);
+        if (input.value===input.defaultValue) input.value='';
+      }
+    }
+    local.data = data;
+    if (data.progress) local.progress = data.progress;
+    renderKpis(data.summary, data.identification);
+    renderCliOptions(data.cliOptions);
+    renderMatrix(data.rows);
+    renderIdentResult(data.identification);
+    renderProbeResult(data.probeRuns, data.probeBaselines);
+    renderDesktopHarvestPanel(data.desktopHarvest);
+    renderDesktopToolsTab(data.localProxy, data.mcp);
+    syncFormVisibility();
+    if (local.bankOpen) refreshBankList();
+  }
+
+  function fillProbeFromAgent(agentKey) {
+    const row = (local.data?.rows || []).find((r) => r.agent === agentKey);
+    if (!row) return;
+    const isCliOpt = (local.data?.cliOptions || []).some((o) => o.key === agentKey);
+    const isDeskOpt = (local.data?.desktopHarvest?.clients || []).some((c) => c.key === agentKey);
+    if (isCliOpt) {
+      local.probeMode = 'cli';
+      local.probeCli = agentKey;
+      local.identMode = 'cli';
+      local.identCli = agentKey;
+      if ($('fp-cli-select')) $('fp-cli-select').value = agentKey;
+      if ($('fp-id-cli-select')) $('fp-id-cli-select').value = agentKey;
+    } else if (isDeskOpt) {
+      local.identMode = 'desktop';
+      local.deskClient = agentKey;
+      if ($('fp-desk-client')) $('fp-desk-client').value = agentKey;
+      local.probeMode = 'http';
+    } else {
+      local.probeMode = 'http';
+      local.identMode = 'http';
+    }
+    const modelName = row.observedModel && row.observedModel !== '未上报' ? row.observedModel : '';
+    if (modelName) {
+      if ($('fp-model-input')) $('fp-model-input').value = modelName;
+      if ($('fp-id-model')) $('fp-id-model').value = modelName;
+    }
+    const lowM = (modelName || '').toLowerCase();
+    if (agentKey === 'dsh' || /deepseek|1214|1017|6\.3|gemini-4|opus-5|qwen4|glm-5\.4/.test(lowM)) {
+      local.identEngine = 'dubias';
+      local.deskPackMode = 'dubias';
+    }
+    local.activeTab = 'identify';
+    syncFormVisibility();
+    $('fp-l1-heading')?.closest('section')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    local.onToast(`已将 ${row.name} 带入 L1 盲测工作台`);
+  }
+
+  async function apiPost(url, bodyObj) {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Bench-Fingerprint': '1' },
+      body: JSON.stringify(bodyObj || {}),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+    return body;
+  }
+
+  async function executeIdentify() {
+    if (local.identRunning) return;
+    local.identRunning = true;
+    local.enrollOpen = false;
+    syncFormVisibility();
+    try {
+      const body = await apiPost('/api/fingerprint/identify', {
+        mode: local.identMode,
+        engine: local.identEngine,
+        pairRunId: local.six ? ($('fp-pair-ref')?.value || '') : '',
+        sixChecks: local.six && local.identMode==='http' && local.identEngine==='dubias',
+        profile: local.identProfile,
+        protocol: $('fp-id-protocol')?.value || local.identProtocol,
+        includeTokenizer: ($('fp-id-tok-select')?.value || 'on') === 'on',
+        ...(local.identMode === 'http' ? httpConfig() : {}),
+        cliAgent: $('fp-id-cli-select')?.value || local.identCli,
+        model: $('fp-id-model')?.value || '',
+        simScenario: $('fp-id-sim-select')?.value || local.identSim,
+      });
+      if (body.run && body.run.id) local.selectedIdentId = body.run.id;
+      if (body.overview) render(body.overview);
+      const top1 = body.run?.verdict === 'INCONCLUSIVE' ? '—' : body.run?.topMatches?.[0]?.model || '—';
+      local.onToast(`盲测完成：${body.run?.verdictLabel || '已完成'}（Top-1: ${top1}）`);
+    } catch (err) {
+      local.onToast(`盲测失败：${err.message}`);
+    } finally {
+      local.identRunning = false;
+      local.progress = { active: false };
+      syncFormVisibility();
+    }
+  }
+
+  async function fetchEndpointModels(scope) {
+    if (local.fetchingModels) return;
+    const isIdent = scope === 'identify';
+    const btn = $(isIdent ? 'fp-id-fetch-models' : 'fp-probe-fetch-models');
+    const protocol = $(isIdent ? 'fp-id-protocol' : 'fp-protocol-select')?.value || 'openai';
+    const provider = local.provider;
+    local.fetchingModels = true;
+    syncProviderLock();
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '拉取中…';
+    }
+    try {
+      const body = await apiPost('/api/fingerprint/models', { protocol, ...httpConfig() });
+      if (provider !== local.provider || protocol !== $(isIdent ? 'fp-id-protocol' : 'fp-protocol-select').value) return;
+      const models = Array.isArray(body.models) ? body.models : [];
+      local.fetchedModels[scope] = models;
+      const picker = $(isIdent ? 'fp-id-model-picker' : 'fp-probe-model-picker');
+      const cntEl = $(isIdent ? 'fp-id-models-count' : 'fp-probe-models-count');
+      const modelInput = $(isIdent ? 'fp-id-model' : 'fp-model-input');
+      if (cntEl) cntEl.textContent = `（共 ${models.length} 个${body.simulated ? ' · 离线演示' : ''}）`;
+      if (picker) {
+        picker.innerHTML = `<option value="">请选择该站可用模型（${models.length} 个）…</option>`
+          + models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+        const cur = (modelInput?.value || '').trim();
+        if (cur && models.includes(cur)) picker.value = cur;
+      }
+      syncFormVisibility();
+      if (!models.length) {
+        local.onToast(`当前配置未返回可用模型`);
+      } else {
+        local.onToast(`已拉取 ${models.length} 个可用模型`);
+      }
+    } catch (err) {
+      local.onToast(`拉取模型失败：${err.message}`);
+    } finally {
+      local.fetchingModels = false;
+      syncProviderLock();
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '拉取模型';
+      }
+    }
+  }
+
+  async function cancelActive() {
+    try {
+      await apiPost('/api/fingerprint/cancel', {});
+      local.onToast('已发送取消指令，正在中止当前步骤…');
+    } catch (err) {
+      local.onToast(`取消失败：${err.message}`);
+    }
+  }
+
+  async function desktopReset() {
+    try {
+      const body = await apiPost('/api/fingerprint/desktop/reset', {
+        client: $('fp-desk-client')?.value || local.deskClient,
+        profile: local.identProfile === 'quick' ? 'quick' : 'standard',
+        model: $('fp-id-model')?.value || '',
+      });
+      if ($('fp-desk-paste-input')) $('fp-desk-paste-input').value = '';
+      if (body.overview) render(body.overview);
+      local.onToast('已重置桌面端回采会话并生成新会话码');
+    } catch (err) {
+      local.onToast(`重置失败：${err.message}`);
+    }
+  }
+
+  async function desktopHarvestLogs() {
+    if (local.deskBusy) return;
+    local.deskBusy = true;
+    syncFormVisibility();
+    try {
+      const body = await apiPost('/api/fingerprint/desktop/harvest', {
+        client: $('fp-desk-client')?.value || local.deskClient,
+        model: $('fp-id-model')?.value || '',
+      });
+      if (body.run && body.run.id) local.selectedIdentId = body.run.id;
+      if (body.overview) render(body.overview);
+      if (body.added > 0) {
+        local.onToast(`桌面端日志回采成功：新增 ${body.added} 条样本`);
+      } else {
+        local.onToast(`已扫描 ${body.journalsChecked || 0} 份本地日志，暂未检测到带当前会话码的新回复`);
+      }
+    } catch (err) {
+      local.onToast(`回采失败：${err.message}`);
+    } finally {
+      local.deskBusy = false;
+      syncFormVisibility();
+    }
+  }
+
+  async function desktopPasteAnalyze() {
+    const text = ($('fp-desk-paste-input')?.value || '').trim();
+    if (!text) {
+      local.onToast('请先在文本框中粘贴桌面端的回复内容');
+      return;
+    }
+    try {
+      const body = await apiPost('/api/fingerprint/desktop/paste', {
+        text,
+        client: $('fp-desk-client')?.value || local.deskClient,
+        model: $('fp-id-model')?.value || '',
+        profile: local.identProfile === 'quick' ? 'quick' : 'standard',
+      });
+      if ($('fp-desk-paste-input')) $('fp-desk-paste-input').value = '';
+      if (body.run && body.run.id) local.selectedIdentId = body.run.id;
+      if (body.overview) render(body.overview);
+      local.onToast(`已解析 ${body.added} 条桌面端样本并更新 Top-5 归因`);
+    } catch (err) {
+      local.onToast(`解析失败：${err.message}`);
+    }
+  }
+
+  async function toggleLocalProxy() {
+    if (local.proxyBusy) return;
+    local.proxyBusy = true;
+    syncFormVisibility();
+    try {
+      const running = Boolean(local.data?.localProxy?.running);
+      if (running) {
+        const body = await apiPost('/api/fingerprint/proxy/stop', {});
+        if (body.overview) render(body.overview);
+        local.onToast('已停止本机 127.0.0.1 观测代理');
+      } else {
+        const body = await apiPost('/api/fingerprint/proxy/start', {
+          upstreamUrl: $('fp-proxy-upstream')?.value || '',
+          port: Number($('fp-proxy-port')?.value || 0),
+        });
+        if (body.overview) render(body.overview);
+        local.onToast(`本机观测代理已启动：${body.proxy?.listenUrl || ''}`);
+      }
+    } catch (err) {
+      local.onToast(`代理操作失败：${err.message}`);
+    } finally {
+      local.proxyBusy = false;
+      syncFormVisibility();
+    }
+  }
+
+  async function clearLocalProxy() {
+    try {
+      const body = await apiPost('/api/fingerprint/proxy/clear', {});
+      if (body.overview) render(body.overview);
+      local.onToast('已清空代理观测记录');
+    } catch (err) {
+      local.onToast(`清空失败：${err.message}`);
+    }
+  }
+
+  async function simulateLocalProxy() {
+    try {
+      const body = await apiPost('/api/fingerprint/proxy/simulate', {});
+      if (body.overview) render(body.overview);
+      local.onToast('已注入 3 条桌面端代理观测演示样本');
+    } catch (err) {
+      local.onToast(`模拟失败：${err.message}`);
+    }
+  }
+
+  async function saveIdentSnapshot(runId) {
+    try {
+      const body = await apiPost('/api/fingerprint/ident-snapshot', { runId });
+      if (body.overview) render(body.overview);
+      local.onToast('已将该次实测保存为信道漂移快照（后续同端点盲测将自动对比）');
+    } catch (err) {
+      local.onToast(`保存信道快照失败：${err.message}`);
+    }
+  }
+
+  async function updateDubiasBank() {
+    const btn = $('fp-bank-update-btn');
+    if (btn && btn.disabled) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '校验更新中…';
+    }
+    try {
+      const body = await apiPost('/api/fingerprint/bank/update', {});
+      if (body.overview) render(body.overview);
+      if (local.bankOpen) await refreshBankList();
+      local.onToast(body.message || '已完成 Dubias 官方指纹库检查');
+    } catch (err) {
+      local.onToast(`更新官方库失败：${err.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '检查更新官方库';
+      }
+    }
+  }
+
+  async function rollbackDubiasBank() {
+    try {
+      const body = await apiPost('/api/fingerprint/bank/rollback', {});
+      if (body.overview) render(body.overview);
+      if (local.bankOpen) await refreshBankList();
+      local.onToast(body.message || '已回退至上一版 Dubias 指纹库');
+    } catch (err) {
+      local.onToast(`回退失败：${err.message}`);
+    }
+  }
+
+  async function submitEnroll(runId) {
+    const modelId = ($('fp-enroll-model-input')?.value || '').trim();
+    if (!modelId) {
+      local.onToast('请输入要收录的模型标识（如 openai/gpt-6-luna）');
+      return;
+    }
+    try {
+      const body = await apiPost('/api/fingerprint/bank/enroll', { runId, modelId });
+      local.enrollOpen = false;
+      if (body.overview) render(body.overview);
+      if (local.bankOpen) await refreshBankList();
+      local.onToast(`已将 ${body.enrolled?.id || modelId} 收录为本机官方参考指纹`);
+    } catch (err) {
+      local.onToast(`收录失败：${err.message}`);
+    }
+  }
+
+  async function removeCustomModel(modelId) {
+    try {
+      const res = await fetch(`/api/fingerprint/bank/${encodeURIComponent(modelId)}`, {
+        method: 'DELETE',
+        headers: { 'X-Bench-Fingerprint': '1' },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+      if (body.overview) render(body.overview);
+      await refreshBankList();
+      local.onToast(`已从本机自收录库移除 ${modelId}`);
+    } catch (err) {
+      local.onToast(`移除失败：${err.message}`);
+    }
+  }
+
+  async function executeProbe() {
+    if (local.running) return;
+    local.running = true;
+    syncFormVisibility();
+    try {
+      const isCli = local.probeMode === 'cli';
+      const body = await apiPost('/api/fingerprint/probe', {
+        mode: local.probeMode,
+        suite: local.probeSuite,
+        protocol: $('fp-protocol-select')?.value || local.probeProtocol,
+        ...(isCli ? {} : httpConfig()),
+        cliAgent: $('fp-cli-select')?.value || local.probeCli,
+        model: $('fp-model-input')?.value || '',
+        runs: isCli ? 1 : Number($('fp-runs-select')?.value || local.probeRuns),
+        simulateScenario: $('fp-sim-select')?.value || local.probeSim,
+      });
+      if (body.run && body.run.id) local.selectedRunId = body.run.id;
+      if (body.overview) render(body.overview);
+      const title = body.run?.transportFailures?.length ? '探针中断' : '探针完成';
+      local.onToast(title);
+    } catch (err) {
+      local.onToast(`探针失败：${err.message}`);
+    } finally {
+      local.running = false;
+      local.progress = { active: false };
+      syncFormVisibility();
+    }
+  }
+
+  async function saveBaseline(runId) {
+    try {
+      const body = await apiPost('/api/fingerprint/baseline', { runId });
+      if (body.overview) render(body.overview);
+      local.onToast('已将该次探针保存为参考基线（仅隔离目录）');
+    } catch (err) {
+      local.onToast(`保存基线失败：${err.message}`);
+    }
+  }
+
+  function bind({ onToast } = {}) {
+    bindProvider();
+    if (typeof onToast === 'function') local.onToast = onToast;
+
+    document.querySelectorAll('#fp-filter-bar [data-fp-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        local.filter = btn.dataset.fpFilter;
+        document.querySelectorAll('#fp-filter-bar [data-fp-filter]').forEach((b) => {
+          b.setAttribute('aria-selected', String(b === btn));
+        });
+        if (local.data) renderMatrix(local.data.rows);
+      });
+    });
+
+    $('fp-search-input')?.addEventListener('input', (ev) => {
+      local.search = ev.target.value;
+      if (local.data) renderMatrix(local.data.rows);
+    });
+
+    $('fp-bank-search')?.addEventListener('input', (ev) => {
+      local.bankQuery = ev.target.value;
+      refreshBankList();
+    });
+
+    $('fp-bank-toggle-btn')?.addEventListener('click', () => {
+      local.bankOpen = !local.bankOpen;
+      syncFormVisibility();
+      if (local.bankOpen) refreshBankList();
+    });
+    $('fp-bank-update-btn')?.addEventListener('click', updateDubiasBank);
+    $('fp-bank-rollback-btn')?.addEventListener('click', rollbackDubiasBank);
+
+    $('fp-tab-identify')?.addEventListener('click', () => { local.activeTab = 'identify'; syncFormVisibility(); });
+    $('fp-tab-probe')?.addEventListener('click', () => { local.activeTab = 'probe'; syncFormVisibility(); });
+    $('fp-tab-desktop-tools')?.addEventListener('click', () => { local.activeTab = 'desktop-tools'; syncFormVisibility(); });
+
+    // Blind Identification controls
+    $('fp-id-mode-http')?.addEventListener('click', () => { local.identMode = 'http'; syncFormVisibility(); });
+    $('fp-id-mode-cli')?.addEventListener('click', () => { local.identMode = 'cli'; syncFormVisibility(); });
+    $('fp-id-mode-desktop')?.addEventListener('click', () => { local.identMode = 'desktop'; syncFormVisibility(); });
+    $('fp-id-eng-dubias')?.addEventListener('click', () => {
+      local.identEngine = 'dubias';
+      const simEl = $('fp-id-sim-select');
+      if (!local.data?.useLiveHost && simEl && !/^(ds1214|gpt63|gemini4)/.test(simEl.value)) {
+        simEl.value = 'ds1214_match';
+        local.identSim = 'ds1214_match';
+        if ($('fp-id-model')) $('fp-id-model').value = 'deepseek-v4.1-flash-1214';
+      }
+      syncFormVisibility();
+    });
+    $('fp-id-eng-pamela')?.addEventListener('click', () => {
+      local.identEngine = 'pamela';
+      const simEl = $('fp-id-sim-select');
+      if (!local.data?.useLiveHost && simEl && /^(ds1214|gpt63|gemini4)/.test(simEl.value)) {
+        simEl.value = 'swap_claude_to_qwen';
+        local.identSim = 'swap_claude_to_qwen';
+        if ($('fp-id-model')) $('fp-id-model').value = 'anthropic/claude-opus-4.6';
+      }
+      syncFormVisibility();
+    });
+    $('fp-id-fetch-models')?.addEventListener('click', () => fetchEndpointModels('identify'));
+    $('fp-id-model-picker')?.addEventListener('change', (ev) => {
+      const val = ev.target.value;
+      if (!val) return;
+      if ($('fp-id-model')) $('fp-id-model').value = val;
+      if (/deepseek-v4|1214|1017|6\.3|gemini-4|opus-5|qwen4|glm-5\.4/i.test(val)) {
+        local.identEngine = 'dubias';
+        syncFormVisibility();
+      }
+      local.onToast(`已选择模型 ${val}`);
+    });
+    $('fp-probe-fetch-models')?.addEventListener('click', () => fetchEndpointModels('probe'));
+    $('fp-probe-model-picker')?.addEventListener('change', (ev) => {
+      const val = ev.target.value;
+      if (!val) return;
+      if ($('fp-model-input')) $('fp-model-input').value = val;
+      local.onToast(`已选择模型 ${val}`);
+    });
+    $('fp-id-prof-quick')?.addEventListener('click', () => { local.identProfile = 'quick'; syncFormVisibility(); });
+    $('fp-id-prof-standard')?.addEventListener('click', () => { local.identProfile = 'standard'; syncFormVisibility(); });
+    $('fp-id-prof-deep')?.addEventListener('click', () => { local.identProfile = 'deep'; syncFormVisibility(); });
+    $('fp-id-tok-select')?.addEventListener('change', renderEtaBanners);
+    $('fp-id-cli-select')?.addEventListener('change', renderEtaBanners);
+    for(const [id,value] of [['fp-check-six',true],['fp-check-short',false]]){
+      $(id)?.addEventListener('click',()=>{local.six=value;syncFormVisibility()});
+    }
+    $('fp-id-run-btn')?.addEventListener('click', executeIdentify);
+    $('fp-id-cancel-btn')?.addEventListener('click', cancelActive);
+
+    // Desktop Harvest controls
+    $('fp-desk-client')?.addEventListener('change', (ev) => { local.deskClient = ev.target.value; });
+    $('fp-desk-pack-mode')?.addEventListener('change', (ev) => {
+      local.deskPackMode = ev.target.value;
+      renderDesktopHarvestPanel(local.data?.desktopHarvest);
+      syncFormVisibility();
+    });
+    $('fp-desk-copy-btn')?.addEventListener('click', (event) => copyText($('fp-desk-prompt-box')?.value || '', '桌面端探针提示词', event.currentTarget));
+    $('fp-desk-reset-btn')?.addEventListener('click', desktopReset);
+    $('fp-desk-harvest-btn')?.addEventListener('click', desktopHarvestLogs);
+    $('fp-desk-paste-btn')?.addEventListener('click', desktopPasteAnalyze);
+
+    // Local Proxy & MCP controls
+    $('fp-proxy-toggle-btn')?.addEventListener('click', toggleLocalProxy);
+    $('fp-proxy-clear-btn')?.addEventListener('click', clearLocalProxy);
+    $('fp-proxy-sim-btn')?.addEventListener('click', simulateLocalProxy);
+    $('fp-proxy-copy-btn')?.addEventListener('click', (event) => copyText(local.data?.localProxy?.listenUrl || '', '本地观测代理地址', event.currentTarget));
+    $('fp-copy-mcp-btn')?.addEventListener('click', (event) => copyText($('fp-mcp-json')?.value || '', 'MCP 配置 JSON', event.currentTarget));
+    $('fp-copy-skill-btn')?.addEventListener('click', (event) => copyText($('fp-mcp-skill')?.value || '', '会话内自测指令', event.currentTarget));
+
+    $('fp-id-sim-select')?.addEventListener('change', (ev) => {
+      const sc = ev.target.value;
+      local.identSim = sc;
+      local.identEngine = /^(ds1214|gpt63|gemini4)/.test(sc) ? 'dubias' : 'pamela';
+      const defaults = {
+        ds1214_mixed:'deepseek-v4.1-flash-1214', ds1214_triple:'deepseek-v4.1-flash-1214',
+        mixed_claude_qwen:'anthropic/claude-opus-4.6',
+        ds1214_match: 'deepseek-v4.1-flash-1214',
+        ds1214_stale_1017: 'deepseek-v4.1-flash-1214',
+        gpt63_match: 'gpt-6.3-astra',
+        gemini4_neon_match: 'gemini-4-neon',
+        swap_claude_to_qwen: 'anthropic/claude-opus-4.6',
+        match_claude: 'anthropic/claude-opus-4.6',
+        match_gpt5: 'openai/gpt-5.5',
+        unenrolled_new: 'gpt-6-luna',
+      };
+      const val = defaults[sc];
+      if (val && $('fp-id-model')) $('fp-id-model').value = val;
+      syncFormVisibility();
+    });
+
+    // Degradation Probe controls
+    $('fp-mode-http')?.addEventListener('click', () => { local.probeMode = 'http'; syncFormVisibility(); });
+    $('fp-mode-cli')?.addEventListener('click', () => { local.probeMode = 'cli'; syncFormVisibility(); });
+    $('fp-suite-cache')?.addEventListener('click', () => { local.probeSuite = 'cache'; syncFormVisibility(); });
+    $('fp-suite-quick')?.addEventListener('click', () => { local.probeSuite = 'quick'; syncFormVisibility(); });
+    $('fp-suite-full')?.addEventListener('click', () => { local.probeSuite = 'full'; syncFormVisibility(); });
+    $('fp-id-protocol')?.addEventListener('change', () => {
+      local.fetchedModels.identify = [];
+      syncFormVisibility();
+    });
+    $('fp-protocol-select')?.addEventListener('change', () => {
+      local.fetchedModels.probe = [];
+      syncFormVisibility();
+    });
+    $('fp-runs-select')?.addEventListener('change', renderEtaBanners);
+    $('fp-cli-select')?.addEventListener('change', renderEtaBanners);
+    $('fp-run-btn')?.addEventListener('click', executeProbe);
+    $('fp-probe-cancel-btn')?.addEventListener('click', cancelActive);
+
+    // Keep estimated finish clock fresh every 10s while on Page 6
+    setInterval(() => {
+      if (document.body.dataset.activePage !== 'fingerprint' || document.hidden) return;
+      renderEtaBanners();
+      if (local.data?.localProxy?.running && local.activeTab === 'desktop-tools') {
+        fetch('/api/fingerprint/proxy').then((r) => (r.ok ? r.json() : null)).then((px) => {
+          if (px && local.data) {
+            local.data.localProxy = px;
+            renderDesktopToolsTab(px, local.data.mcp);
+          }
+        }).catch(() => {});
+      }
+    }, 10000);
+
+    const page = $('page-fingerprint');
+    if (page) {
+      page.addEventListener('keydown', (ev) => {
+        if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
+        if (ev.target.matches('tr[data-fp-agent]') && ['Enter', ' '].includes(ev.key)) {
+          ev.preventDefault();
+          ev.target.click();
+          $('fp-l0-tbody').querySelector('[data-selected="true"]')?.focus({ preventScroll: true });
+          return;
+        }
+        const bar = ev.target.closest('.fp-seg-bar');
+        if (!bar || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) return;
+        const tabs = Array.from(bar.querySelectorAll('button:enabled'));
+        const next = tabs.indexOf(ev.target) + (ev.key === 'ArrowLeft' ? -1 : 1);
+        const target = ev.key === 'Home' ? tabs[0] : ev.key === 'End' ? tabs.at(-1) : tabs[(next + tabs.length) % tabs.length];
+        ev.preventDefault();
+        target.focus();
+        target.click();
+      });
+      page.addEventListener('click', (ev) => {
+        const fillBtn = ev.target.closest('[data-fp-fill]');
+        if (fillBtn) {
+          ev.stopPropagation();
+          fillProbeFromAgent(fillBtn.dataset.fpFill);
+          return;
+        }
+        const delModel = ev.target.closest('[data-fp-del-model]');
+        if (delModel) {
+          ev.stopPropagation();
+          removeCustomModel(delModel.dataset.fpDelModel);
+          return;
+        }
+        const row = ev.target.closest('tr[data-fp-agent]');
+        if (row) {
+          local.selectedAgent = row.dataset.fpAgent;
+          if (local.data) renderMatrix(local.data.rows);
+          return;
+        }
+        const action = ev.target.closest('[data-six]')?.dataset.six;
+        if(action){
+          const cur=local.data?.identification?.runs?.find(x=>x.id===local.selectedIdentId);
+          if(!cur)return;
+          if(action==='copy'){
+            if(!navigator.clipboard?.writeText || !cur.evidenceJSON){local.onToast('当前环境不支持复制');return;}
+            navigator.clipboard.writeText(JSON.stringify({sha256:cur.evidenceDigest,record:cur.evidenceJSON},null,2))
+              .then(()=>local.onToast('已复制脱敏记录与校验摘要')).catch(()=>local.onToast('复制失败，请检查剪贴板权限'));
+          }else{
+            local.proofId=local.proofId===cur.id?null:cur.id;
+            renderIdentResult(local.data.identification);
+            $('fp-ident-result').querySelector('[data-six=proof]')?.focus({preventScroll:true});
+          }
+          return;
+        }
+        const identChip = ev.target.closest('[data-fp-ident]');
+        if (identChip) {
+          local.selectedIdentId = identChip.dataset.fpIdent;
+          local.enrollOpen = false;
+          if (local.data) renderIdentResult(local.data.identification);
+          return;
+        }
+        const hist = ev.target.closest('[data-fp-run]');
+        if (hist) {
+          local.selectedRunId = hist.dataset.fpRun;
+          if (local.data) renderProbeResult(local.data.probeRuns, local.data.probeBaselines);
+          return;
+        }
+        const snapBtn = ev.target.closest('#fp-ident-snapshot-btn');
+        if (snapBtn && !snapBtn.disabled) {
+          saveIdentSnapshot(snapBtn.dataset.runId);
+          return;
+        }
+        const enrollToggle = ev.target.closest('#fp-enroll-toggle-btn');
+        if (enrollToggle && !enrollToggle.disabled) {
+          local.enrollOpen = !local.enrollOpen;
+          if (local.data) renderIdentResult(local.data.identification);
+          $('fp-enroll-model-input')?.focus();
+          return;
+        }
+        const enrollCancel = ev.target.closest('#fp-enroll-cancel-btn');
+        if (enrollCancel) {
+          local.enrollOpen = false;
+          if (local.data) renderIdentResult(local.data.identification);
+          return;
+        }
+        const enrollSubmit = ev.target.closest('#fp-enroll-submit-btn');
+        if (enrollSubmit) {
+          submitEnroll(enrollSubmit.dataset.runId);
+          return;
+        }
+        const baseBtn = ev.target.closest('#fp-save-baseline');
+        if (baseBtn && !baseBtn.disabled) {
+          saveBaseline(baseBtn.dataset.runId);
+        }
+      });
+    }
+  }
+
+  window.BenchFingerprint = {
+    bind,
+    render,
+    updateProgress(prog) {
+      local.progress = prog || { active: false };
+      syncProviderLock();
+      renderProgressBox();
+    },
+    focusAgent(agentKey) {
+      if (agentKey) local.selectedAgent = agentKey;
+      if (local.data) renderMatrix(local.data.rows);
+    },
+    async capture(target) {
+      if (!local.data) {
+        const res = await fetch('/api/fingerprint');
+        if (res.ok) render(await res.json());
+      }
+      if (target.startsWith('fingerprint-six') && local.data?.isCapture && !local.data?.useLiveHost) {
+        local.activeTab='identify';
+        local.identMode='http';
+        local.identEngine='dubias';
+        local.six=true;
+        const demo=target.includes('split') ? 'ds1214_triple' : 'ds1214_match';
+        const item=local.data.identification.runs.find(r=>r.profile==='six' && r.simScenario===demo);
+        $('fp-id-sim-select').value=demo;
+        $('fp-id-sim-select').dispatchEvent(new Event('change'));
+        local.selectedIdentId=item?.id;
+        local.proofId=target.includes('proof') ? item?.id:null;
+        syncFormVisibility();
+        renderIdentResult(local.data.identification);
+        $('page-fingerprint').scrollTop=0;
+        if (local.proofId) $('six-why').scrollIntoView({block:'center',behavior:'instant'});
+      } else if (target.startsWith('fingerprint-provider')) {
+        local.activeTab='probe';
+        local.probeMode='http';
+        local.probeSuite='quick';
+        syncFormVisibility();
+        setProviderOpen(true);
+        if (!target.endsWith('-open')) selectProvider($('fp-provider-drawer').querySelector(target.endsWith('-custom') ? '[data-provider=custom]' : target.endsWith('-d1') ? '[data-provider=d1]' : '[data-provider=go]'));
+        if (local.data?.isCapture) {
+          $('fp-provider-toggle').blur();
+          if (!$('fp-provider-drawer').hidden) document.activeElement?.blur();
+        }
+        $('page-fingerprint').scrollTop=0;
+      } else if (target.startsWith('fingerprint-cache') || target === 'fingerprint-budget' || target === 'fingerprint-quick') {
+        local.activeTab = 'probe';
+        local.probeMode = 'http';
+        local.probeSuite = target === 'fingerprint-quick' ? 'quick' : target === 'fingerprint-budget' ? 'full' : 'cache';
+        syncFormVisibility();
+        if (local.data?.useLiveHost === false && local.data?.isCapture === true) {
+          $('fp-protocol-select').value = target.endsWith('control') || target.endsWith('budget') ? 'responses' : 'openai';
+          $('fp-protocol-select').dispatchEvent(new Event('change'));
+          $('fp-sim-select').value = target.endsWith('missing') ? 'cache_missing' : target.endsWith('control') ? 'cache_control' : target.endsWith('interrupt') ? 'cache_interrupt' : target.endsWith('budget') ? 'budget_over' : 'verified';
+          $('fp-sim-select').dispatchEvent(new Event('change'));
+          await executeProbe();
+        }
+        $('page-fingerprint').scrollTop = 0;
+      } else if (target === 'fingerprint-probe') {
+        local.activeTab = 'probe';
+        local.probeMode = 'cli';
+        local.probeSuite = 'full';
+        syncFormVisibility();
+        const runs = local.data?.probeRuns || [];
+        if (runs[0]) {
+          local.selectedRunId = runs[0].id;
+          renderProbeResult(runs, local.data?.probeBaselines);
+        }
+        $('page-fingerprint').scrollTop = 0;
+      } else if (target === 'fingerprint-desktop') {
+        local.activeTab = 'identify';
+        local.identMode = 'desktop';
+        syncFormVisibility();
+        $('page-fingerprint').scrollTop = 0;
+      } else if (target === 'fingerprint-proxy') {
+        local.activeTab = 'desktop-tools';
+        syncFormVisibility();
+        $('page-fingerprint').scrollTop = 0;
+      } else if (target === 'fingerprint-l0') {
+        local.activeTab = 'identify';
+        syncFormVisibility();
+        const sec = $('fp-l0-heading')?.closest('section');
+        if (sec) sec.scrollIntoView({ behavior: 'instant', block: 'start' });
+      } else {
+        local.activeTab = 'identify';
+        local.identMode = 'http';
+        local.enrollOpen = false;
+        syncFormVisibility();
+        const runs = local.data?.identification?.runs || [];
+        if (runs[0]) {
+          local.selectedIdentId = runs[0].id;
+          renderIdentResult(local.data?.identification);
+        }
+        $('page-fingerprint').scrollTop = 0;
+      }
+    },
+  };
+})();

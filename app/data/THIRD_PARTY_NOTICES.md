@@ -1,0 +1,37 @@
+# Third-Party Reference Fingerprint Data Notices
+
+PAMELA and Dubias reference data are distributed under the original MIT notices:
+[PAMELA](PAMELA-LICENSE.txt) and [Dubias](DUBIAS-LICENSE.txt).
+KBF has separate Apache-2.0 terms (see section 5).
+
+## 1. `pamela-openrouter-8cell-v1.json`
+- **Upstream Repository**: `udtu/verifyllmapi` (`skill/verify-llm-api/references/pamela-openrouter-8cell-v1.json`)
+- **Dataset Provenance**: PAMELA OpenRouter 8-cell behavioral distribution reference bank (Zenodo DOI `10.5281/zenodo.21278557`), 161 models across 30 labs, 8 multilingual single-word cells.
+- **License**: MIT License
+- **Git Blob SHA**: `bdbb4495d48c0e0b7bb1e6f15f7f2bc55a51ca7b`
+- **SHA-256**: `51f3f63cbcfb56b151055d2d10e36a9cc2f0644cc68b580784853d68951fa866` (138,504 bytes, verified against upstream manifest)
+
+## 2. `tokenizer_bank.json`
+- **Upstream Repository**: `Ikaleio/dubias` (`data/tokenizer_bank.json`)
+- **Dataset Provenance**: `tokenizer-bank-v1`, 72 multilingual/structural probes covering 62 tokenizer equivalence classes (280 candidate models / 290 tokenizers) and 8 first-party API vendor rules.
+- **License**: MIT License
+- **Git Blob SHA**: `a6d83247264eed64550ac3e2a5e76fa6f804c197`
+- **SHA-256**: `6dbf15a693deabfc36c4dfab9da64e9cdeee518f54eecf9cc69567ff5af26723` (78,722 bytes)
+
+## 3. `shared_detector.bin` & `dubias_demo_samples.json`
+- **Upstream Repository**: `Ikaleio/dubias` (`data/shared_detector.bin` + 4 holdout sample groups from `holdout/samples.jsonl`, commit `63661b98e1581599a4b3483aa328bba97e4483e9`)
+- **Dataset Provenance**: `shared-detector-v2` built `2026-12-14T11:57:33.071Z`, covering 83 flagship 2026 models including `deepseek-v4.1-flash-1214` (ds1214), `deepseek-v4.1-flash-1017`, `gpt-6.3-astra`, `gemini-4-neon/hydrogen/carbon/argon`, `claude-opus-5.5`, `qwen4-max`, `glm-5.4`.
+- **License**: MIT License
+- **Git Blob SHA**: `906d817913d325daa6c9f04b9a1459ed3ebd9287`
+- **SHA-256**: `37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7` (6,880,204 bytes)
+
+
+## 4. `dubias_retest_samples.json`
+- Four additional triplets from `Ikaleio/dubias` holdout/samples.jsonl at commit `63661b98e1581599a4b3483aa328bba97e4483e9`. Same MIT terms as the Dubias data listed above. Group and response fields retained for offline replay. These examples do not supply an open-set calibration set.
+- SHA-256 `7d108ddc90b2d622701679f5d42cc89fcbc543a587c3fa7f8acb7ee620086af9`.
+
+## 5. `kbf-brief.json`
+- Abbreviated and reformatted by Agent Bench from KBF Authors, 2026, `Ooo0ption/KBF` probes/reference_202611 at commit `2f495483b60587aefb9a782bf3cb4c820d61ce1c`. 35 references, up to three name/value pairs per selected domain. Full details in [KBF-NOTICE.md](KBF-NOTICE.md). The Apache-2.0 license is included in [KBF-LICENSE.txt](KBF-LICENSE.txt).
+- SHA-256 `bde39fab56a36277e0d164fe41ddb7afe155b25432b353b02de46aeaf10ed7f0`.
+
+Equivalent tool choices, local task scoring, paired summaries and record export use new Agent Bench implementations. No upstream AgentProv, BFCL, Inspect AI or EvalSig executables or full datasets are distributed here.

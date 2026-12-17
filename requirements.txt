@@ -1,0 +1,6 @@
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+websockets>=14,<17
+Pillow>=11,<14
+psutil>=6,<8
+pywin32>=308; sys_platform == "win32"

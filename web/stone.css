@@ -1,0 +1,114 @@
+/* Roles inherit the active palette. Only the dials sit above the paper. */
+:root {
+  --focus-source:var(--bg); --focus-banner:var(--bg); --focus-analysis:var(--bg);
+  --focus-metrics:var(--bg); --focus-warning:var(--warning);
+  --control-hover:var(--primary-hover); --control-down:var(--source-pressed);
+}
+body {font-weight:400}
+*,button,input,select,code {font-family:inherit;font-variant-numeric:tabular-nums}
+strong,b,h1,h2,h3 {font-weight:700}
+button,select,input {font-weight:400}
+select,input {transition:none!important}
+.mini-round-btn:hover:enabled {background:var(--control-hover);border-color:var(--source-focus)}
+select:active {background:var(--control-down);color:var(--ink)}
+button:disabled {opacity:.6}
+button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
+:is(.nav-item,.rail-tab,.theme-card,.agent-card):hover {box-shadow:none!important;transform:none!important}
+:is(button,select,input,[tabindex]):focus-visible {outline:2px solid var(--source-focus);outline-offset:2px}
+.keyboard *,.keyboard *::before,.keyboard *::after {animation:none!important;transition:none!important}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+::view-transition-old(root),::view-transition-new(root){mix-blend-mode:normal}
+#page-agent,#page-models,#page-collab,#page-fingerprint {transform:none}
+.topbar,.brand-header {height:52px}
+.brand-badge {width:31px;height:31px;border-radius:9px}
+.brand-header {margin-bottom:18px}
+.sidebar {border:0}
+.brand-sub,#topbar-run-chip,#footer-help,.startup-progress-track,#topbar-model-chip,
+#collab-refresh,#btn-models-catalog,#btn-models-refresh,#agent-conn-chip,.collab-page h2+p,
+#speed-badge,#ctx-badge,#health-badge,#pers-mode-note-2,.app-footer:not(:has([data-offline=true])) {display:none!important}
+.app-footer {position:absolute;bottom:0;background:var(--warning-wash);z-index:4}
+#topbar-clock {display:inline-block;font-size:12px}
+.page-title {font-size:19px}
+#page-monitor .card,#page-agent .card,#page-models .agent-card,.card {box-shadow:none}
+ #page-monitor :where(.source-bar-card,.session-banner,.kpi-strip,.analysis-grid .card){
+  border:0;box-shadow:none
+}
+#page-monitor .source-bar-card {border-bottom:1px solid var(--divider);padding:7px 2px 12px;margin-bottom:0}
+#monitor-source-rail .rail-tab:not([aria-selected=true]) {background:transparent;border-color:transparent}
+#monitor-source-rail .rail-tab:hover {background:var(--control-hover)}
+#monitor-source-rail .rail-count {background:transparent;padding:0;min-width:0;color:var(--muted)}
+#page-monitor .session-banner {padding:18px 4px 6px;border-radius:var(--focus-radius);gap:10px}
+.session-banner-meta {border:0;padding-top:0}
+.session-title {font-size:16px}
+#mon-status-pill {background:none;border:0;padding:0 3px;font-weight:700}
+#mon-status-pill:before {content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:6px}
+#health-alert {display:flex;align-items:center;justify-content:space-between;
+ border:0;background:var(--focus-warning);color:var(--white);font:inherit;
+ padding:10px 16px;margin-top:10px;border-radius:9px;cursor:pointer}
+#health-alert:hover {background:var(--danger-pressed)}
+#health-alert+.session-banner {padding-top:4px}
+#health-alert.hidden+.session-banner {padding-top:18px}
+#page-monitor .gauge-card {border-color:var(--divider);padding:18px 22px}
+.gauge-canvas-wrap canvas {width:min(100%,clamp(218px,29vh,306px))}
+.gauge-card-head .card-title,.split-head .card-title {font-size:15px}
+.gauge-trend-top,.trend-caption {font-size:12px}
+.foot-value {font-size:18px}
+#page-monitor .kpi-strip {border-bottom:1px solid var(--divider);padding:10px 8px 21px}
+#page-monitor .analysis-grid .card {padding:2px 8px}
+#page-monitor .analysis-grid {gap:40px}
+.tool-line .capsule-track {height:6px}
+.kpi-val {font-size:17px}
+.hero-stage-left {justify-content:center;gap:20px;flex:.85;min-width:0}
+.hero-theme-title {font-size:20px}
+.hero-dial-card {border:0;padding:4px}
+.hero-dial-card+.hero-dial-card {border-left:1px solid var(--divider);border-radius:0}
+.hero-dial-head {justify-content:center;gap:10px}
+.hero-stage-card {padding:24px}
+.hero-stage-card .dial-canvas {width:min(100%,238px);height:auto;aspect-ratio:1}
+.theme-card {box-shadow:none!important;border-radius:12px}
+.theme-card[data-selected=true] {border-color:var(--accent);background:var(--accent-wash)}
+.theme-card:hover {background:var(--control-hover)}
+.theme-card .chosen {font-weight:700;color:var(--accent-text)}
+.theme-card[data-selected=false] .chosen {visibility:hidden}
+#pers-geo-bar {padding:13px 0;border:0;background:var(--bg);border-bottom:1px solid var(--divider);border-radius:0}
+.geo-title-row {margin:0}
+#pers-geo-summary:empty {display:none}
+@media(min-width:1121px) {
+  .weathers-grid {grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:1160px) {
+  #page-monitor .gauge-card {padding:14px}
+  .gauge-canvas-wrap canvas {width:min(100%,228px)}
+  #page-monitor .analysis-grid {gap:18px}
+  .hero-stage-card {padding:16px}
+  .hero-stage-left {gap:10px}
+  .hero-theme-title {font-size:17px}
+}
+@media(max-width:1000px){
+ .sidebar-status span#sidebar-status-text {display:block;font-size:12px}
+ .sidebar-status .status-dot {display:none}
+ .sidebar-status {white-space:nowrap}
+ #topbar-clock {white-space:nowrap}
+ .gauge-card .foot-metric .foot-value {font-size:15px}
+ .foot-label {white-space:nowrap}
+ .session-banner-meta {flex-wrap:wrap}
+ .gauge-trend-box {gap:4px}
+}
+@media(max-width:740px){#topbar-clock{display:none}.topbar-theme-chip{display:inline-flex}}
+@media(max-height:810px) and (min-width:1161px) {
+ #page-monitor .gauge-card {padding-block:10px}
+ #page-monitor .kpi-strip {padding-block:6px 14px}
+}
+
+
+#page-monitor .analysis-grid .card,#page-monitor .kpi-strip {border-radius:0}
+#page-monitor .source-bar-card {border-radius:0}
+#page-monitor .kpi-strip {border-bottom:1px solid var(--divider)}
+#page-monitor .session-banner {border-radius:var(--focus-radius)}
+#page-monitor .gauge-card {border-radius:var(--focus-radius)}
+
+#startup-ring {width:156px;height:156px}
+#page-monitor .gauge-card .gauge-canvas-wrap canvas {height:auto;aspect-ratio:1}
+#page-monitor .source-bar-card .rail-tab:focus-visible {outline-offset:-2px}
+#page-monitor .gauge-card:has(#gauge-context[data-warning=true]) .foot-value {color:var(--ink)}
+.sidebar-status {font-weight:500}
