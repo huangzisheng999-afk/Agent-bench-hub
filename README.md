@@ -11,8 +11,8 @@
 准备好 Windows 10/11、Git 和 64 位 Python 3.14。在 PowerShell 中运行：
 
 ```powershell
-git clone https://github.com/huangzisheng999-afk/agent-bench.git
-cd agent-bench
+git clone https://github.com/huangzisheng999-afk/Agent-bench-hub.git
+cd Agent-bench-hub
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -X utf8 run_demo.py --browser
