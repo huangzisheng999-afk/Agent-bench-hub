@@ -20,6 +20,32 @@ jobs:
         with:
           node-version: '22'
       - run: python -m pip install -r requirements-dev.txt
+      - name: Stage managed Python 3.14 x64 at standard location
+        shell: python
+        run: |
+          import os, shutil, subprocess, sys
+          from pathlib import Path
+
+          src = Path(sys.base_prefix).resolve()
+          dst = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Python" / "Python314"
+          if src != dst:
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copytree(src, dst)
+          py = dst / "python.exe"
+
+          check = """
+          import struct, sys
+          from pathlib import Path
+          import ensurepip, fastapi, httpx, packaging, PIL, psutil, pytest, uvicorn, venv, websockets, win32api
+          assert sys.version_info[:2] == (3, 14), sys.version
+          assert struct.calcsize("P") == 8
+          assert Path(sys.executable).resolve() == Path(sys.argv[1]).resolve()
+          assert Path(sys.prefix).resolve() == Path(sys.argv[1]).resolve().parent
+          """
+          subprocess.run([str(py), "-I", "-B", "-c", check, str(py)], check=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"AGENT_BENCH_PYTHON={py}\n")
+          print(f"Standard-location Python ready: {py}")
       - run: python tools/check_release.py
       - name: Check frontend syntax
         shell: pwsh
@@ -28,7 +54,11 @@ jobs:
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { throw $_.Name }
           }
-      - run: python -m pytest -q
+      - name: Run tests with standard-location Python
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -m pytest -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: python run_demo.py --smoke
       - run: ./host/build.ps1
         shell: pwsh

@@ -14,6 +14,20 @@ A local Windows dashboard for AI coding agents and a model evaluation workbench.
 - **Discord 频道 / Discord**：<https://discord.gg/BXmZNY89D>
 - **Issues / PRs**：请在提交前先阅读[数据与安全](SECURITY.md)与[贡献指南](CONTRIBUTING.md)（请勿上传真实密钥、个人日志或本地数据库）。
 
+## 下载安装包 · Download
+
+- **Windows 安装包**：在 [GitHub Releases](https://github.com/huangzisheng999-afk/Agent-bench-hub/releases/latest) 下载 `AgentBench-Setup-<版本>-win-x64.exe`；同一页面提供便携版 ZIP 与 `SHA256SUMS.txt` 校验值。
+- 双击安装包即可安装到当前用户目录（默认 `%LOCALAPPDATA%\Programs\AgentBench`），自动创建虚拟环境并安装运行依赖，同时在桌面创建 **Agent Bench** 快捷方式。之后直接双击桌面图标即可启动，无需打开终端。
+- 安装需要 Windows 10/11 x64、64 位 Python 3.14 和 WebView2 Runtime。安装前会检查目标路径及所有上级目录：任何符号链接、junction 或重解析点都会被拒绝，已有普通文件作为目标也会被拒绝。非空目录一律视为已有数据，不探测或复用其中的 `install-manifest.json`、`.venv` 或其他文件，也不会运行其中的解释器；安装程序会安全隔离到同级唯一的新目录 `<原目录>-isolated-<时间>`，保留原目录逐字节不变并让桌面快捷方式指向新目录。仅不存在的路径或空目录会原地全新安装；`.venv` 总是新建并校验为 64 位 Python 3.14。安装程序只探测可信的标准 Python 3.14 安装位置，不会执行 PATH、`py` 启动器、任意 `--python` 路径或旧环境中的解释器；候选路径只要位于原安装目录、旧虚拟环境（`.venv`、`Scripts`、或任意上级目录中的 `pyvenv.cfg`/`conda-meta` 标记）、当前目录或环境变量指向的排除目录，就会在任何探测或执行前被拒绝。探针和子进程使用隔离的最小环境及独立的安全工作目录，不加载不可信目录或 `PYTHON*`/`VENV` 环境变量指向的模块。快捷方式目录、其上级和最终 `.lnk` 目标同样拒绝链接/junction、与安装目录重叠，并且不覆盖任何已存在的同名或备用名 `.lnk`（不依据描述、参数等易伪造元数据推断归属）：已有普通文件全部保留，自动改用经预检的安全新名称，以不覆盖方式提交并回读校验实际生成的路径，再记录到 `install-info.json`。`installer_support.py` 的快捷方式入口同样保护应用目录及 `install-info.json` 记录的原安装目录，并让 `shortcut_status` 返回实际校验到的快捷方式路径/状态。未构建原生窗口时启动器仍会自动回退到浏览器。
+- 也可以在应用左下角点击「下载安装包」：本地 `dist/` 有构建产物时直接下载，否则打开 Releases 页面；若系统浏览器未能自动打开，界面会显示可直接点击的手动下载链接。点击「创建桌面快捷方式」可随时重新创建桌面图标；该入口同样拒绝经过 junction/符号链接的目录、与安装目录重叠的路径和未知同名 `.lnk` 文件，并校验实际写入的快捷方式。
+- 从源码本地构建安装包（输出到已被 Git 忽略的 `dist/`）：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\build_installer.py
+```
+
+将生成 `dist\AgentBench-Setup-<版本>-win-x64.exe`、`dist\AgentBench-<版本>-win-x64.zip` 和 `dist\SHA256SUMS.txt`。本地构建需使用 64 位 Python 3.14；添加 `--with-wheels` 会打包适用于 64 位 Python 3.14 的依赖 wheel：先用真实运行时的 `packaging.tags.sys_tags` 校验标签兼容性（接受 `abi3` 兼容标签，拒绝不兼容 Python/架构标签），再用真实 pip `--dry-run --ignore-installed --no-index --only-binary=:all:` 离线解析完整依赖，缺失或损坏的 wheel 都会失败。只有显式构建且缓存缺失时才下载；`--refresh-wheels` 会先下载到临时目录并在完整校验通过后才替换缓存，下载或校验失败保留原缓存且不留下半成品。也可用 `--wheelhouse-dir <目录>` 复用并校验已有 wheel 目录，校验失败不改动该目录。安装时优先离线安装并在离线失败时回退联网安装；`--skip-host` 可跳过原生 WebView2 窗口构建。安装包支持静默参数：`--quiet --install-dir <目录> --shortcut-dir <目录> --no-shortcut --no-launch --skip-deps`。
+
 ## 第一次运行 · Quick Start
 
 准备好 Windows 10/11、Git 和 64 位 Python 3.14。在 PowerShell 中运行：  
@@ -43,8 +57,8 @@ If the native host is not built, the launcher falls back to your browser. Pass `
 
 ## 使用自己的 API · Live Mode
 
-真实模式会读取本机支持的客户端配置与会话日志。请先阅读[数据边界](SECURITY.md)，只在你信任的电脑上启用：  
-Live mode inspects supported local agent configs and session logs. Read [SECURITY.md](SECURITY.md) first and only enable `--live` on a trusted machine:
+真实模式会读取本机支持的客户端配置与会话日志。程序会自动识别本机已安装或本地数据目录含实际文件的 Agent 并接入，空目录残留不会误接入；本机不存在的 Agent 会被自动跳过，不会出现在数据源、模型卡片和 Agent 监控范围中。CLI 探针选项仅在找到可执行文件或 PATH CLI 时标记为可用。请先阅读[数据边界](SECURITY.md)，只在你信任的电脑上启用：\
+Live mode inspects supported local agent configs and session logs and automatically attaches only Agents detected on this machine (installed executable, PATH CLI, or a local data directory containing real files; empty leftover directories are ignored). Missing Agents are skipped from live sources, model cards, Agent scopes, and refresh targets; CLI probe options are marked available only when an executable/CLI is present. Read [SECURITY.md](SECURITY.md) first and only enable `--live` on a trusted machine:
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 run_demo.py --live
@@ -72,7 +86,7 @@ Preset URLs are conveniences, not endorsements. Each profile is isolated. Tempor
 
 ## 能测什么 · Capabilities
 
-- **实时监控 / Live Monitor**：在 Codex、Claude CLI、Qoder、OpenCode 等数据源之间切换，查看生成速度、上下文使用、缓存、工具调用和异常。各客户端日志格式不同，缺测不等于零。 / Switch between Codex, Claude CLI, Qoder, OpenCode, and more to inspect throughput, context, cache, tool calls, and anomalies.
+- **实时监控 / Live Monitor**：自动识别本机已安装的 Agent 并接入，跳过未安装项；在 Codex、Claude CLI、Qoder、OpenCode 等数据源之间切换，查看生成速度、上下文使用、缓存、工具调用和异常。各客户端日志格式不同，缺测不等于零。 / Auto-detects installed local Agents and skips the rest; switch between Codex, Claude CLI, Qoder, OpenCode, and more to inspect throughput, context, cache, tool calls, and anomalies.
 - **模型指纹与分组快照 / Fingerprints & Group Snapshots**：支持 Dubias / Pamela 模型身份盲测、五项联检、能力探针与按渠道隔离的分组模型信道快照对比。可导出记录并用 `python verify_report.py report.json` 校验。行为相似度不是模型身份认证，代理、采样与参考库覆盖都会影响判断。 / Compare model identity, 5-check verification, capability probes, and channel-isolated group/model snapshots. Verify exported reports with `python verify_report.py report.json`.
 - **本地接入 / Local Integration**：支持手动 CLI 探针、桌面回采、可选回环代理和独立的 MCP 工具。协作页在离线模式展示示例；实时接入需要另行提供可信的本机服务配置。公开版不包含个人文件管理工作台或数据库。 / Supports manual CLI probes, desktop log harvesting, optional loopback proxy, standalone MCP tools, and read-only Superagent collaboration snapshots (`--live --superagent-config <path>`).
 
