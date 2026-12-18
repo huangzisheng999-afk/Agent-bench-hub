@@ -24,6 +24,19 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _resolve_port() -> int:
+    configured = os.environ.get('AGENT_BENCH_PORT', '').strip()
+    if not configured:
+        return _pick_free_port()
+    try:
+        port = int(configured)
+    except ValueError as exc:
+        raise SystemExit(f'AGENT_BENCH_PORT must be an integer, got {configured!r}') from exc
+    if not 1 <= port <= 65535:
+        raise SystemExit('AGENT_BENCH_PORT must be between 1 and 65535')
+    return port
+
+
 def _wait_server(port: int, timeout_s: float = 8.0) -> bool:
     deadline = time.monotonic() + timeout_s
     url = f'http://127.0.0.1:{port}/api/ready'
@@ -128,7 +141,7 @@ def main():
                     dict(engine='dubias',mode='http',sixChecks=True,simScenario=scenario,
                          pairRunId=first['id'] if first else None),allow_network=False)
         api = create_app(state)
-        port = _pick_free_port()
+        port = _resolve_port()
         config = uvicorn.Config(
             api, host='127.0.0.1', port=port,
             log_level='error', log_config=None, use_colors=False, access_log=False,
@@ -151,7 +164,8 @@ def main():
                 import webbrowser
                 url = f'http://127.0.0.1:{port}/'
                 print(f'Agent Bench: {url}  (Ctrl+C to stop)', flush=True)
-                webbrowser.open(url)
+                if os.environ.get('AGENT_BENCH_NO_BROWSER', '').strip().lower() not in ('1', 'true', 'yes', 'on'):
+                    webbrowser.open(url)
                 try:
                     while thread.is_alive():
                         thread.join(timeout=0.5)

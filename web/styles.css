@@ -248,6 +248,12 @@ html.window-maximized .window-resize-edges {
   margin-bottom: 12px;
 }
 
+.sidebar-footer-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .sidebar-btn {
   width: 100%;
   height: 32px;
@@ -269,6 +275,14 @@ html.window-maximized .window-resize-edges {
 
 .sidebar-btn:active {
   transform:none;
+}
+
+.installer-fallback-link {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  text-decoration: none;
 }
 
 /* Main Column */

@@ -1691,6 +1691,10 @@
     $('startup-retry').onclick = () => location.reload();
     $('btn-open-data').title = '打开数据目录';
     $('btn-open-data').setAttribute('aria-label','打开数据目录');
+    $('btn-installer').title = '下载 Windows 安装包';
+    $('btn-installer').setAttribute('aria-label','下载 Windows 安装包');
+    $('btn-desktop-shortcut').title = '在当前用户桌面创建快捷方式';
+    $('btn-desktop-shortcut').setAttribute('aria-label','创建桌面快捷方式');
     $('scope-select').onchange = event => changeScope({scope:event.target.value});
     $('session-select').onchange = event => selectSession(event.target.value);
     $('session-detail').onclick = () => openTaskDrawer('session:'+state.monitor.view.agent_id);
@@ -1766,6 +1770,64 @@
         if (!data.ok && data.error) showToast(data.error);
       } catch (_) {
         showToast('打开数据目录失败');
+      }
+    });
+    $('btn-installer').addEventListener('click', async () => {
+      const fallback = $('installer-fallback-link');
+      const hideFallback = () => {
+        if (!fallback) return;
+        fallback.classList.add('hidden');
+        fallback.dataset.ready = 'false';
+      };
+      const showFallback = (href, text) => {
+        if (!fallback || !href) return;
+        fallback.href = href;
+        fallback.textContent = text || '打开安装包下载页';
+        fallback.dataset.ready = 'true';
+        fallback.classList.remove('hidden');
+      };
+      try {
+        const meta = await fetchJson('/api/installer');
+        if (meta.localArtifact) {
+          hideFallback();
+          const link = document.createElement('a');
+          link.href = meta.downloadUrl || '/api/installer/download';
+          link.download = meta.artifactName || meta.assetName || '';
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          showToast('开始下载安装包');
+        } else {
+          let data = null;
+          try {
+            const res = await fetch('/api/action/open-installer-release', { method: 'POST' });
+            try { data = await res.json(); } catch (_) { data = null; }
+            if (!res.ok || !data || !data.ok) {
+              const fallbackUrl = (data && (data.downloadUrl || data.url)) || meta.releaseUrl || '/api/installer/download';
+              showFallback(fallbackUrl, '浏览器未能自动打开，点击手动下载');
+              showToast((data && data.error) || '无法自动打开下载页，请使用手动下载链接');
+              return;
+            }
+          } catch (_) {
+            showFallback(meta.releaseUrl || '/api/installer/download', '浏览器未能自动打开，点击手动下载');
+            showToast('无法自动打开下载页，请使用手动下载链接');
+            return;
+          }
+          hideFallback();
+          showToast('已打开安装包下载页');
+        }
+      } catch (_) {
+        showFallback('/api/installer/download');
+        showToast('获取安装包信息失败，请重试或点击手动下载');
+      }
+    });
+    $('btn-desktop-shortcut').addEventListener('click', async () => {
+      try {
+        const data = await fetchJson('/api/installer/shortcut', { method: 'POST' });
+        if (data.ok) showToast('已创建桌面快捷方式');
+        else showToast(data.error || '创建桌面快捷方式失败');
+      } catch (_) {
+        showToast('创建桌面快捷方式失败');
       }
     });
     $('btn-models-refresh').addEventListener('click', () => {

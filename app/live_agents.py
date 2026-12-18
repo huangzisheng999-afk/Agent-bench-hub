@@ -2,12 +2,23 @@
 
 The desktop products write their own session journals; this module only tails
 those files and never writes to them, never calls a model and never talks to
-the network.  Four adapters are implemented:
+the network.  Supported adapters are ``ADAPTERS``; only Agents detected on
+this machine (local data directory or installed executable / CLI) are
+connected, uninstalled ones are skipped automatically.
 
+* ``codex``        Codex                -> ``%USERPROFILE%\\.codex\\sessions``
+* ``claude``       Claude CLI           -> ``%USERPROFILE%\\.claude\\projects``
+* ``antigravity``  Antigravity          -> ``%USERPROFILE%\\.gemini\\antigravity\\brain``
 * ``qoder``        Qoder desktop / CLI  -> ``%USERPROFILE%\\.qoder\\projects``
+* ``codebuddy``    CodeBuddy            -> ``%USERPROFILE%\\.codebuddy\\projects``
 * ``workbuddy``    WorkBuddy            -> ``%USERPROFILE%\\.workbuddy\\projects``
 * ``workbuddy-ai`` WorkBuddy AI         -> ``%USERPROFILE%\\.workbuddy-ai\\projects``
 * ``pi``           Pi Agent Desktop     -> ``%USERPROFILE%\\.pi\\agent\\sessions``
+* ``opencode``     OpenCode             -> ``%USERPROFILE%\\.local\\share\\opencode\\opencode.db``
+* ``dsh``          DeepSeek Harness     -> ``%USERPROFILE%\\.dsh\\sessions``
+* ``zcode``        ZCode                -> ``%USERPROFILE%\\.zcode\\cli\\rollout``
+* ``trae-cn``      Trae CN              -> ``%USERPROFILE%\\.trae-cn``
+* ``ollama``       Ollama               -> ``%USERPROFILE%\\.ollama\\sessions``
 
 Each adapter maps its native JSONL into one normalized state: identity,
 model, turn/tool counters, token accounting, context usage, tool timeline and
@@ -20,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 from collections import Counter, deque
@@ -64,6 +76,48 @@ MODEL_SPEED_WINDOW = 180.0
 ACTIVE_SESSION_GRACE_SECONDS = 600.0
 
 
+def _has_local_data(path):
+    """True when ``path`` is a directory tree containing at least one real file.
+
+    The root itself may be a link, but symlinks, junctions and other reparse
+    points inside the tree are not followed.
+    """
+    try:
+        import bench_core
+        return bool(bench_core.has_local_data(path))
+    except Exception:
+        pass
+    if not path:
+        return False
+    try:
+        root = Path(os.path.abspath(path))
+        if not root.is_dir():
+            return False
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if reparse_flag and (getattr(info, 'st_file_attributes', 0) & reparse_flag):
+                        continue
+                    mode = getattr(info, 'st_mode', 0)
+                    if stat.S_ISREG(mode):
+                        return True
+                    if stat.S_ISDIR(mode):
+                        stack.append(Path(entry.path))
+        except OSError:
+            continue
+    return False
+
+
 @dataclass(frozen=True)
 class Adapter:
     key: str
@@ -92,6 +146,25 @@ class Adapter:
     @property
     def sessions_root(self):
         return self.data_root / self.sessions_subdir if self.sessions_subdir else self.data_root
+
+    def is_installed(self):
+        """True when this Agent exists locally (executable/CLI or real local data).
+
+        ``root`` or ``AGENT_BENCH_<KEY>_ROOT`` overrides only the local data
+        directory; an existing executable or PATH CLI still counts. Empty or
+        directory-only leftovers from an uninstalled Agent do not count, and
+        reparse points inside the root are not followed.
+        """
+        try:
+            if _has_local_data(self.data_root):
+                return True
+        except OSError:
+            pass
+        try:
+            import bench_core
+            return self.key in bench_core.AGENTS and bool(bench_core.cli_available(self.key))
+        except Exception:
+            return False
 
     def session_id_for(self, name):
         text = str(name or '').lower()
@@ -577,6 +650,37 @@ def discover_processes(adapters=ADAPTERS):
     if result is None:
         result = _tasklist_processes(adapters)
     return result
+
+
+def adapter_installed(adapter):
+    """True when the Agent behind ``adapter`` is present on this machine."""
+    check = getattr(adapter, 'is_installed', None)
+    if callable(check):
+        return bool(check())
+    key = getattr(adapter, 'key', '')
+    data_root = getattr(adapter, 'root', None)
+    if data_root is None:
+        try:
+            data_root = adapter.data_root
+        except Exception:
+            env_root = os.environ.get('AGENT_BENCH_' + str(key).upper().replace('-', '_') + '_ROOT')
+            data_root = env_root
+    try:
+        if data_root and _has_local_data(data_root):
+            return True
+    except Exception:
+        pass
+    try:
+        import bench_core
+        return key in bench_core.AGENTS and bool(bench_core.cli_available(key))
+    except Exception:
+        return False
+
+
+def discover_adapters(adapters=None):
+    """Keep only adapters for Agents installed / present on this machine."""
+    pool = ADAPTERS if adapters is None else adapters
+    return tuple(adapter for adapter in pool if adapter_installed(adapter))
 
 
 # ------------------------------------------------------------------ session scan
@@ -2097,11 +2201,13 @@ class SessionState:
 class LiveAgentService:
     """Background discovery + tailing; ``snapshot()`` is cheap and read-only."""
 
-    def __init__(self, adapters=ADAPTERS, interval=1.2, discovery_interval=6.0,
+    def __init__(self, adapters=None, interval=1.2, discovery_interval=6.0,
                  session_window=DEFAULT_SESSION_WINDOW,
                  sessions_per_adapter=DEFAULT_SESSIONS_PER_ADAPTER,
                  on_refresh=None):
-        self.adapters = tuple(adapters)
+        self._adapter_pool = tuple(ADAPTERS if adapters is None else adapters)
+        # Only integrate Agents that exist locally; uninstalled ones are skipped.
+        self.adapters = discover_adapters(self._adapter_pool)
         self.interval = interval
         self.discovery_interval = discovery_interval
         self.session_window = session_window
@@ -2166,7 +2272,8 @@ class LiveAgentService:
         seq = None
         try:
             with self._lock:
-                if now - self._last_discovery >= self.discovery_interval or not self._processes:
+                if self._last_discovery <= 0.0 or now - self._last_discovery >= self.discovery_interval:
+                    self.adapters = discover_adapters(self._adapter_pool)
                     self._processes = discover_processes(self.adapters)
                     self._last_discovery = now
                 processes = self._processes

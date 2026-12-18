@@ -15,6 +15,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -59,6 +60,21 @@ AGENT_KINDS = {
     'zcode': 'Desktop + CLI',
     'trae-cn': 'Desktop + CLI',
     'ollama': 'Local CLI',
+}
+CLI_COMMANDS = {
+    'codex': ('codex', 'codex.cmd', 'codex.exe'),
+    'claude': ('claude', 'claude.cmd', 'claude.exe'),
+    'antigravity': ('agy', 'agy.exe'),
+    'qoder': ('qodercli', 'qodercli.cmd', 'qodercli.exe', 'qoder', 'qoder.cmd', 'qoder.exe'),
+    'codebuddy': ('codebuddy', 'codebuddy.cmd', 'codebuddy.exe'),
+    'workbuddy': ('workbuddy', 'workbuddy.cmd', 'workbuddy.exe'),
+    'workbuddy-ai': ('workbuddyai', 'workbuddyai.cmd', 'workbuddyai.exe', 'workbuddy-ai'),
+    'pi': ('pi', 'pi.cmd', 'pi.exe'),
+    'opencode': ('opencode', 'opencode-cli', 'opencode.exe', 'opencode-cli.exe'),
+    'dsh': ('dsh', 'dsh.cmd', 'dsh.exe'),
+    'zcode': ('zcode', 'zcode.cmd', 'zcode.exe'),
+    'trae-cn': ('trae-cn', 'trae-cn.cmd', 'trae-cn.exe'),
+    'ollama': ('ollama', 'ollama.exe'),
 }
 PI_ROOT = pathlib.Path(os.environ.get('AGENT_BENCH_PI_ROOT') or USER_HOME / 'AppData/Local/Programs/PiAgentDesktop')
 QODER_EXE = pathlib.Path(os.environ.get('AGENT_BENCH_QODER_EXE') or USER_HOME / 'AppData/Local/Programs/Qoder/Qoder.exe')
@@ -175,13 +191,28 @@ def paths(agent):
         ], USER_HOME / 'AppData/Local/codebuddy/bin/codebuddy.exe')
         return prog, USER_HOME / '.codebuddy'
     if agent == 'qoder':
-        return QODER_EXE, USER_HOME / '.qoder'
+        prog = _first_existing([
+            QODER_EXE,
+            shutil.which('qodercli'),
+            shutil.which('qoder'),
+        ], QODER_EXE)
+        return prog, USER_HOME / '.qoder'
     if agent == 'workbuddy':
-        return WORKBUDDY_EXE, USER_HOME / '.workbuddy'
+        prog = _first_existing([
+            WORKBUDDY_EXE,
+            shutil.which('workbuddy'),
+        ], WORKBUDDY_EXE)
+        return prog, USER_HOME / '.workbuddy'
     if agent == 'workbuddy-ai':
-        return WORKBUDDY_AI_EXE, USER_HOME / '.workbuddy-ai'
+        prog = _first_existing([
+            WORKBUDDY_AI_EXE,
+            shutil.which('workbuddyai'),
+        ], WORKBUDDY_AI_EXE)
+        return prog, USER_HOME / '.workbuddy-ai'
     if agent == 'pi':
-        return pi_program(), USER_HOME / '.pi/agent'
+        base = pi_program()
+        prog = _first_existing([base, shutil.which('pi')], base)
+        return prog, USER_HOME / '.pi/agent'
     if agent == 'opencode':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/ai.opencode.desktop/OpenCode.exe',
@@ -196,7 +227,11 @@ def paths(agent):
         ], DSH_EXE)
         return prog, USER_HOME / '.dsh'
     if agent == 'zcode':
-        return ZCODE_EXE, USER_HOME / '.zcode'
+        prog = _first_existing([
+            ZCODE_EXE,
+            shutil.which('zcode'),
+        ], ZCODE_EXE)
+        return prog, USER_HOME / '.zcode'
     if agent == 'trae-cn':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/Trae CN/Trae CN.exe',
@@ -210,6 +245,101 @@ def paths(agent):
         ], USER_HOME / 'AppData/Local/Programs/Ollama/ollama.exe')
         return prog, USER_HOME / '.ollama'
     return pi_program(), USER_HOME / '.pi/agent'
+
+
+def which_cli(agent):
+    """Resolve an Agent's CLI shim from PATH, or ``None`` when it is not on PATH."""
+    for name in CLI_COMMANDS.get(agent, ()):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def has_local_data(path):
+    """True when ``path`` is a directory tree that actually contains files.
+
+    The root itself may be a symlink / junction, but symlinks, Windows
+    junctions and other reparse points inside the tree are never followed so
+    files outside the selected root are not counted. Empty directories and
+    directory-only leftovers from an uninstalled Agent do not count either;
+    only finding a real file returns True.
+    """
+    if not path:
+        return False
+    try:
+        root = pathlib.Path(os.path.abspath(path))
+        if not root.is_dir():
+            return False
+    except OSError:
+        return False
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if reparse_flag and (getattr(info, 'st_file_attributes', 0) & reparse_flag):
+                        continue
+                    mode = getattr(info, 'st_mode', 0)
+                    if stat.S_ISREG(mode):
+                        return True
+                    if stat.S_ISDIR(mode):
+                        stack.append(pathlib.Path(entry.path))
+        except OSError:
+            continue
+    return False
+
+
+def cli_available(agent, *, program=None):
+    """True when an executable or PATH CLI for this Agent is available locally."""
+    if agent not in AGENTS:
+        return False
+    if program is None:
+        program, _ = paths(agent)
+    try:
+        if program and pathlib.Path(program).is_file():
+            return True
+    except OSError:
+        pass
+    return bool(which_cli(agent))
+
+
+def agent_installed(agent, *, program=None, home=None):
+    """True when this Agent exists locally.
+
+    Presence requires either an executable (resolved by ``paths`` or a PATH
+    CLI) or a local config/session directory containing real files; empty
+    leftover directories are ignored. ``AGENT_BENCH_<AGENT>_ROOT`` overrides
+    only the local data directory and does not hide an existing executable or
+    PATH CLI.
+    """
+    if agent not in AGENTS:
+        return False
+    if program is None and home is None:
+        env_root = os.environ.get('AGENT_BENCH_' + agent.upper().replace('-', '_') + '_ROOT')
+        if env_root:
+            home = pathlib.Path(env_root)
+    resolved_program, resolved_home = paths(agent)
+    program = resolved_program if program is None else program
+    home = resolved_home if home is None else home
+    if cli_available(agent, program=program):
+        return True
+    try:
+        return has_local_data(home)
+    except OSError:
+        return False
+
+
+def installed_agents(agents=None):
+    """Agent keys that exist on this machine, skipping uninstalled ones."""
+    return [agent for agent in (AGENTS if agents is None else agents)
+            if agent_installed(agent)]
 
 
 def short_process(args, **kwargs):
@@ -647,7 +777,7 @@ def model_snapshot(agent, with_hash=True):
         'label': AGENTS.get(agent, agent),
         'kind': AGENT_KINDS.get(agent, 'CLI'),
         'executable': str(program),
-        'installed': program.is_file(),
+        'installed': cli_available(agent, program=program),
         'cli_version': cli_version(agent),
         'config_source': str(source),
         'provider': provider_name or '未配置',

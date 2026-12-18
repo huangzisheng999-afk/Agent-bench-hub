@@ -19,8 +19,9 @@ from collab_design import MAX_UPLOAD, read_styles
 import provider_presets
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+import installer_support
 from superagent_bridge import SuperagentBridge, demo_snapshot
 
 DEMO_DIR = Path(__file__).resolve().parent
@@ -79,6 +80,7 @@ class BenchBackendState:
 
         self.use_live_host = bool(use_live_host) and not is_capture
         self.is_capture = bool(is_capture)
+        self.install_root = DEMO_DIR
         self.superagent = SuperagentBridge(superagent_config) if self.use_live_host and superagent_config else None
         self.season = GW.normalize_season(initial_season)
         self.weather = initial_weather if initial_weather in GW.VALID_WEATHERS else 'snowy'
@@ -259,6 +261,22 @@ class BenchBackendState:
         snap = self.live_service.snapshot()
         return snap if isinstance(snap, dict) else {'sources': [], 'agents': [], 'events': [], 'totals': {}}
 
+    def _available_agent_keys(self, live_snapshot: dict[str, Any] | None = None) -> list[str]:
+        """Agents attached on this host; uninstalled Agents are skipped.
+
+        Offline fixtures keep their synthetic roster. In live mode the live
+        service auto-detects installed local Agents and exposes only their
+        adapters as ``sources``; unknown or missing Agents never appear.
+        """
+        if not self.use_live_host:
+            return list(self.BC.AGENTS)
+        live = live_snapshot if isinstance(live_snapshot, dict) else self._live_snapshot()
+        discovered = {
+            src.get('key') for src in (live.get('sources') or [])
+            if isinstance(src, dict) and src.get('key')
+        }
+        return [agent for agent in self.BC.AGENTS if agent in discovered]
+
     def _summary_for(self, run: dict[str, Any]) -> dict[str, Any]:
         rid = run.get('id')
         cached = self._summaries.get(rid)
@@ -433,7 +451,7 @@ class BenchBackendState:
         now_t = time.time()
 
         scope_options = [{'key': 'all', 'label': '全部 Agent'}]
-        for a in self.BC.AGENTS:
+        for a in self._available_agent_keys(live):
             scope_options.append({'key': f'agent:{a}', 'label': self.PR.AGENT_NAMES.get(a, a)})
         scope_options.append({'key': 'desktop:all', 'label': '本机·全部'})
         for src in live.get('sources') or []:
@@ -534,7 +552,7 @@ class BenchBackendState:
     def build_models_payload(self) -> dict[str, Any]:
         live = self._live_snapshot()
         cards = []
-        for agent in self.BC.AGENTS:
+        for agent in self._available_agent_keys(live):
             base = self.models.get(agent) or {'agent': agent}
             merged = self.BC.resolve_agent_model_state(base, live, None)
             # Default fixture templates are not evidence of a configured model.
@@ -547,7 +565,8 @@ class BenchBackendState:
                 'agent': agent,
                 'name': self.PR.agent_name(agent),
                 'kind': merged.get('kind') or self.BC.AGENT_KINDS.get(agent, 'CLI'),
-                'installed': bool(merged.get('installed')),
+                'installed': (bool(merged.get('installed'))
+                              if has_snap else self.BC.cli_available(agent)),
                 'cliVersion': merged.get('cli_version') or '未获取',
                 'activeModel': self.PR.model_name(merged.get('active_model') or merged.get('request_model')) if (merged.get('active_model') or merged.get('request_model')) else '未配置',
                 'defaultModel': self.PR.model_name(merged.get('default_model')) if merged.get('default_model') else '',
@@ -576,6 +595,13 @@ class BenchBackendState:
         installed_cnt = sum(1 for c in cards if c['installed'])
         running_cnt = sum(1 for c in cards if c['runtimeActive'])
         live_model_cnt = sum(1 for c in cards if c['modelSource'] == 'live')
+        skipped_cnt = len(self.BC.AGENTS) - len(cards)
+        if self.use_live_host and not cards:
+            summary = f'未检测到本机已安装的 Agent · 已跳过 {skipped_cnt} 个未安装项'
+        else:
+            summary = f'{len(cards)} 个 Agent · {installed_cnt} 已安装 · {running_cnt} 运行中'
+            if self.use_live_host and skipped_cnt:
+                summary += f' · 跳过 {skipped_cnt} 个未安装项'
         return {
             'cards': cards,
             'counts': {
@@ -585,7 +611,8 @@ class BenchBackendState:
                 'cli': sum(1 for c in cards if 'cli' in c['kind'].lower()),
                 'desktop': sum(1 for c in cards if 'desktop' in c['kind'].lower()),
             },
-            'summary': f'{len(cards)} 个 Agent · {installed_cnt} 已安装 · {running_cnt} 运行中',
+            'summary': summary,
+            'skipped': skipped_cnt,
             'inflight': self._models_pending or self._models_refresh_inflight,
         }
 
@@ -595,12 +622,17 @@ class BenchBackendState:
         overview = self.fingerprint_engine.build_overview(live, models)
         cli_options = []
         card_map = {c['agent']: c for c in (models.get('cards') or [])}
+        available_agents = set(self._available_agent_keys(live))
         for key in self.PB.ALLOWED_CLI_AGENTS:
+            if key not in available_agents:
+                continue
             card = card_map.get(key) or {}
             cli_options.append({
                 'key': key,
                 'label': card.get('name') or self.PR.agent_name(key),
-                'installed': bool(card.get('installed')) or bool(self.PB._resolve_cli_exe(key)),
+                'installed': (bool(card.get('installed'))
+                              or bool(self.PB._resolve_cli_exe(key))
+                              or self.BC.cli_available(key)),
                 'activeModel': card.get('activeModel') if card.get('activeModel') not in (None, '未配置') else '',
             })
         overview['cliOptions'] = cli_options
@@ -613,7 +645,13 @@ class BenchBackendState:
             overview['progress'] = dict(self._fp_progress)
         ident_payload = self.model_identifier.build_payload()
         overview['identification'] = ident_payload
-        overview['desktopHarvest'] = self.desktop_harvest.snapshot()
+        harvest = self.desktop_harvest.snapshot()
+        if self.use_live_host:
+            harvest['clients'] = [
+                client for client in (harvest.get('clients') or [])
+                if client.get('key') == 'generic' or client.get('key') in available_agents
+            ]
+        overview['desktopHarvest'] = harvest
         overview['localProxy'] = self.local_proxy.status()
         overview['mcp'] = self._mcp_snippets
         bank_info = ident_payload.get('bank') or {}
@@ -1010,18 +1048,33 @@ class BenchBackendState:
         return {'coalesced': False, 'gen': gen}
 
     def trigger_models_refresh(self, *, agent: str | None = None, initial: bool = False) -> dict[str, Any]:
+        broadcast_empty = False
         with self._lock:
             self._models_pending = False
-            targets = [agent] if agent else list(self.BC.AGENTS)
+            available = self._available_agent_keys()
+            if agent:
+                # Single-agent refresh must also stay within the detected set.
+                if agent not in available:
+                    return {'coalesced': True}
+                targets = [agent]
+            else:
+                targets = available
+                if not targets:
+                    broadcast_empty = True
             # Single-flight per adapter: a full reload never races a card reload.
             targets = [a for a in targets if a not in self._loading_agents]
-            if not targets or (not agent and self._models_refresh_inflight):
-                return {'coalesced': True}
-            if not agent:
-                self._models_refresh_gen += 1
-                self._models_refresh_inflight = True
-            gen = self._models_refresh_gen
-            self._loading_agents.update(targets)
+            if not broadcast_empty:
+                if not targets or (not agent and self._models_refresh_inflight):
+                    return {'coalesced': True}
+                if not agent:
+                    self._models_refresh_gen += 1
+                    self._models_refresh_inflight = True
+                gen = self._models_refresh_gen
+                self._loading_agents.update(targets)
+        if broadcast_empty:
+            # No installed local Agents to refresh: clear the pending/loading state.
+            self.broadcast({'type': 'models', 'models': self.build_models_payload()})
+            return {'coalesced': True}
         self.broadcast({'type': 'models', 'models': self.build_models_payload()})
 
         def _work():
@@ -1578,6 +1631,42 @@ def create_app(state: BenchBackendState) -> FastAPI:
     async def post_fingerprint_proxy_simulate(request: Request):
         guard_fingerprint(request)
         return JSONResponse(state.proxy_simulate(), headers={'Cache-Control': 'no-store'})
+
+    @api.get('/api/installer')
+    async def get_installer():
+        return JSONResponse(installer_support.installer_info(state.install_root))
+
+    @api.get('/api/installer/download')
+    async def download_installer():
+        artifact = installer_support.find_local_installer(state.install_root)
+        if artifact is None:
+            return RedirectResponse(installer_support.release_page_url(), status_code=302)
+        return FileResponse(artifact, media_type='application/octet-stream', filename=artifact.name)
+
+    @api.post('/api/installer/shortcut')
+    async def post_installer_shortcut():
+        try:
+            result = await asyncio.to_thread(
+                installer_support.create_desktop_shortcut, state.install_root)
+        except RuntimeError as exc:
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=501)
+        except OSError as exc:
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=500)
+        return JSONResponse(result)
+
+    @api.post('/api/action/open-installer-release')
+    async def post_open_installer_release():
+        url = installer_support.release_page_url()
+        try:
+            await asyncio.to_thread(installer_support.open_release_page, url)
+        except Exception as exc:
+            return JSONResponse({
+                'ok': False,
+                'error': f'无法自动打开浏览器：{exc}',
+                'url': url,
+                'downloadUrl': '/api/installer/download',
+            }, status_code=502)
+        return JSONResponse({'ok': True, 'url': url})
 
     @api.post('/api/action/open-data')
     async def post_open_data():
