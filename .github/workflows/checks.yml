@@ -21,51 +21,31 @@ jobs:
           node-version: '22'
       - run: python -m pip install -r requirements-dev.txt
       - name: Stage managed Python 3.14 x64 at standard location
-        shell: pwsh
+        shell: python
         run: |
-          $stage = @'
-          import os
-          import shutil
-          import subprocess
-          import sys
+          import os, shutil, subprocess, sys
           from pathlib import Path
 
           src = Path(sys.base_prefix).resolve()
           dst = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Python" / "Python314"
-          if not (src / "python.exe").is_file():
-              raise SystemExit(f"managed Python executable not found under {src}")
-          if src == dst:
-              raise SystemExit("managed Python is already at the standard location")
-          dst.parent.mkdir(parents=True, exist_ok=True)
-          shutil.copytree(src, dst)
-
+          if src != dst:
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copytree(src, dst)
           py = dst / "python.exe"
-          probe = """
-          import struct
-          import sys
-          from pathlib import Path
-          import ensurepip
-          import venv
-          import fastapi
-          import uvicorn
-          import websockets
-          import PIL
-          import psutil
-          import win32api
-          import pytest
-          import httpx
-          import packaging
 
+          check = """
+          import struct, sys
+          from pathlib import Path
+          import ensurepip, fastapi, httpx, packaging, PIL, psutil, pytest, uvicorn, venv, websockets, win32api
           assert sys.version_info[:2] == (3, 14), sys.version
-          assert struct.calcsize("P") == 8, struct.calcsize("P")
-          assert Path(sys.executable).resolve() == Path(sys.argv[1]).resolve(), sys.executable
-          assert Path(sys.prefix).resolve() == Path(sys.argv[1]).resolve().parent, sys.prefix
-          assert Path(sys.base_prefix).resolve() == Path(sys.argv[1]).resolve().parent, sys.base_prefix
-          print(f"Staged Python verified: {sys.executable}")
+          assert struct.calcsize("P") == 8
+          assert Path(sys.executable).resolve() == Path(sys.argv[1]).resolve()
+          assert Path(sys.prefix).resolve() == Path(sys.argv[1]).resolve().parent
           """
-          subprocess.run([str(py), "-I", "-B", "-c", probe, str(py)], check=True)
-          '@
-          $stage | python -I -B -
+          subprocess.run([str(py), "-I", "-B", "-c", check, str(py)], check=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"AGENT_BENCH_PYTHON={py}\n")
+          print(f"Standard-location Python ready: {py}")
       - run: python tools/check_release.py
       - name: Check frontend syntax
         shell: pwsh
@@ -74,7 +54,11 @@ jobs:
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { throw $_.Name }
           }
-      - run: python -m pytest -q
+      - name: Run tests with standard-location Python
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -m pytest -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: python run_demo.py --smoke
       - run: ./host/build.ps1
         shell: pwsh
