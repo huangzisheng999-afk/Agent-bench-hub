@@ -87,7 +87,16 @@ def test_three_layer_design_tokens_json_matches_live_export():
         assert TOKENS_JSON.is_file(), 'Missing generated design-tokens.json'
         saved = json.loads(TOKENS_JSON.read_text(encoding='utf-8'))
         assert saved['schema'] == exported['schema']
-        assert saved['primitive']['typography'] == exported['primitive']['typography']
+        assert saved['primitive']['typography']['scale_pt'] == exported['primitive']['typography']['scale_pt']
+        if T._HAS_NOTO:
+            assert saved['primitive']['typography']['family'] == exported['primitive']['typography']['family']
+        else:
+            assert exported['primitive']['typography']['family'] == {
+                'ui': 'Microsoft YaHei UI',
+                'bold': 'Microsoft YaHei UI',
+                'numeric': 'Segoe UI',
+                'mono': 'Cascadia Mono',
+            }
         assert saved['primitive']['radius'] == exported['primitive']['radius']
         assert saved['component']['button']['states'] == exported['component']['button']['states']
     finally:

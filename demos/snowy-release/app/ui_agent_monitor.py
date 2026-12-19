@@ -351,7 +351,7 @@ class OverviewScene(LiveScene):
             getattr(self, f'_card_{i}')(x + self.PAD, y, w - self.PAD * 2, self.view)
         rows = 4 // columns
         height = round((rows * h + (rows - 1) * gap) * self._scale)
-        if int(self.cget('height')) != height:
+        if str(self.cget('height')) != str(height):
             self.configure(height=height)
 
     def _outline(self, x, y, w, h):
