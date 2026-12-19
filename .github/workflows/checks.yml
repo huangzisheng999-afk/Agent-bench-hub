@@ -18,7 +18,7 @@ jobs:
           cache: pip
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
       - run: python -m pip install -r requirements-dev.txt
       - name: Stage managed Python 3.14 x64 at standard location
         shell: python
@@ -62,3 +62,27 @@ jobs:
       - run: python run_demo.py --smoke
       - run: ./host/build.ps1
         shell: pwsh
+      - name: Prepare host for the isolated snowy demo
+        shell: pwsh
+        run: |
+          $source = Join-Path $env:GITHUB_WORKSPACE 'host'
+          $target = Join-Path $env:GITHUB_WORKSPACE 'demos/snowy-release/host'
+          New-Item -ItemType Directory -Path $target -Force | Out-Null
+          foreach ($name in @('BenchWebViewHost.exe','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
+            Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $target $name) -Force
+          }
+      - name: Install pinned snowy-demo dependencies in isolated venv
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'snowy-venv'
+          & "$env:AGENT_BENCH_PYTHON" -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $snowyPy = Join-Path $venv 'Scripts\python.exe'
+          & $snowyPy -m pip install --no-cache-dir -r demos/snowy-release/requirements-dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "SNOWY_PYTHON=$snowyPy" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Verify snowy demo in isolated offline profile
+        shell: pwsh
+        run: |
+          & "$env:SNOWY_PYTHON" -B -X utf8 demos/snowy-release/verify_offline.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

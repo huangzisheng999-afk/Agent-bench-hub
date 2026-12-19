@@ -1,0 +1,581 @@
+{
+  "clear-day": {
+    "speed": {
+      "sun-rays": {
+        "color": "#f59e0b"
+      },
+      "beam-outer": {
+        "color": "#fbbf24",
+        "alpha": 0.17254901960784313
+      },
+      "sun-core": {
+        "top": "#fde047",
+        "bottom": "#f59e0b",
+        "outline": "#d97706"
+      },
+      "progress": {
+        "color": "#6f9279",
+        "tip": "#f59e0b",
+        "width": 14.0
+      },
+      "beam-inner": {
+        "color": "#fbbf24",
+        "alpha": 0.26666666666666666
+      },
+      "rim": {
+        "color": "#f3f7f1"
+      },
+      "period": {
+        "seconds": 20.0
+      },
+      "card": {
+        "color": "#fffdf8",
+        "border": "#e6dcc9"
+      },
+      "track": {
+        "color": "#eae3d5"
+      },
+      "major": {
+        "color": "#9aa788"
+      },
+      "minor": {
+        "color": "#d1d5bf"
+      },
+      "value": {
+        "color": "#242119",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#463f33",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#595042",
+        "size": 13,
+        "weight": 500
+      },
+      "needle": {
+        "color": "#3f5f4b"
+      },
+      "hub": {
+        "color": "#527b60"
+      },
+      "label": {
+        "color": "#463f33",
+        "size": 13,
+        "weight": 700
+      }
+    },
+    "context": {
+      "rim": {
+        "color": "#f3f7f1"
+      },
+      "sun-rays": {
+        "color": "#f59e0b"
+      },
+      "progress": {
+        "color": "#6f9279",
+        "tip": "#f59e0b",
+        "width": 14.0
+      },
+      "sun-core": {
+        "top": "#fde047",
+        "bottom": "#f59e0b",
+        "outline": "#d97706"
+      },
+      "card": {
+        "color": "#fffdf8",
+        "border": "#e6dcc9"
+      },
+      "track": {
+        "color": "#eae3d5"
+      },
+      "major": {
+        "color": "#9aa788"
+      },
+      "minor": {
+        "color": "#d1d5bf"
+      },
+      "value": {
+        "color": "#242119",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#463f33",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#595042",
+        "size": 13,
+        "weight": 500
+      }
+    },
+    "canvas": "#faf6ee"
+  },
+  "cloudy": {
+    "speed": {
+      "progress": {
+        "color": "#6f9279",
+        "width": 14.0
+      },
+      "rim": {
+        "color": "#f3f7f1"
+      },
+      "card": {
+        "color": "#fcfefe",
+        "border": "#cbd7c6"
+      },
+      "track": {
+        "color": "#dce6da"
+      },
+      "major": {
+        "color": "#9aa788"
+      },
+      "minor": {
+        "color": "#d1d5bf"
+      },
+      "value": {
+        "color": "#242119",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#463f33",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#595042",
+        "size": 13,
+        "weight": 500
+      },
+      "needle": {
+        "color": "#3f5f4b"
+      },
+      "hub": {
+        "color": "#527b60"
+      },
+      "label": {
+        "color": "#463f33",
+        "size": 13,
+        "weight": 700
+      }
+    },
+    "context": {
+      "progress": {
+        "color": "#6f9279",
+        "width": 14.0
+      },
+      "rim": {
+        "color": "#f3f7f1"
+      },
+      "card": {
+        "color": "#fcfefe",
+        "border": "#cbd7c6"
+      },
+      "track": {
+        "color": "#dce6da"
+      },
+      "major": {
+        "color": "#9aa788"
+      },
+      "minor": {
+        "color": "#d1d5bf"
+      },
+      "value": {
+        "color": "#242119",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#463f33",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#595042",
+        "size": 13,
+        "weight": 500
+      }
+    },
+    "clouds": {
+      "a": {
+        "behind": {
+          "top": "#f3f7fe",
+          "bottom": "#e6effc",
+          "outline": "#e6effc",
+          "alpha": 1
+        },
+        "front": {
+          "top": "#f3f7fe",
+          "bottom": "#e6effc",
+          "outline": "#e6effc",
+          "alpha": 1
+        }
+      },
+      "b": {
+        "behind": {
+          "top": "#f3f7fe",
+          "bottom": "#e6effc",
+          "outline": "#e6effc",
+          "alpha": 1
+        },
+        "front": {
+          "top": "#f3f7fe",
+          "bottom": "#e6effc",
+          "outline": "#e6effc",
+          "alpha": 1
+        }
+      },
+      "c": {
+        "behind": {
+          "top": "#f3f7fe",
+          "bottom": "#e6effc",
+          "outline": "#e6effc",
+          "alpha": 1
+        },
+        "front": {
+          "top": "#f3f7fe",
+          "bottom": "#e6effc",
+          "outline": "#e6effc",
+          "alpha": 1
+        }
+      }
+    },
+    "fps": 60,
+    "canvas": "#f4f8f7"
+  },
+  "rainy": {
+    "speed": {
+      "progress": {
+        "color": "#2f746f",
+        "width": 14.0
+      },
+      "rim": {
+        "color": "#f4fcfe"
+      },
+      "card": {
+        "color": "#fcfefe",
+        "border": "#cbd7c6"
+      },
+      "track": {
+        "color": "#d8e7eb"
+      },
+      "major": {
+        "color": "#64868f"
+      },
+      "minor": {
+        "color": "#b1c6cc"
+      },
+      "value": {
+        "color": "#142f36",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#2d4f57",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#45646b",
+        "size": 13,
+        "weight": 500
+      },
+      "needle": {
+        "color": "#194346"
+      },
+      "hub": {
+        "color": "#1e5154"
+      },
+      "label": {
+        "color": "#2c4f56",
+        "size": 13,
+        "weight": 700
+      },
+      "bead": {
+        "color": "#4baccf"
+      },
+      "glint": {
+        "color": "#ffffff"
+      },
+      "streak": {
+        "color": "#559bb9"
+      },
+      "splash": {
+        "color": "#368fb7"
+      },
+      "film": {
+        "color": "#80d4eb"
+      },
+      "drip": {
+        "color": "#409fc9"
+      }
+    },
+    "context": {
+      "progress": {
+        "color": "#2f746f",
+        "width": 14.0
+      },
+      "rim": {
+        "color": "#f4fcfe"
+      },
+      "card": {
+        "color": "#fcfefe",
+        "border": "#cbd7c6"
+      },
+      "track": {
+        "color": "#d8e7eb"
+      },
+      "major": {
+        "color": "#64868f"
+      },
+      "minor": {
+        "color": "#b1c6cc"
+      },
+      "value": {
+        "color": "#142f36",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#2d4f57",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#45646b",
+        "size": 13,
+        "weight": 500
+      },
+      "bead": {
+        "color": "#4baccf"
+      },
+      "glint": {
+        "color": "#ffffff"
+      },
+      "streak": {
+        "color": "#559bb9"
+      },
+      "splash": {
+        "color": "#368fb7"
+      },
+      "alert": {
+        "color": "#983a10"
+      },
+      "film": {
+        "color": "#80d4eb"
+      },
+      "drip": {
+        "color": "#409fc9"
+      }
+    },
+    "fps": 60,
+    "canvas": "#eef7f9",
+    "flow": {
+      "gust": 22,
+      "swell": 42,
+      "delay": 380,
+      "hold": 225
+    },
+    "levels": {
+      "light": {
+        "streaks": 10,
+        "speed": 117,
+        "slant": 13,
+        "hits": 1,
+        "beads": 1,
+        "glide": 28,
+        "length": 16,
+        "drips": 17
+      },
+      "moderate": {
+        "streaks": 20,
+        "speed": 179,
+        "slant": 20,
+        "hits": 2,
+        "beads": 2,
+        "glide": 36,
+        "length": 23,
+        "drips": 29
+      },
+      "heavy": {
+        "streaks": 34,
+        "speed": 253,
+        "slant": 27,
+        "hits": 4,
+        "beads": 3,
+        "glide": 48,
+        "length": 31,
+        "drips": 44
+      }
+    }
+  },
+  "snowy": {
+    "speed": {
+      "progress": {
+        "color": "#437195",
+        "width": 14.0
+      },
+      "rim": {
+        "color": "#f6fbff"
+      },
+      "card": {
+        "color": "#fcfdff",
+        "border": "#cdd9e3"
+      },
+      "track": {
+        "color": "#dde7f0"
+      },
+      "major": {
+        "color": "#678299"
+      },
+      "minor": {
+        "color": "#b7c8d6"
+      },
+      "value": {
+        "color": "#162b3d",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#2e4b63",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#47637a",
+        "size": 13,
+        "weight": 500
+      },
+      "needle": {
+        "color": "#21425c"
+      },
+      "hub": {
+        "color": "#2b5473"
+      },
+      "label": {
+        "color": "#2d4b63",
+        "size": 13,
+        "weight": 700
+      },
+      "flake": {
+        "color": "#8cb6d9"
+      },
+      "crystal": {
+        "color": "#5f93bf"
+      },
+      "drift": {
+        "color": "#dff0fb"
+      },
+      "shade": {
+        "color": "#73a4c9"
+      },
+      "sparkle": {
+        "color": "#64a1d1"
+      },
+      "glint": {
+        "color": "#ffffff"
+      }
+    },
+    "context": {
+      "progress": {
+        "color": "#437195",
+        "width": 14.0
+      },
+      "rim": {
+        "color": "#f6fbff"
+      },
+      "card": {
+        "color": "#fcfdff",
+        "border": "#cdd9e3"
+      },
+      "track": {
+        "color": "#dde7f0"
+      },
+      "major": {
+        "color": "#678299"
+      },
+      "minor": {
+        "color": "#b7c8d6"
+      },
+      "value": {
+        "color": "#162b3d",
+        "size": 31,
+        "weight": 700
+      },
+      "unit": {
+        "color": "#2e4b63",
+        "size": 13,
+        "weight": 700
+      },
+      "status": {
+        "color": "#47637a",
+        "size": 13,
+        "weight": 500
+      },
+      "flake": {
+        "color": "#8cb6d9"
+      },
+      "crystal": {
+        "color": "#5f93bf"
+      },
+      "drift": {
+        "color": "#dff0fb"
+      },
+      "shade": {
+        "color": "#73a4c9"
+      },
+      "sparkle": {
+        "color": "#64a1d1"
+      },
+      "glint": {
+        "color": "#ffffff"
+      },
+      "alert": {
+        "color": "#983a10"
+      }
+    },
+    "fps": 60,
+    "canvas": "#f0f5fa",
+    "flow": {
+      "gust": 16,
+      "swell": 32,
+      "delay": 460,
+      "glint": 26
+    },
+    "levels": {
+      "light": {
+        "flakes": 12,
+        "crystals": 3,
+        "speed": 24,
+        "sway": 10,
+        "drift": 40,
+        "sparkles": 2,
+        "sheds": 8
+      },
+      "moderate": {
+        "flakes": 22,
+        "crystals": 5,
+        "speed": 36,
+        "sway": 16,
+        "drift": 62,
+        "sparkles": 4,
+        "sheds": 14
+      },
+      "heavy": {
+        "flakes": 34,
+        "crystals": 8,
+        "speed": 50,
+        "sway": 22,
+        "drift": 84,
+        "sparkles": 6,
+        "sheds": 22
+      }
+    }
+  }
+}

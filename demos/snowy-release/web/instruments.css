@@ -1,0 +1,160 @@
+/* Shared clear, cloudy and rainy instrument layout. */
+:root[data-instruments] {
+  --dial-canvas:color-mix(in srgb, var(--dial-air) 64%, var(--bg));
+  --focus-source:var(--dial-canvas);
+  --focus-banner:var(--dial-canvas);
+  --focus-analysis:var(--dial-canvas);
+  --focus-metrics:var(--dial-canvas);
+}
+[data-instruments] body[data-active-page="monitor"] .main-shell {
+  background:var(--dial-canvas);
+}
+.dial-heading { display:contents; }
+.dial-caption { display:none; }
+[data-instruments] :is(.gauge-card, .hero-dial-card):first-child {
+  --dial-paper:var(--dial-speed-surface);
+  --dial-line:var(--dial-speed-line);
+}
+[data-instruments] :is(.gauge-card, .hero-dial-card):last-child {
+  --dial-paper:var(--dial-context-surface);
+  --dial-line:var(--dial-context-line);
+}
+[data-instruments] #page-monitor .gauge-card {
+  container-type:inline-size;
+  grid-template-columns:minmax(0,1fr);
+  grid-template-rows:auto 1fr auto;
+  gap:0;
+  padding:14px clamp(14px,1.45vw,24px) 12px;
+  background:var(--dial-paper);
+  border-color:var(--dial-line);
+}
+[data-instruments] .gauge-card-head { flex-wrap:nowrap; }
+[data-instruments] .dial-heading { display:grid; min-width:0; line-height:22px; gap:2px; }
+[data-instruments] .dial-caption {
+  display:block;
+  color:var(--faint);
+  font-weight:400;
+  font-size:13px;
+  line-height:17px;
+}
+[data-instruments] .gauge-trend-box { flex:none; }
+[data-instruments] .gauge-canvas-wrap { margin:1px 0 -14px; }
+[data-instruments] #page-monitor .gauge-card .gauge-canvas-wrap canvas {
+  width:min(100%, clamp(222px, 28.63vh, 300px));
+  width:min(100%, round(nearest,clamp(222px, 28.63vh, 300px),2px));
+}
+[data-instruments] .gauge-card .gauge-card-foot {
+  padding:10px 0 0;
+  border:0;
+  border-top:1px solid var(--dial-line);
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:0;
+}
+[data-instruments] .gauge-card .three-col {
+  grid-template-columns:repeat(3,minmax(0,1fr));
+}
+[data-instruments] .gauge-card .foot-metric {
+  align-items:center;
+  text-align:center;
+  min-width:0;
+  gap:1px;
+}
+[data-instruments] .gauge-card .foot-metric+.foot-metric {
+  border-left:1px solid var(--dial-line);
+}
+[data-instruments] .gauge-card .three-col { --stat-columns:3; }
+[data-instruments] .gauge-card .foot-value {
+  --stat-fit:calc(97cqi / var(--stat-columns,2) / var(--stat-ems,1));
+  font-size:clamp(11px,min(var(--stat-fit),clamp(14px,4.75cqi,18px)),18px);
+  line-height:1.35;
+  font-variant-numeric:tabular-nums;
+  max-width:100%;
+  white-space:nowrap;
+}
+[data-instruments] .gauge-card:has(#gauge-context[data-warning=true]) .trend-caption {
+  color:var(--warning);
+  font-weight:600;
+}
+@container (max-width:355px) {
+  [data-instruments] .gauge-trend-box { flex-direction:column; gap:0; align-items:flex-end; }
+  [data-instruments] .gauge-card .foot-metric .foot-value { font-size:clamp(11px,var(--stat-fit),14px); }
+}
+@media (max-height:810px) {
+  [data-instruments] #page-monitor .gauge-card { padding-block:10px; }
+  [data-instruments] .gauge-card .gauge-card-foot { padding-top:8px; }
+}
+/* Keep both footers visible even with a two-line source rail and an alert
+   in the 760 x 600 minimum desktop window. No measurements are hidden. */
+@media (max-height:650px) and (min-width:741px) {
+  [data-instruments] #page-monitor .mon-live-content:has(#health-alert:not(.hidden)) { gap:7px; }
+  [data-instruments] #page-monitor #health-alert:not(.hidden) { margin-top:5px; padding-block:6px; }
+  [data-instruments] #page-monitor #health-alert:not(.hidden)+.session-banner {
+    padding-block:3px;
+    gap:6px;
+  }
+  [data-instruments] #page-monitor #health-alert:not(.hidden)~.dual-gauge-grid .gauge-canvas-wrap canvas {
+    width:min(100%,206px);
+  }
+}
+[data-instruments] .hero-stage-right { gap:12px; }
+[data-instruments] .hero-stage-card .hero-dial-card {
+  background:var(--dial-paper);
+  border:1px solid var(--dial-line);
+  border-radius:12px;
+  padding:12px 8px 0;
+}
+[data-instruments] #pers-mode-note-2 { display:inline!important; }
+[data-instruments] .hero-dial-head {
+  gap:6px;
+  flex-wrap:wrap;
+  min-height:22px;
+}
+.cloud-layout-title {
+  color:var(--muted);
+  font-size:13px;
+  margin-bottom:7px;
+  font-weight:600;
+}
+.cloud-layout-options { display:flex; gap:6px; flex-wrap:wrap; }
+.cloud-layout-options button {
+  color:var(--muted);
+  background:transparent;
+  border:1px solid var(--border);
+  border-radius:8px;
+  min-height:32px;
+  padding:5px 10px;
+  font:inherit;
+  font-size:13px;
+  cursor:pointer;
+}
+.cloud-layout-options button:hover { background:var(--control-hover); }
+.cloud-layout-options button[aria-pressed=true] {
+  background:var(--nav-active);
+  color:var(--primary-strong);
+  border-color:var(--border-strong);
+  font-weight:700;
+}
+@media (max-width:680px) {
+  [data-instruments] .hero-stage-right { grid-template-columns:1fr; }
+}
+
+/* Expand the rain sheet, not the dial. Height still sets its 272-unit scale.
+   Only the middle row paints; headers, trends and footers stay dry. */
+:root[data-card-rain] #page-monitor .gauge-card .gauge-canvas-wrap canvas.dial-canvas {
+  width:100%;
+  min-width:0;
+  height:min(100cqi,round(nearest,clamp(222px,28.63vh,300px),2px));
+  aspect-ratio:auto;
+}
+@media (max-height:650px) and (min-width:741px) {
+  :root[data-card-rain] #page-monitor #health-alert:not(.hidden)~.dual-gauge-grid .gauge-canvas-wrap canvas.dial-canvas {
+    width:100%;
+    height:min(100cqi,206px);
+  }
+}
+:root[data-card-rain] .hero-dial-card { container-type:inline-size; }
+:root[data-card-rain] .hero-dial-card canvas.dial-canvas {
+  width:100%;
+  height:min(100cqi,238px);
+  aspect-ratio:auto;
+}
