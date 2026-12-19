@@ -86,6 +86,16 @@ jobs:
           & $snowyPy -m pip install --no-cache-dir -r demos/snowy-release/requirements-dev.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "SNOWY_PYTHON=$snowyPy" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Set runner display resolution for desktop UI capture
+        shell: powershell
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms
+          $scr = [System.Windows.Forms.Screen]::PrimaryScreen
+          Write-Host "PrimaryScreen Bounds: $($scr.Bounds.Width)x$($scr.Bounds.Height) WorkingArea: $($scr.WorkingArea.Width)x$($scr.WorkingArea.Height)"
+          if ($scr.WorkingArea.Width -lt 1520 -or $scr.WorkingArea.Height -lt 990) {
+            throw "Runner working area too small for 1480x950 capture: $($scr.WorkingArea.Width)x$($scr.WorkingArea.Height)"
+          }
       - name: Run complete offline snowy-demo acceptance suite
         shell: pwsh
         run: |
