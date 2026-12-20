@@ -76,49 +76,6 @@ SEASON_META = {
             'SOURCE_CHIP_PRESSED': '#bfcdc4',
             'SOURCE_COUNT_SELECTED': '#c4d2c8',
         },
-        'foggy': {
-            'canvas': '#eceee8',
-            'surface': '#f7f8f3',
-            'sidebar': '#e0e4dc',
-            'border': '#c3c9bc',
-            'source': '#e0e4dc',
-            'track': '#d4dad0',
-        },
-        'foggy_monitor': {
-            'accent': '#586e58',
-            'accent_text': '#384c38',
-            'gauge_primary': '#6a8269',
-        },
-        'foggy_tokens': {
-            'APP_ACCENT': '#384c38',
-            'PRIMARY_STRONG': '#384c38',
-            'SOURCE_CHIP_SELECTED': '#d9dfd4',
-            'SOURCE_CHIP_SELECTED_HOVER': '#cfd6c9',
-            'SOURCE_CHIP_PRESSED': '#c5cdbe',
-            'SOURCE_COUNT_SELECTED': '#cbd3c4',
-        },
-        'thunderstorm': {
-            'canvas': '#dfe6e2',
-            'surface': '#edf2ee',
-            'sidebar': '#d1ddd6',
-            'border': '#acbeb3',
-            'source': '#d1ddd6',
-            'track': '#c4d1c9',
-        },
-        'thunderstorm_monitor': {
-            'accent': '#3a604b',
-            'accent_text': '#234232',
-            'gauge_primary': '#486e58',
-        },
-        'thunderstorm_tokens': {
-            'APP_ACCENT': '#234232',
-            'PRIMARY_STRONG': '#234232',
-            'SOURCE_CHIP_SELECTED': '#c8d6ce',
-            'SOURCE_CHIP_SELECTED_HOVER': '#bed0c5',
-            'SOURCE_CHIP_PRESSED': '#b4c9bd',
-            'SOURCE_SELECTION_INK': '#162b20',
-            'SOURCE_COUNT_SELECTED': '#bccdc3',
-        },
         'snowy': {
             'canvas': '#e6eff6',
             'surface': '#f6fafd',
@@ -224,49 +181,6 @@ SEASON_META = {
             'SOURCE_CHIP_SELECTED_HOVER': '#bfd0d3',
             'SOURCE_CHIP_PRESSED': '#b4c7cb',
             'SOURCE_COUNT_SELECTED': '#b9cdd1',
-        },
-        'foggy': {
-            'canvas': '#e8efef',
-            'surface': '#f4f8f7',
-            'sidebar': '#dae5e4',
-            'border': '#bac9c7',
-            'source': '#dae5e4',
-            'track': '#ccd9d7',
-        },
-        'foggy_monitor': {
-            'accent': '#476c6e',
-            'accent_text': '#2a4b4d',
-            'gauge_primary': '#577e80',
-        },
-        'foggy_tokens': {
-            'APP_ACCENT': '#2a4b4d',
-            'PRIMARY_STRONG': '#2a4b4d',
-            'SOURCE_CHIP_SELECTED': '#d1dedc',
-            'SOURCE_CHIP_SELECTED_HOVER': '#c6d5d3',
-            'SOURCE_CHIP_PRESSED': '#bbccca',
-            'SOURCE_COUNT_SELECTED': '#c2d2d0',
-        },
-        'thunderstorm': {
-            'canvas': '#dae5e8',
-            'surface': '#e9f1f3',
-            'sidebar': '#cadbe0',
-            'border': '#a3bac1',
-            'source': '#cadbe0',
-            'track': '#bccdd2',
-        },
-        'thunderstorm_monitor': {
-            'accent': '#2a5c63',
-            'accent_text': '#194349',
-            'gauge_primary': '#356f75',
-        },
-        'thunderstorm_tokens': {
-            'APP_ACCENT': '#194349',
-            'PRIMARY_STRONG': '#194349',
-            'SOURCE_CHIP_SELECTED': '#c2d4d9',
-            'SOURCE_CHIP_SELECTED_HOVER': '#b7ccd2',
-            'SOURCE_CHIP_PRESSED': '#acc4cb',
-            'SOURCE_SELECTION_INK': '#132c30',
-            'SOURCE_COUNT_SELECTED': '#b5cad0',
         },
         'snowy': {
             'canvas': '#e3f0f4',
@@ -381,49 +295,6 @@ SEASON_META = {
             'SOURCE_CHIP_PRESSED': '#c8bcb0',
             'SOURCE_COUNT_SELECTED': '#cec3b7',
         },
-        'foggy': {
-            'canvas': '#f1ece4',
-            'surface': '#faf6f0',
-            'sidebar': '#e6dfd4',
-            'border': '#ccc0b0',
-            'source': '#e6dfd4',
-            'track': '#ddd4c7',
-        },
-        'foggy_monitor': {
-            'accent': '#7e5f43',
-            'accent_text': '#573e27',
-            'gauge_primary': '#926f4f',
-        },
-        'foggy_tokens': {
-            'APP_ACCENT': '#573e27',
-            'PRIMARY_STRONG': '#573e27',
-            'SOURCE_CHIP_SELECTED': '#e1d8cb',
-            'SOURCE_CHIP_SELECTED_HOVER': '#d8cebf',
-            'SOURCE_CHIP_PRESSED': '#cfc4b3',
-            'SOURCE_COUNT_SELECTED': '#d4cab9',
-        },
-        'thunderstorm': {
-            'canvas': '#e6e1dc',
-            'surface': '#f3efea',
-            'sidebar': '#d8d1c9',
-            'border': '#b9aea3',
-            'source': '#d8d1c9',
-            'track': '#cbc2b8',
-        },
-        'thunderstorm_monitor': {
-            'accent': '#634935',
-            'accent_text': '#473222',
-            'gauge_primary': '#7c5d46',
-        },
-        'thunderstorm_tokens': {
-            'APP_ACCENT': '#473222',
-            'PRIMARY_STRONG': '#473222',
-            'SOURCE_CHIP_SELECTED': '#d4cbc2',
-            'SOURCE_CHIP_SELECTED_HOVER': '#cbc1b7',
-            'SOURCE_CHIP_PRESSED': '#c2b7ac',
-            'SOURCE_SELECTION_INK': '#2e1f14',
-            'SOURCE_COUNT_SELECTED': '#c8beb4',
-        },
         'snowy': {
             'canvas': '#eceaf0',
             'surface': '#f8f7fa',
@@ -537,49 +408,6 @@ SEASON_META = {
             'SOURCE_CHIP_PRESSED': '#b8c5d4',
             'SOURCE_COUNT_SELECTED': '#c0ccd9',
         },
-        'foggy': {
-            'canvas': '#eaecef',
-            'surface': '#f4f6f9',
-            'sidebar': '#dde1e8',
-            'border': '#bfc6d2',
-            'source': '#dde1e8',
-            'track': '#cfd5e0',
-        },
-        'foggy_monitor': {
-            'accent': '#55657a',
-            'accent_text': '#354356',
-            'gauge_primary': '#677990',
-        },
-        'foggy_tokens': {
-            'APP_ACCENT': '#354356',
-            'PRIMARY_STRONG': '#354356',
-            'SOURCE_CHIP_SELECTED': '#d5dbe5',
-            'SOURCE_CHIP_SELECTED_HOVER': '#cad1dd',
-            'SOURCE_CHIP_PRESSED': '#bfc7d5',
-            'SOURCE_COUNT_SELECTED': '#c7cedb',
-        },
-        'thunderstorm': {
-            'canvas': '#dce2eb',
-            'surface': '#ebf0f7',
-            'sidebar': '#cdd6e3',
-            'border': '#a7b4c7',
-            'source': '#cdd6e3',
-            'track': '#bfc9d8',
-        },
-        'thunderstorm_monitor': {
-            'accent': '#3b5274',
-            'accent_text': '#253854',
-            'gauge_primary': '#4e678c',
-        },
-        'thunderstorm_tokens': {
-            'APP_ACCENT': '#253854',
-            'PRIMARY_STRONG': '#253854',
-            'SOURCE_CHIP_SELECTED': '#c9d3e2',
-            'SOURCE_CHIP_SELECTED_HOVER': '#bfcadb',
-            'SOURCE_CHIP_PRESSED': '#b5c1d4',
-            'SOURCE_SELECTION_INK': '#182538',
-            'SOURCE_COUNT_SELECTED': '#bcc7d8',
-        },
         'snowy': {
             'canvas': '#e2ebf4',
             'surface': '#f4f8fd',
@@ -649,7 +477,7 @@ SEASON_META = {
     },
 }
 
-WEATHER_ORDER = ('clear-day', 'cloudy', 'rainy', 'foggy', 'thunderstorm', 'snowy')
+WEATHER_ORDER = ('clear-day', 'cloudy', 'rainy', 'snowy')
 
 WEATHER_META = {
     'clear-day': {
@@ -684,29 +512,15 @@ WEATHER_META = {
         'key': 'rainy',
         'code': 'rainy',
         'name': '雨天',
-        'title': '雨天 · 水瓶落雨',
+        'title': '雨天 · 弧缘落雨',
         'icon': 'rain',
         'implemented': True,
         'status': '可用',
-        'badge': '细雨微湿',
-        'summary': '雨滴落入弧面成流并蓄积浅水',
-        'detail': '微湿清润的阴雨色调，水流沿轨缓落',
+        'badge': '三档降雨',
+        'summary': '细雨掠过卡片，水花在弧缘绽开',
+        'detail': '水珠沿弧汇流，从低端滴落',
         'accent': '#0A5AD4',
         'wash': '#E8F1FD',
-    },
-    'foggy': {
-        'key': 'foggy',
-        'code': 'foggy',
-        'name': '薄雾',
-        'title': '薄雾 · 云雾黄灯',
-        'icon': 'fog',
-        'implemented': True,
-        'status': '可用',
-        'badge': '浮雾柔光',
-        'summary': '轻柔云雾缭绕表盘与暖黄示灯',
-        'detail': '核心读数清晰穿透浮雾，安静沉稳',
-        'accent': '#B45309',
-        'wash': '#FEF3C7',
     },
     'snowy': {
         'key': 'snowy',
@@ -721,20 +535,6 @@ WEATHER_META = {
         'detail': '清透霜蓝底色，积雪随重力自然凝结与滑落',
         'accent': '#456E84',
         'wash': '#E6EFF6',
-    },
-    'thunderstorm': {
-        'key': 'thunderstorm',
-        'code': 'thunderstorm',
-        'name': '雷阵',
-        'title': '雷阵 · 闪电充能',
-        'icon': 'bolt',
-        'implemented': True,
-        'status': '可用',
-        'badge': '云影电弧',
-        'summary': '乌云漂浮与手绘电弧随输出闪动',
-        'detail': '雨前沉静色调，高负载时电弧随之呼应',
-        'accent': '#C69738',
-        'wash': '#F5EFE0',
     },
 }
 
@@ -754,10 +554,6 @@ def core_colors(weather, style, season='spring'):
             defaults, section = CLOUDY_COOL_DEFAULTS, style.get('season', {})
         elif weather == 'rainy':
             defaults, section = meta['rainy'], {}
-        elif weather == 'foggy':
-            defaults, section = meta['foggy'], {}
-        elif weather == 'thunderstorm':
-            defaults, section = meta['thunderstorm'], {}
         elif weather == 'snowy':
             defaults, section = meta['snowy'], {}
         else:
@@ -770,10 +566,6 @@ def core_colors(weather, style, season='spring'):
         defaults = meta['cloudy']
     elif weather == 'rainy':
         defaults = meta['rainy']
-    elif weather == 'foggy':
-        defaults = meta['foggy']
-    elif weather == 'thunderstorm':
-        defaults = meta['thunderstorm']
     elif weather == 'snowy':
         defaults = meta['snowy']
     else:
@@ -796,10 +588,6 @@ def weather_colors(weather, style, warm, season='spring'):
         colors.update(meta['tokens'])
     if weather == 'rainy':
         colors.update(SEASON_META[season_key].get('rainy_tokens', {}))
-    elif weather == 'foggy':
-        colors.update(SEASON_META[season_key].get('foggy_tokens', {}))
-    elif weather == 'thunderstorm':
-        colors.update(SEASON_META[season_key].get('thunderstorm_tokens', {}))
     elif weather == 'snowy':
         colors.update(SEASON_META[season_key].get('snowy_tokens', {}))
     for role, names in CORE.items():

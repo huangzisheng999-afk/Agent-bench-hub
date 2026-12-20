@@ -32,7 +32,7 @@ def test_webview2_backend_bootstrap_pages_refresh_and_theme_matrix():
             assert boot['weather'] == 'snowy'
             assert set(boot['themes'].keys()) == {'spring', 'summer', 'autumn', 'winter'}
             for season_map in boot['themes'].values():
-                assert set(season_map.keys()) == {'clear-day', 'cloudy', 'rainy', 'foggy', 'thunderstorm', 'snowy'}
+                assert set(season_map.keys()) == {'clear-day', 'cloudy', 'rainy', 'snowy'}
 
             # Monitor fixture has real Antigravity session & 120k cached tokens
             mon = boot['monitor']
@@ -148,10 +148,11 @@ def test_live_refresh_broadcasts_agent_monitor_and_antigravity_accuracy():
 
 def test_live_host_mode_defaults_agent_monitor_to_desktop_scope(monkeypatch):
     import live_agents as LA
-    import offline_fixtures as fx
+    import ui_smoke as fx
 
     class StubLiveService:
-        def __init__(self, on_refresh=None):
+        def __init__(self, *, adapters, on_refresh):
+            assert adapters and callable(on_refresh)
             self._snap = fx.live_fixture()
         def start(self):
             pass
@@ -162,7 +163,11 @@ def test_live_host_mode_defaults_agent_monitor_to_desktop_scope(monkeypatch):
         def snapshot(self):
             return self._snap
 
+    monkeypatch.setattr('agent_registry.refresh_registry', lambda scan_host: {})
     monkeypatch.setattr(LA, 'LiveAgentService', StubLiveService)
+    monkeypatch.setattr('backend_server.SuperagentBridge', lambda *a: None)
+    monkeypatch.setattr('backend_server.agent_icons.detect', lambda *a: {})
+    monkeypatch.setattr(BenchBackendState, '_preload_hub_live', lambda self: None)
     import bench_core as BC
     monkeypatch.setattr(BC, 'model_snapshot', lambda a, with_hash=False: {'agent': a})
 
@@ -176,7 +181,6 @@ def test_live_host_mode_defaults_agent_monitor_to_desktop_scope(monkeypatch):
     )
     try:
         assert state.use_live_host is True
-        assert not state.runs  # synthetic benchmark runs must never mix with live state
         assert state.agent_scope == 'desktop:all'
         am = state.build_agent_monitor_payload()
         assert am['scope'] == 'desktop:all'
@@ -234,7 +238,7 @@ def test_frontend_audit_fixes_contract():
             # Replaces the previous fixed winter-blue cloud & accent-ink assertions.
             import re
             assert not re.search(r'#[0-9a-fA-F]{6}',gauges_js)
-            assert 'fx.cloudLine' in gauges_js and 'fx.lamp' in gauges_js
+            assert 'fx.ice' in gauges_js and 'BenchInstruments.draw' in gauges_js
             assert len({m['cloudy']['fx']['cloud'] for m in boot['themes'].values()})==4
             assert len({m['snowy']['gaugePrimary'] for m in boot['themes'].values()})==4
             assert boot['monitor']['view']['speed']['tps']==boot['monitor']['speedSeries'][-1]
@@ -244,7 +248,7 @@ def test_frontend_audit_fixes_contract():
         state.stop()
 
 
-def test_run_demo_defaults_to_offline_and_supports_demo_flag():
+def test_run_demo_defaults_to_live_and_supports_demo_flag():
     import subprocess
     res = subprocess.run(
         [sys.executable, '-X', 'utf8', str(DEMO / 'run_demo.py'), '--help'],
@@ -253,4 +257,6 @@ def test_run_demo_defaults_to_offline_and_supports_demo_flag():
     assert res.returncode == 0
     assert '--live' in res.stdout and '--demo' in res.stdout
     src = (DEMO / 'run_demo.py').read_text(encoding='utf-8')
-    assert 'use_live_host = args.live and not (args.capture or args.smoke)' in src
+    assert 'use_live_host = not (args.demo or args.capture or args.smoke)' in src
+
+

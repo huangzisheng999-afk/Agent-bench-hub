@@ -11,12 +11,12 @@
 .collab-brand { width:42px; height:42px; border-radius:12px; }
 .collab-brand svg { width:24px; height:24px; }
 .collab-hero h2 { margin:0 0 2px; line-height:1.25; font-size:21px; }
-.collab-hero p, .collab-note p { margin:0; font-size:12px; color:var(--muted); }
+.collab-hero p, .collab-note p { margin:0; font-size:13px; color:var(--muted); }
 .collab-connection, .collab-head, .collab-controls, .collab-footer { flex-wrap:wrap; }
 .collab-badge {
   display:inline-flex; align-items:center; gap:6px; padding:3px 9px;
   max-width:100%; width:fit-content; border-radius:999px; white-space:nowrap;
-  font-size:12px; font-weight:700; background:var(--surface-alt); color:var(--muted);
+  font-size:13px; font-weight:700; background:var(--surface-alt); color:var(--muted);
 }
 .collab-badge::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; flex:none; }
 .collab-badge[data-tone="success"] { background:var(--chip-success-bg); color:var(--success); }
@@ -57,13 +57,13 @@
   font:inherit; font-weight:700; color:var(--ink); cursor:pointer; overflow-wrap:anywhere;
 }
 .collab-ticket-button:hover { color:var(--primary-strong); text-decoration:underline; }
-.collab-ticket-id { font-size:12px; color:var(--faint); overflow-wrap:anywhere; user-select:text; }
+.collab-ticket-id { font-size:13px; color:var(--faint); overflow-wrap:anywhere; user-select:text; }
 .collab-table .collab-worker-cell { max-width:125px; white-space:normal; overflow-wrap:anywhere; }
 .collab-footer { justify-content:space-between; margin-top:10px; }
 .collab-pager .soft-btn { min-height:28px; padding:4px 8px; }
 .collab-detail { min-width:0; padding:14px 16px; background:var(--collab-detail,var(--surface)); }
 .collab-detail-title { margin:9px 0 5px; font-size:16px; font-weight:700; overflow-wrap:anywhere; }
-.collab-fields { display:grid; grid-template-columns:58px minmax(0,1fr); gap:7px; margin:12px 0; font-size:12px; }
+.collab-fields { display:grid; grid-template-columns:58px minmax(0,1fr); gap:7px; margin:12px 0; font-size:13px; }
 .collab-fields dt { color:var(--muted); }
 .collab-fields dd { margin:0; min-width:0; overflow-wrap:anywhere; user-select:text; }
 .collab-detail h4 { margin:0; padding-top:10px; border-top:1px solid var(--collab-divider,var(--divider)); }

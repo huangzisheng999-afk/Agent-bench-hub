@@ -82,6 +82,21 @@ SINGLE_TOKEN_PROMPTS = (
 ALLOWED_CLI_AGENTS = ('codex', 'claude', 'dsh', 'opencode', 'qoder', 'ollama', 'pi', 'codebuddy')
 
 
+def allowed_cli_agents():
+    """Built-in CLI probe agents plus any discovered local CLI agents."""
+    items = list(ALLOWED_CLI_AGENTS)
+    seen = set(items)
+    try:
+        import agent_registry as _AR
+        for key, spec in _AR.get_discovered().items():
+            if spec.has_cli and key not in seen:
+                items.append(key)
+                seen.add(key)
+    except Exception:
+        pass
+    return tuple(items)
+
+
 def jensen_shannon_divergence(
     dist_p: dict[str, float],
     dist_q: dict[str, float],
@@ -187,6 +202,10 @@ def _validate_http_url(url: str, *, protocol: str = '') -> str:
     parsed = urllib.parse.urlparse(clean)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
         raise ValueError('请输入有效的 http:// 或 https:// 端点地址')
+    if not parsed.hostname or parsed.port == 0 or parsed.netloc.endswith(':') or any(c.isspace() for c in parsed.netloc):
+        raise ValueError('地址或端口无效（端口范围 1–65535）')
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError('地址中不能包含凭据')
     proto = str(protocol or '').strip().lower()
     if proto == 'responses':
         path = parsed.path.rstrip('/')
@@ -319,7 +338,7 @@ def fetch_endpoint_models(
     endpoint: str = '',
     api_key: str = '',
     allow_network: bool = False,
-    timeout: float = 20.0,
+    timeout: float = 4.0,
 ) -> dict[str, Any]:
     """Fetch available model IDs via GET /v1/models using the transient in-memory API key."""
     proto = str(protocol or 'openai').strip().lower()
@@ -354,16 +373,18 @@ def fetch_endpoint_models(
             headers['Authorization'] = f'Bearer {api_key}'
 
     raw = ''
+    deadline = time.monotonic() + 2*timeout + 0.5
     for attempt in range(2):
         req = _provider_request(models_url, headers, method='GET')
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode('utf-8', errors='replace')
+                raw = _response_bytes(resp, deadline)
                 break
         except urllib.error.HTTPError as exc:
             err_body = ''
             try:
-                err_body = exc.read().decode('utf-8', errors='replace')
+                if 'json' in str(exc.headers.get('Content-Type','')).lower():
+                    err_body = exc.read(1024).decode('utf-8', errors='replace')
             except Exception:
                 pass
             if exc.code in (429, 502, 503, 504) and attempt == 0:
@@ -388,6 +409,8 @@ def fetch_endpoint_models(
             if attempt == 0:
                 time.sleep(0.5)
                 continue
+            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
+                raise RuntimeError('拉取模型列表超时，请检查地址后重试') from None
             raise RuntimeError(f'拉取模型列表失败：{_redact(str(exc), api_key)}') from None
 
     try:

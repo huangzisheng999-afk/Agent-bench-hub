@@ -597,6 +597,8 @@ def test_build_installer_payload_allowlist_excludes_local_demo_and_user_data(tmp
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
 
+    (fake_root / 'release-files.txt').write_text(
+        ''.join(f'runtime {name}\n' for name in safe_files), encoding='utf-8')
     monkeypatch.setattr(module, 'ROOT', fake_root)
     payload = module.collect_payload_files(include_host=False)
     names = {arcname for _, arcname in payload}
@@ -658,12 +660,12 @@ def test_fresh_install_strips_local_demo_data_and_preserves_existing_user_data(t
     dist = tmp_path / 'dist'
     build = subprocess.run(
         [sys.executable, '-X', 'utf8', str(source / 'tools' / 'build_installer.py'),
-         '--skip-host', '--version', '0.0.0-strip-test', '--output-dir', str(dist)],
+         '--skip-host', '--output-dir', str(dist)],
         cwd=str(source), capture_output=True, text=True, timeout=180,
     )
     assert build.returncode == 0, build.stdout + '\n' + build.stderr
-    setup = dist / 'AgentBench-Setup-0.0.0-strip-test-win-x64.exe'
-    portable = dist / 'AgentBench-0.0.0-strip-test-win-x64.zip'
+    setup = dist / f'AgentBench-Setup-{APP_VERSION}-win-x64.exe'
+    portable = dist / f'AgentBench-{APP_VERSION}-win-x64.zip'
 
     from zipfile import ZipFile
     with ZipFile(portable) as archive:
@@ -671,6 +673,9 @@ def test_fresh_install_strips_local_demo_data_and_preserves_existing_user_data(t
     assert 'app/data/shared_detector.bin' in names
     assert 'app/data/dubias_demo_samples.json' in names
     assert names.isdisjoint(local_only)
+    assert {'app/app.py', 'app/ui_snowy.py', 'web/agent-icons.js', 'web/snow.js',
+            'web/fonts/Inter-Variable.woff2', 'app/assets/weather/snowy.svg',
+            'app/agent_registry.py', 'app/tests/ui_smoke.py', 'start-live.cmd'} <= names
     for relative, content in local_before.items():
         assert (source / relative).read_bytes() == content
 
@@ -772,11 +777,12 @@ def test_ensure_wheelhouse_validation_failure_preserves_cache_and_does_not_downl
     fake_root = tmp_path / 'project'
     (fake_root / 'build').mkdir(parents=True)
     shutil.copy2(ROOT / 'requirements.txt', fake_root / 'requirements.txt')
+    shutil.copy2(ROOT / 'constraints.txt', fake_root / 'constraints.txt')
     wheelhouse = _fake_wheelhouse(fake_root / 'build')
     if damage == 'missing':
         (wheelhouse / 'uvicorn-0.58.0-py3-none-any.whl').unlink()
     else:
-        (wheelhouse / 'fastapi-0.168.2-py3-none-any.whl').write_bytes(b'corrupt wheel bytes')
+        (wheelhouse / 'fastapi-0.168.3-py3-none-any.whl').write_bytes(b'corrupt wheel bytes')
     monkeypatch.setattr(module, 'ROOT', fake_root)
     before = {path.name: path.read_bytes() for path in wheelhouse.iterdir() if path.is_file()}
     real_run = subprocess.run
@@ -809,6 +815,7 @@ def test_ensure_wheelhouse_refresh_preserves_old_cache_on_download_failure(
     fake_root = tmp_path / 'project'
     (fake_root / 'build').mkdir(parents=True)
     shutil.copy2(ROOT / 'requirements.txt', fake_root / 'requirements.txt')
+    shutil.copy2(ROOT / 'constraints.txt', fake_root / 'constraints.txt')
     target = _fake_wheelhouse(fake_root / 'build')
     sentinel = target / 'old-marker.txt'
     sentinel.write_text('old cache', encoding='utf-8')
@@ -847,6 +854,7 @@ def test_ensure_wheelhouse_refresh_preserves_old_cache_on_validation_failure(
     fake_root = tmp_path / 'project'
     (fake_root / 'build').mkdir(parents=True)
     shutil.copy2(ROOT / 'requirements.txt', fake_root / 'requirements.txt')
+    shutil.copy2(ROOT / 'constraints.txt', fake_root / 'constraints.txt')
     target = _fake_wheelhouse(fake_root / 'build')
     sentinel = target / 'old-marker.txt'
     sentinel.write_text('old cache', encoding='utf-8')
@@ -892,6 +900,7 @@ def test_ensure_wheelhouse_refresh_replaces_cache_only_after_validation(
     fake_root = tmp_path / 'project'
     (fake_root / 'build').mkdir(parents=True)
     shutil.copy2(ROOT / 'requirements.txt', fake_root / 'requirements.txt')
+    shutil.copy2(ROOT / 'constraints.txt', fake_root / 'constraints.txt')
     target = _fake_wheelhouse(fake_root / 'build')
     (target / 'old-marker.txt').write_text('old cache', encoding='utf-8')
     source = _fake_wheelhouse(tmp_path / 'source')
@@ -930,6 +939,7 @@ def test_wheelhouse_validation_reuses_existing_local_wheelhouse(tmp_path, monkey
     fake_root = tmp_path / 'project'
     (fake_root / 'build').mkdir(parents=True)
     shutil.copy2(ROOT / 'requirements.txt', fake_root / 'requirements.txt')
+    shutil.copy2(ROOT / 'constraints.txt', fake_root / 'constraints.txt')
     wheelhouse = _fake_wheelhouse(fake_root / 'build')
     monkeypatch.setattr(module, 'ROOT', fake_root)
     real_run = subprocess.run
@@ -972,9 +982,9 @@ def _write_fake_wheel(wheelhouse: Path, name: str, version: str, module: str,
 
 def _fake_wheelhouse(root: Path) -> Path:
     wheelhouse = root / 'wheelhouse'
-    _write_fake_wheel(wheelhouse, 'fastapi', '0.168.2', 'fastapi.py')
+    _write_fake_wheel(wheelhouse, 'fastapi', '0.168.3', 'fastapi.py')
     _write_fake_wheel(wheelhouse, 'uvicorn', '0.58.0', 'uvicorn.py')
-    _write_fake_wheel(wheelhouse, 'websockets', '16.1.1', 'websockets.py')
+    _write_fake_wheel(wheelhouse, 'websockets', '17.4', 'websockets.py')
     _write_fake_wheel(wheelhouse, 'Pillow', '13.0.0', 'PIL.py',
                       tag='cp314-cp314-win_amd64')
     _write_fake_wheel(wheelhouse, 'psutil', '7.2.2', 'psutil.py')
@@ -1094,7 +1104,7 @@ def test_safe_reinstall_isolates_and_never_executes_replaced_interpreter(tmp_pat
         cwd=str(install_dir), capture_output=True, text=True, timeout=60,
     )
     assert check_first.returncode == 0, check_first.stdout + '\n' + check_first.stderr
-    assert check_first.stdout.strip() == '0.168.2 13.0.0 7.2.2'
+    assert check_first.stdout.strip() == '0.168.3 13.0.0 7.2.2'
 
     fake_trap = tmp_path / 'reinstall-fake-trap.txt'
     fake_python = _compile_fake_python(tmp_path / 'fake-python-build', trap=fake_trap)
@@ -1147,7 +1157,7 @@ def test_safe_reinstall_isolates_and_never_executes_replaced_interpreter(tmp_pat
     lines = verify.stdout.splitlines()
     assert lines[0] == '(3, 14)'
     assert lines[1] == '64'
-    assert lines[2] == '0.168.2 13.0.0 7.2.2'
+    assert lines[2] == '0.168.3 13.0.0 7.2.2'
     _assert_fake_trap_control(fake_python, fake_trap)
 
 
@@ -1250,7 +1260,7 @@ def test_installer_isolates_nonempty_targets_and_preserves_generated_data(tmp_pa
         )
         assert verify.returncode == 0, verify.stdout + '\n' + verify.stderr
         assert verify.stdout.splitlines() == [
-            '(3, 14)', '64', '0.168.2 13.0.0 7.2.2']
+            '(3, 14)', '64', '0.168.3 13.0.0 7.2.2']
 
     app_link = tmp_path / 'existing-with-venv-junction'
     (app_link / 'web').mkdir(parents=True)
@@ -1375,7 +1385,7 @@ def test_installer_isolates_cwd_and_python_import_pollution(tmp_path):
     assert verify.returncode == 0, verify.stdout + '\n' + verify.stderr
     lines = verify.stdout.splitlines()
     assert Path(lines[0]).resolve() == (target / '.venv' / 'Scripts' / 'python.exe').resolve()
-    assert lines[1:] == ['(3, 14)', '64', '0.168.2 13.0.0 7.2.2']
+    assert lines[1:] == ['(3, 14)', '64', '0.168.3 13.0.0 7.2.2']
     assert not pollution_trap.exists()
 
 

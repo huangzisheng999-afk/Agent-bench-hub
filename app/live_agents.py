@@ -2,23 +2,12 @@
 
 The desktop products write their own session journals; this module only tails
 those files and never writes to them, never calls a model and never talks to
-the network.  Supported adapters are ``ADAPTERS``; only Agents detected on
-this machine (local data directory or installed executable / CLI) are
-connected, uninstalled ones are skipped automatically.
+the network.  Four adapters are implemented:
 
-* ``codex``        Codex                -> ``%USERPROFILE%\\.codex\\sessions``
-* ``claude``       Claude CLI           -> ``%USERPROFILE%\\.claude\\projects``
-* ``antigravity``  Antigravity          -> ``%USERPROFILE%\\.gemini\\antigravity\\brain``
 * ``qoder``        Qoder desktop / CLI  -> ``%USERPROFILE%\\.qoder\\projects``
-* ``codebuddy``    CodeBuddy            -> ``%USERPROFILE%\\.codebuddy\\projects``
 * ``workbuddy``    WorkBuddy            -> ``%USERPROFILE%\\.workbuddy\\projects``
 * ``workbuddy-ai`` WorkBuddy AI         -> ``%USERPROFILE%\\.workbuddy-ai\\projects``
 * ``pi``           Pi Agent Desktop     -> ``%USERPROFILE%\\.pi\\agent\\sessions``
-* ``opencode``     OpenCode             -> ``%USERPROFILE%\\.local\\share\\opencode\\opencode.db``
-* ``dsh``          DeepSeek Harness     -> ``%USERPROFILE%\\.dsh\\sessions``
-* ``zcode``        ZCode                -> ``%USERPROFILE%\\.zcode\\cli\\rollout``
-* ``trae-cn``      Trae CN              -> ``%USERPROFILE%\\.trae-cn``
-* ``ollama``       Ollama               -> ``%USERPROFILE%\\.ollama\\sessions``
 
 Each adapter maps its native JSONL into one normalized state: identity,
 model, turn/tool counters, token accounting, context usage, tool timeline and
@@ -31,7 +20,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import threading
 import time
 from collections import Counter, deque
@@ -76,48 +64,6 @@ MODEL_SPEED_WINDOW = 180.0
 ACTIVE_SESSION_GRACE_SECONDS = 600.0
 
 
-def _has_local_data(path):
-    """True when ``path`` is a directory tree containing at least one real file.
-
-    The root itself may be a link, but symlinks, junctions and other reparse
-    points inside the tree are not followed.
-    """
-    try:
-        import bench_core
-        return bool(bench_core.has_local_data(path))
-    except Exception:
-        pass
-    if not path:
-        return False
-    try:
-        root = Path(os.path.abspath(path))
-        if not root.is_dir():
-            return False
-    except OSError:
-        return False
-    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as entries:
-                for entry in entries:
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if reparse_flag and (getattr(info, 'st_file_attributes', 0) & reparse_flag):
-                        continue
-                    mode = getattr(info, 'st_mode', 0)
-                    if stat.S_ISREG(mode):
-                        return True
-                    if stat.S_ISDIR(mode):
-                        stack.append(Path(entry.path))
-        except OSError:
-            continue
-    return False
-
-
 @dataclass(frozen=True)
 class Adapter:
     key: str
@@ -133,6 +79,8 @@ class Adapter:
     kind: str = 'Desktop'
     sqlite_db: str = ''
     zstd_sessions: bool = False
+    exe_include: tuple = ()
+    exe_exclude: tuple = ()
 
     @property
     def data_root(self):
@@ -147,25 +95,6 @@ class Adapter:
     def sessions_root(self):
         return self.data_root / self.sessions_subdir if self.sessions_subdir else self.data_root
 
-    def is_installed(self):
-        """True when this Agent exists locally (executable/CLI or real local data).
-
-        ``root`` or ``AGENT_BENCH_<KEY>_ROOT`` overrides only the local data
-        directory; an existing executable or PATH CLI still counts. Empty or
-        directory-only leftovers from an uninstalled Agent do not count, and
-        reparse points inside the root are not followed.
-        """
-        try:
-            if _has_local_data(self.data_root):
-                return True
-        except OSError:
-            pass
-        try:
-            import bench_core
-            return self.key in bench_core.AGENTS and bool(bench_core.cli_available(self.key))
-        except Exception:
-            return False
-
     def session_id_for(self, name):
         text = str(name or '').lower()
         if self.session_id_sep and self.session_id_sep in text:
@@ -177,8 +106,8 @@ ADAPTERS = (
     Adapter('codex', 'Codex', ('codex.exe', 'ChatGPT.exe'), '.codex', 'slate',
             sessions_subdir='sessions', session_glob='*/*/*/rollout-*.jsonl',
             kind='Desktop + CLI'),
-    Adapter('claude', 'Claude CLI', ('claude.exe',), '.claude', 'clay',
-            sessions_subdir='projects', kind='CLI'),
+    Adapter('claude', 'Claude', ('claude.exe',), '.claude', 'clay',
+            sessions_subdir='projects', kind='Desktop + CLI'),
     Adapter('antigravity', 'Antigravity', ('Antigravity.exe',),
             os.path.join('.gemini', 'antigravity'), 'cobalt',
             sessions_subdir='brain',
@@ -211,6 +140,45 @@ ADAPTERS = (
     Adapter('ollama', 'Ollama', ('ollama.exe', 'ollama app.exe'), '.ollama', 'ash',
             sessions_subdir='sessions', kind='Local CLI'),
 )
+
+_BUILTIN_ADAPTER_KEYS = frozenset(a.key for a in ADAPTERS)
+
+
+def adapter_from_spec(spec):
+    """Build a live_agents.Adapter from an agent_registry.AgentSpec."""
+    return Adapter(
+        key=spec.key,
+        label=spec.label,
+        process_names=tuple(spec.process_names),
+        root_name=spec.data_root.name,
+        accent=spec.accent or 'slate',
+        edition=spec.edition or '',
+        root=spec.data_root,
+        sessions_subdir=spec.sessions_subdir,
+        session_id_sep=spec.session_id_sep,
+        session_glob=spec.session_glob,
+        kind=spec.kind or 'CLI',
+        sqlite_db=spec.sqlite_db,
+        zstd_sessions=bool(spec.zstd_sessions),
+    )
+
+
+def merged_adapters(extra_specs=None):
+    """Return built-in ADAPTERS plus any dynamically discovered AgentSpecs."""
+    if extra_specs is None:
+        try:
+            import agent_registry as _AR
+            extra_specs = _AR.get_discovered()
+        except Exception:
+            extra_specs = {}
+    items = list(ADAPTERS)
+    seen = {a.key for a in items}
+    for key, spec in (extra_specs or {}).items():
+        if key in seen:
+            continue
+        items.append(adapter_from_spec(spec))
+        seen.add(key)
+    return tuple(items)
 
 STATUS_TEXT = {
     'tool': '工具执行中',
@@ -567,6 +535,95 @@ def pi_model_window(root, model):
 
 # ------------------------------------------------------------- process discovery
 _SESSION_ID = re.compile(r'--session-id[ =]([0-9a-fA-F-]{36})')
+_ELECTRON_CHILD_FLAGS = (
+    '--type=renderer', '--type=gpu-process', '--type=utility',
+    '--type=crashpad-handler', '--squirrel-',
+)
+_CLAUDE_DESKTOP_PATH_TOKENS = (
+    '/anthropicclaude/', '/windowsapps/claude_', '/programs/claude/',
+    '/claude desktop/', '/appdata/roaming/claude/', '/appdata/local/claude/',
+)
+_CLAUDE_CLI_PATH_TOKENS = (
+    '/.local/bin/', '/@anthropic-ai/claude-code/', '/npm/claude',
+    '/volta/', '/scoop/', '/bun/', '/pnpm/', '/yarn/',
+)
+
+
+def _classify_claude_channel(exes):
+    """Distinguish Claude Desktop (including its bundled claude-code sidecar) from standalone Claude CLI by exe path."""
+    has_desktop = False
+    has_cli = False
+    for exe in exes or ():
+        if not exe:
+            continue
+        norm = str(exe).replace('\\', '/').lower()
+        if any(tok in norm for tok in _CLAUDE_DESKTOP_PATH_TOKENS) or _is_electron_desktop_exe(exe):
+            has_desktop = True
+        elif any(tok in norm for tok in _CLAUDE_CLI_PATH_TOKENS):
+            has_cli = True
+        else:
+            has_cli = True
+    if has_desktop and has_cli:
+        return 'both', 'Claude', 'Desktop + CLI'
+    if has_desktop:
+        return 'desktop', 'Claude 桌面版', 'Desktop'
+    if has_cli:
+        return 'cli', 'Claude CLI', 'CLI'
+    return '', 'Claude', 'Desktop + CLI'
+
+
+def _pid_exe_path(pid):
+    """Query full executable path for a PID on Windows via QueryFullProcessImageNameW."""
+    if os.name != 'nt' or not pid:
+        return None
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            size = ctypes.c_ulong(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value or None
+            return None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def _is_electron_desktop_exe(exe_path):
+    if not exe_path:
+        return False
+    try:
+        parent = Path(exe_path).parent
+        return ((parent / 'resources' / 'app.asar').is_file()
+                or (parent / 'chrome_100_percent.pak').is_file())
+    except OSError:
+        return False
+
+
+def _matches_process_exe(adapter, exe_path, cmdline=()):
+    """Filter process matches by executable path so Desktop vs CLI sharing a filename never collide."""
+    candidate = exe_path or (cmdline[0] if cmdline else '')
+    if candidate:
+        norm = str(candidate).replace('\\', '/').lower()
+        for pat in adapter.exe_exclude:
+            if pat.lower() in norm:
+                return False
+        if adapter.exe_include and not any(pat.lower() in norm for pat in adapter.exe_include):
+            return False
+        if adapter.kind == 'CLI' and exe_path and _is_electron_desktop_exe(exe_path):
+            return False
+    if adapter.kind == 'CLI' and cmdline:
+        for arg in cmdline[1:]:
+            low = str(arg).lower()
+            if low.startswith(_ELECTRON_CHILD_FLAGS):
+                return False
+    return True
 
 
 def _psutil_processes(adapters):
@@ -574,10 +631,12 @@ def _psutil_processes(adapters):
         import psutil
     except ImportError:
         return None
-    wanted = {name.lower(): adapter.key for adapter in adapters
-              for name in adapter.process_names}
+    wanted = {}
+    for adapter in adapters:
+        for name in adapter.process_names:
+            wanted.setdefault(name.lower(), []).append(adapter)
     found = {adapter.key: {'running': False, 'pids': [], 'main_pid': None,
-                           'exe': None, 'started_at': None,
+                           'exe': None, 'exes': [], 'started_at': None,
                            'session_ids': set()} for adapter in adapters}
     try:
         iterator = psutil.process_iter(['pid', 'name', 'cmdline', 'create_time', 'exe'])
@@ -587,32 +646,40 @@ def _psutil_processes(adapters):
         try:
             info = proc.info
             name = (info.get('name') or '').lower()
-            key = wanted.get(name)
-            if not key:
+            candidates = wanted.get(name)
+            if not candidates:
                 continue
             cmdline = info.get('cmdline') or []
+            exe = info.get('exe') or _pid_exe_path(info.get('pid'))
             joined = ' '.join(cmdline)
-            entry = found[key]
-            entry['running'] = True
-            entry['pids'].append(info.get('pid'))
-            for match in _SESSION_ID.findall(joined):
-                entry['session_ids'].add(match.lower())
-            # Electron main processes for these three products are launched with
-            # the executable path only; renderers, sidecars, prewarm pools and
-            # MCP servers all carry extra arguments.
-            is_main = len(cmdline) <= 1
-            if is_main:
-                if entry['main_pid'] is None or (info.get('pid') or 0) < entry['main_pid']:
-                    entry['main_pid'] = info.get('pid')
-                entry['exe'] = info.get('exe') or entry['exe']
-                started = info.get('create_time')
-                if started and (entry['started_at'] is None or started < entry['started_at']):
-                    entry['started_at'] = started
+            for adapter in candidates:
+                if not _matches_process_exe(adapter, exe, cmdline):
+                    continue
+                entry = found[adapter.key]
+                entry['running'] = True
+                entry['pids'].append(info.get('pid'))
+                if exe and exe not in entry['exes']:
+                    entry['exes'].append(exe)
+                for match in _SESSION_ID.findall(joined):
+                    entry['session_ids'].add(match.lower())
+                # Electron main processes for these three products are launched with
+                # the executable path only; renderers, sidecars, prewarm pools and
+                # MCP servers all carry extra arguments.
+                is_main = len(cmdline) <= 1
+                if is_main:
+                    if entry['main_pid'] is None or (info.get('pid') or 0) < entry['main_pid']:
+                        entry['main_pid'] = info.get('pid')
+                    entry['exe'] = exe or entry['exe']
+                    started = info.get('create_time')
+                    if started and (entry['started_at'] is None or started < entry['started_at']):
+                        entry['started_at'] = started
         except Exception:
             continue
     for entry in found.values():
         if entry['main_pid'] is None and entry['pids']:
             entry['main_pid'] = min(entry['pids'])
+        if not entry['exe'] and entry['exes']:
+            entry['exe'] = entry['exes'][0]
         entry['pids'].sort()
     return found
 
@@ -620,27 +687,42 @@ def _psutil_processes(adapters):
 def _tasklist_processes(adapters):
     import subprocess
     found = {adapter.key: {'running': False, 'pids': [], 'main_pid': None,
-                           'exe': None, 'started_at': None,
+                           'exe': None, 'exes': [], 'started_at': None,
                            'session_ids': set()} for adapter in adapters}
+    pid_cache = {}
     for adapter in adapters:
         for name in adapter.process_names:
-            try:
-                result = subprocess.run(
-                    ['tasklist.exe', '/FI', f'IMAGENAME eq {name}', '/FO', 'CSV', '/NH'],
-                    capture_output=True, text=True, timeout=6,
-                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-            except Exception:
-                continue
-            for line in (result.stdout or '').splitlines():
-                parts = [part.strip('"') for part in line.split('","')]
-                if len(parts) < 2 or not parts[1].isdigit():
+            key_name = name.lower()
+            if key_name not in pid_cache:
+                pids = []
+                try:
+                    result = subprocess.run(
+                        ['tasklist.exe', '/FI', f'IMAGENAME eq {name}', '/FO', 'CSV', '/NH'],
+                        capture_output=True, text=True, timeout=6,
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                    for line in (result.stdout or '').splitlines():
+                        parts = [part.strip('"') for part in line.split('","')]
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            pid = int(parts[1])
+                            pids.append((pid, _pid_exe_path(pid)))
+                except Exception:
+                    pass
+                pid_cache[key_name] = pids
+            for pid, exe_path in pid_cache[key_name]:
+                if not _matches_process_exe(adapter, exe_path):
                     continue
                 entry = found[adapter.key]
                 entry['running'] = True
-                entry['pids'].append(int(parts[1]))
+                entry['pids'].append(pid)
+                if exe_path:
+                    if exe_path not in entry['exes']:
+                        entry['exes'].append(exe_path)
+                    if not entry['exe']:
+                        entry['exe'] = exe_path
         entry = found[adapter.key]
         if entry['pids']:
-            entry['main_pid'] = min(entry['pids'])
+            entry['pids'].sort()
+            entry['main_pid'] = entry['pids'][0]
     return found
 
 
@@ -650,37 +732,6 @@ def discover_processes(adapters=ADAPTERS):
     if result is None:
         result = _tasklist_processes(adapters)
     return result
-
-
-def adapter_installed(adapter):
-    """True when the Agent behind ``adapter`` is present on this machine."""
-    check = getattr(adapter, 'is_installed', None)
-    if callable(check):
-        return bool(check())
-    key = getattr(adapter, 'key', '')
-    data_root = getattr(adapter, 'root', None)
-    if data_root is None:
-        try:
-            data_root = adapter.data_root
-        except Exception:
-            env_root = os.environ.get('AGENT_BENCH_' + str(key).upper().replace('-', '_') + '_ROOT')
-            data_root = env_root
-    try:
-        if data_root and _has_local_data(data_root):
-            return True
-    except Exception:
-        pass
-    try:
-        import bench_core
-        return key in bench_core.AGENTS and bool(bench_core.cli_available(key))
-    except Exception:
-        return False
-
-
-def discover_adapters(adapters=None):
-    """Keep only adapters for Agents installed / present on this machine."""
-    pool = ADAPTERS if adapters is None else adapters
-    return tuple(adapter for adapter in pool if adapter_installed(adapter))
 
 
 # ------------------------------------------------------------------ session scan
@@ -983,8 +1034,10 @@ class SessionState:
             self._consume_zcode(kind, event, ts)
         elif akey == 'dsh':
             self._consume_dsh(kind, event, ts)
-        else:
+        elif akey in ('workbuddy', 'workbuddy-ai', 'codebuddy', 'trae-cn', 'ollama'):
             self._consume_workbuddy(kind, event, ts)
+        else:
+            self._consume_generic(kind, event, ts)
         self._note_generation(kind, event, ts)
 
     def _request_key(self, event):
@@ -1051,7 +1104,7 @@ class SessionState:
                 if results or human:
                     self._mark_generating(ts)
             return
-        if self.adapter.key in ('pi', 'codex', 'claude', 'antigravity', 'zcode', 'dsh', 'opencode', 'trae-cn', 'ollama'):
+        if self.adapter.key in ('pi', 'codex', 'claude', 'antigravity', 'zcode', 'dsh', 'opencode', 'trae-cn', 'ollama') or self.adapter.key not in _BUILTIN_ADAPTER_KEYS:
             return
         if kind in ('reasoning', 'function_call'):
             self.generating = False
@@ -1264,6 +1317,102 @@ class SessionState:
             self.last_error_ts = ts
             self.last_error_text = text
             self._event('error', ts, text=text)
+
+    # ------------------------------------------------- Generic / Auto-discovered
+    def _consume_generic(self, kind, event, ts):
+        """Best-effort parser for any discovered or manifest-defined agent JSONL."""
+        msg = event.get('message') if isinstance(event.get('message'), dict) else None
+        data = event.get('data') if isinstance(event.get('data'), dict) else {}
+        model = (event.get('model') or (msg or {}).get('model') or data.get('model'))
+        if isinstance(model, dict):
+            model = model.get('id') or model.get('modelId') or model.get('name')
+        if model:
+            self.model = str(model)
+            self._set_request_model(model)
+        role = str(event.get('role') or (msg or {}).get('role') or '').lower()
+        kind_low = str(kind or '').lower()
+
+        def _extract_text(obj):
+            if isinstance(obj, str):
+                return obj
+            if isinstance(obj, list):
+                parts = []
+                for p in obj:
+                    if isinstance(p, str):
+                        parts.append(p)
+                    elif isinstance(p, dict) and p.get('type') in ('text', 'output_text', 'input_text', None):
+                        t = p.get('text') or p.get('content')
+                        if isinstance(t, str):
+                            parts.append(t)
+                return '\n'.join(x for x in parts if x)
+            if isinstance(obj, dict):
+                return _extract_text(obj.get('text') or obj.get('content') or '')
+            return ''
+
+        if role == 'user' or kind_low in ('user', 'prompt', 'user_message'):
+            text = _extract_text((msg or event).get('content') or event.get('text') or event.get('prompt'))
+            if text.strip():
+                self.prompts += 1
+                self.turns += 1
+                self._event('prompt', ts, text=preview(text, 200))
+                if not self.title:
+                    self.title = prompt_title(text)
+                self._mark_generating(ts)
+            return
+
+        if kind_low in ('tool_use', 'tool_call', 'function_call', 'tool_execution_start'):
+            name = event.get('name') or event.get('tool') or data.get('name') or 'tool'
+            ident = event.get('id') or event.get('call_id') or event.get('callId') or f'gen-{self._seq}'
+            args = event.get('input') or event.get('arguments') or event.get('args') or data.get('input')
+            self._start_tool(ident, name, tool_detail(args), ts)
+            return
+
+        if kind_low in ('tool_result', 'function_call_result', 'tool_execution_end'):
+            ident = event.get('tool_use_id') or event.get('call_id') or event.get('callId') or event.get('id')
+            failed = bool(event.get('is_error') or str(event.get('status') or '').lower() in ('error', 'failed'))
+            out = event.get('output') or event.get('content') or event.get('result')
+            self._end_tool(ident, ts, 'error' if failed else 'success', text_chars(out),
+                           error_text=preview(out, 200) if failed else '')
+            return
+
+        if kind_low in ('error', 'api_error') or event.get('is_error'):
+            text = preview(event.get('error') or event.get('message') or '异常', 200)
+            self.errors += 1
+            self.api_errors += 1
+            self.last_error_ts = ts
+            self.last_error_text = text
+            self.generating = False
+            self._event('error', ts, text=text)
+            return
+
+        usage = event.get('usage') or (msg or {}).get('usage') or data.get('usage')
+        if isinstance(usage, dict) and usage:
+            in_tok = _safe_int(usage.get('input_tokens') or usage.get('prompt_tokens') or usage.get('inputTokens'))
+            out_tok = _safe_int(usage.get('output_tokens') or usage.get('completion_tokens') or usage.get('outputTokens'))
+            cached = _safe_int(usage.get('cache_read_input_tokens') or usage.get('cached_tokens') or usage.get('cacheReadTokens'))
+            if in_tok or out_tok:
+                self.generating = False
+                self._add_usage(event.get('id') or event.get('request_id') or f'gen-{self._seq}',
+                                in_tok, out_tok, cached, usage.get('cost'), ts)
+
+        if role == 'assistant' or kind_low in ('assistant', 'result', 'response', 'message_end'):
+            self.generating = False
+            content = (msg or event).get('content') or event.get('result') or event.get('text')
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get('type') in ('tool_use', 'tool_call'):
+                        self._start_tool(part.get('id') or f'gen-{self._seq}',
+                                         part.get('name') or 'tool',
+                                         tool_detail(part.get('input') or part.get('arguments')), ts)
+            for tc in (msg or event).get('tool_calls') or ():
+                if isinstance(tc, dict):
+                    fn = tc.get('function') if isinstance(tc.get('function'), dict) else tc
+                    self._start_tool(tc.get('id') or f'gen-{self._seq}',
+                                     fn.get('name') or 'tool',
+                                     tool_detail(fn.get('arguments') or fn.get('args')), ts)
+            text = _extract_text(content)
+            if text.strip():
+                self._event('response', ts, text=preview(text, 200))
 
     # ------------------------------------------------------------------ Pi
     def _consume_pi(self, kind, event, ts):
@@ -2201,13 +2350,11 @@ class SessionState:
 class LiveAgentService:
     """Background discovery + tailing; ``snapshot()`` is cheap and read-only."""
 
-    def __init__(self, adapters=None, interval=1.2, discovery_interval=6.0,
+    def __init__(self, adapters=ADAPTERS, interval=1.2, discovery_interval=6.0,
                  session_window=DEFAULT_SESSION_WINDOW,
                  sessions_per_adapter=DEFAULT_SESSIONS_PER_ADAPTER,
                  on_refresh=None):
-        self._adapter_pool = tuple(ADAPTERS if adapters is None else adapters)
-        # Only integrate Agents that exist locally; uninstalled ones are skipped.
-        self.adapters = discover_adapters(self._adapter_pool)
+        self.adapters = tuple(adapters)
         self.interval = interval
         self.discovery_interval = discovery_interval
         self.session_window = session_window
@@ -2232,6 +2379,16 @@ class LiveAgentService:
         self._cached_at = 0.0
         self._paused = False
         self._scanning = False
+
+    def sync_adapters(self, adapters):
+        """Atomically update active adapters when newly discovered agents appear."""
+        new_tuple = tuple(adapters)
+        with self._lock:
+            if tuple(a.key for a in self.adapters) == tuple(a.key for a in new_tuple):
+                return False
+            self.adapters = new_tuple
+            self._last_discovery = 0.0
+            return True
 
     def set_paused(self, paused):
         """Throttle background scanning while no monitoring page is active."""
@@ -2272,8 +2429,7 @@ class LiveAgentService:
         seq = None
         try:
             with self._lock:
-                if self._last_discovery <= 0.0 or now - self._last_discovery >= self.discovery_interval:
-                    self.adapters = discover_adapters(self._adapter_pool)
+                if now - self._last_discovery >= self.discovery_interval or not self._processes:
                     self._processes = discover_processes(self.adapters)
                     self._last_discovery = now
                 processes = self._processes
@@ -2633,6 +2789,10 @@ class LiveAgentService:
             proc = processes.get(adapter.key) or {}
             running = bool(proc.get('running'))
             active_ids = proc.get('session_ids') or set()
+            dyn_label, dyn_kind, runtime_channel = adapter.label, adapter.kind, ''
+            if adapter.key == 'claude' and running:
+                exes = proc.get('exes') or ([proc['exe']] if proc.get('exe') else [])
+                runtime_channel, dyn_label, dyn_kind = _classify_claude_channel(exes)
             rows = self._scanned.get(adapter.key, [])
             source_agents = []
             if adapter.sqlite_db:
@@ -2651,6 +2811,9 @@ class LiveAgentService:
                     state.session_id in active_ids
                     or (now - last_activity) <= ACTIVE_SESSION_GRACE_SECONDS)
                 item = state.snapshot(now, session_running, running)
+                item['agent_label'] = dyn_label
+                if runtime_channel:
+                    item['runtime_channel'] = runtime_channel
                 item['pid'] = proc.get('main_pid')
                 item['exe'] = proc.get('exe')
                 item['active'] = bool(row.get('active'))
@@ -2662,6 +2825,9 @@ class LiveAgentService:
             known = {item['session_id'] for item in source_agents}
             for sid in sorted(active_ids - known):
                 item = self._synthetic_agent(adapter, proc, sid, now)
+                item['agent_label'] = dyn_label
+                if runtime_channel:
+                    item['runtime_channel'] = runtime_channel
                 agents.append(item)
                 source_agents.append(item)
             source_agents.sort(
@@ -2671,10 +2837,11 @@ class LiveAgentService:
             primary = source_agents[0] if source_agents else None
             sources.append({
                 'key': adapter.key,
-                'label': adapter.label,
+                'label': dyn_label,
                 'edition': adapter.edition,
                 'accent': adapter.accent,
-                'kind': adapter.kind,
+                'kind': dyn_kind,
+                'runtime_channel': runtime_channel,
                 'root': str(adapter.data_root),
                 'running': running,
                 'pids': list(proc.get('pids') or []),

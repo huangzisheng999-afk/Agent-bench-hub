@@ -140,6 +140,3 @@ button.soft-btn.primary:disabled {
     outline-offset: -1px;
   }
 }
-
-.browser-mode :is(.window-controls, .window-resize-edges) { display: none; }
-.browser-mode [data-window-drag] { cursor: auto; }

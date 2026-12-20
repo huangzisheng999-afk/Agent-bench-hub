@@ -34,16 +34,17 @@
 
   const tau = 2*Math.PI;
   const unit = x => Math.max(0,Math.min(1,x));
-  const cloudPaths = Object.fromEntries(Object.entries(window.benchClouds).map(([key,paths]) =>
-    [key,paths.map(d=>Object.assign(new Path2D(d),{source:d}))]));
+  let needleOverlaySeq = 0;
 
   class WeatherDial {
     constructor(canvas, {mode}) {
       this.canvas=canvas;
       this.ctx=canvas.getContext('2d');
+      this._needleFilterId = 'dial-needle-shadow-' + (++needleOverlaySeq);
       this.speed=mode==='speed';
       this.seed=this.speed?0.13:0.61;
       this.time=this.seed*10;
+      this.motionTime=0;
       this.target=this.shown=this.velocity=0;
       this.available=false;
       this.snow=Array.from({length:36},(_,i)=>({
@@ -51,16 +52,14 @@
         size:1+i%3*.32, crystal:i%9===1
       }));
       this.bank=Array.from({length:30},(_,i)=>({mass:1+.6*Math.sin(i*3.8+this.time),slip:0}));
-      this.strike=-1;
-      this.nextStrike=this.time+1.4;
-      this.water=0;
     }
 
-    setData({fraction,valueText,unitText,available=true,warning=false,active=false}) {
+    setData({fraction,valueText,unitText,statusText,available=true,warning=false,active=false}) {
       this.target=available?unit(+fraction||0):0;
       this.available=available;
       this.valueText=valueText;
       this.unitText=unitText;
+      this.statusText=statusText;
       this.warning=available && warning;
       this.active=available && active && this.target>0;
       if(!available || this.target===0) this.shown=this.velocity=0;
@@ -72,7 +71,10 @@
     }
 
     step(dt,still,preview=false) {
-      if(!still) this.time+=dt;
+      if(!still) {
+        this.time+=dt;
+        if(this.theme?.instrument) this.motionTime+=dt;
+      }
       if(still || preview) {
         this.shown=this.target;
         this.velocity=0;
@@ -87,44 +89,239 @@
       this.still=still;
     }
 
+    ensureReadoutOverlay() {
+      if (this._overlay || !this.canvas.parentElement) return this._overlay;
+      const box = document.createElement('div');
+      box.className = 'dial-readout-overlay';
+      box.setAttribute('aria-hidden', 'true');
+      this._overlayLines = {};
+      for (const role of ['value', 'unit', 'status']) {
+        const line = document.createElement('span');
+        line.className = 'dial-readout-line';
+        line.dataset.role = role;
+        box.appendChild(line);
+        this._overlayLines[role] = line;
+      }
+      this.canvas.parentElement.appendChild(box);
+      this._overlay = box;
+      return box;
+    }
+
+    syncReadoutOverlay(items, w, h, s, offsetY = 0) {
+      const box = this.ensureReadoutOverlay();
+      if (!box) return;
+      const left = this.canvas.offsetLeft, top = this.canvas.offsetTop;
+      const byRole = new Map(items.map(it => [it.role, it]));
+      const sig = [left, top, w, h, s.toFixed(4), offsetY.toFixed(2),
+        ...['value', 'unit', 'status'].map(r => {
+          const it = byRole.get(r);
+          return it ? `${it.value}|${it.y}|${it.size.toFixed(2)}|${it.weight}|${it.fill}|${it.max}` : '';
+        })
+      ].join(';');
+      if (sig === this._overlaySig) return;
+      this._overlaySig = sig;
+      box.style.left = left + 'px';
+      box.style.top = top + 'px';
+      box.style.width = w + 'px';
+      box.style.height = h + 'px';
+      for (const role of ['value', 'unit', 'status']) {
+        const el = this._overlayLines[role];
+        const it = byRole.get(role);
+        if (!it || !it.value) {
+          el.style.display = 'none';
+          continue;
+        }
+        const px = it.size * s;
+        const lineH = Math.max(14, Math.round(px * 1.24));
+        const cy = h / 2 + offsetY + it.y * s;
+        el.style.display = 'flex';
+        el.style.top = Math.round(cy - lineH / 2) + 'px';
+        el.style.height = lineH + 'px';
+        el.style.fontSize = px.toFixed(2) + 'px';
+        el.style.fontWeight = String(it.weight);
+        el.style.color = it.fill;
+        el.style.maxWidth = Math.round((it.max || 156) * s) + 'px';
+        if (el.textContent !== it.value) el.textContent = it.value;
+      }
+    }
+
+    ensureNeedleOverlay() {
+      if (this._needleSvg || !this.canvas.parentElement) return this._needleSvg;
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('class', 'dial-needle-overlay');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('shape-rendering', 'geometricPrecision');
+      this.canvas.parentElement.appendChild(svg);
+      this._needleSvg = svg;
+      return svg;
+    }
+
+    syncNeedleOverlay(items, w, h, s, offsetY = 0) {
+      const svg = this.ensureNeedleOverlay();
+      if (!svg) return;
+      if (!items || !items.length || !w || !h || !s) {
+        if (svg.style.display !== 'none') svg.style.display = 'none';
+        this._needleSig = '';
+        return;
+      }
+      const left = this.canvas.offsetLeft, top = this.canvas.offsetTop;
+      const fmt = n => Number(n).toFixed(3);
+      const sig = [left, top, w, h, s.toFixed(4), offsetY.toFixed(2),
+        ...items.map(it => {
+          if (it.kind === 'polygon') {
+            return `P|${it.role}|${it.fill||''}|${it.roundTip?1:0}|${it.tipRadius||0}|${it.points.map(p => fmt(p[0])+','+fmt(p[1])).join(' ')}`;
+          }
+          if (it.kind === 'lines') {
+            return `L|${it.role}|${it.stroke||''}|${it.width||0}|${it.lines.map(seg => seg.map(p => fmt(p[0])+','+fmt(p[1])).join(' ')).join(';')}`;
+          }
+          if (it.kind === 'circle') {
+            return `C|${it.role}|${it.fill||''}|${it.stroke||''}|${it.width||0}|${fmt(it.x)},${fmt(it.y)},${fmt(it.r)}`;
+          }
+          return '';
+        })
+      ].join('#');
+      if (sig === this._needleSig) return;
+      this._needleSig = sig;
+      svg.style.display = 'block';
+      svg.style.left = left + 'px';
+      svg.style.top = top + 'px';
+      svg.style.width = w + 'px';
+      svg.style.height = h + 'px';
+      const vx = (-w / (2 * s)).toFixed(4);
+      const vy = (-(h / 2 + offsetY) / s).toFixed(4);
+      const vw = (w / s).toFixed(4);
+      const vh = (h / s).toFixed(4);
+      svg.setAttribute('viewBox', `${vx} ${vy} ${vw} ${vh}`);
+      const ns = 'http://www.w3.org/2000/svg';
+      const defs = document.createElementNS(ns, 'defs');
+      const filter = document.createElementNS(ns, 'filter');
+      filter.setAttribute('id', this._needleFilterId);
+      filter.setAttribute('x', '-20%');
+      filter.setAttribute('y', '-20%');
+      filter.setAttribute('width', '140%');
+      filter.setAttribute('height', '140%');
+      const shadow = document.createElementNS(ns, 'feDropShadow');
+      shadow.setAttribute('dx', '0');
+      shadow.setAttribute('dy', '0.8');
+      shadow.setAttribute('stdDeviation', '0.9');
+      shadow.setAttribute('flood-color', this.theme.ink);
+      shadow.setAttribute('flood-opacity', '0.14');
+      filter.appendChild(shadow);
+      defs.appendChild(filter);
+      const group = document.createElementNS(ns, 'g');
+      group.setAttribute('filter', `url(#${this._needleFilterId})`);
+      for (const it of items) {
+        if (it.kind === 'polygon' && it.points && it.points.length === 4) {
+          const [p0, p1, p2, p3] = it.points;
+          const capR = fmt(it.tipRadius || 1.05);
+          const d = it.roundTip
+            ? `M ${fmt(p3[0])} ${fmt(p3[1])} L ${fmt(p0[0])} ${fmt(p0[1])} A ${capR} ${capR} 0 0 1 ${fmt(p1[0])} ${fmt(p1[1])} L ${fmt(p2[0])} ${fmt(p2[1])} Z`
+            : `M ${fmt(p3[0])} ${fmt(p3[1])} L ${fmt(p0[0])} ${fmt(p0[1])} L ${fmt(p1[0])} ${fmt(p1[1])} L ${fmt(p2[0])} ${fmt(p2[1])} Z`;
+          const fill = typeof it.fill === 'string' ? it.fill : 'none';
+          const feather = document.createElementNS(ns, 'path');
+          feather.setAttribute('d', d);
+          feather.setAttribute('fill', 'none');
+          feather.setAttribute('stroke', fill);
+          feather.setAttribute('stroke-opacity', '0.18');
+          feather.setAttribute('stroke-width', '0.9');
+          feather.setAttribute('stroke-linejoin', 'round');
+          const body = document.createElementNS(ns, 'path');
+          body.setAttribute('d', d);
+          body.setAttribute('fill', fill);
+          if (it.opacity != null && it.opacity !== 1) {
+            feather.setAttribute('opacity', String(it.opacity));
+            body.setAttribute('opacity', String(it.opacity));
+          }
+          group.appendChild(feather);
+          group.appendChild(body);
+        } else if (it.kind === 'lines') {
+          const el = document.createElementNS(ns, 'path');
+          const d = it.lines.map(seg => seg.map((p, idx) => `${idx ? 'L' : 'M'}${fmt(p[0])} ${fmt(p[1])}`).join(' ')).join(' ');
+          el.setAttribute('d', d);
+          el.setAttribute('fill', 'none');
+          el.setAttribute('stroke', it.stroke || 'none');
+          el.setAttribute('stroke-width', String(it.width || 2.6));
+          el.setAttribute('stroke-linecap', 'round');
+          el.setAttribute('stroke-linejoin', 'round');
+          if (it.opacity != null && it.opacity !== 1) el.setAttribute('opacity', String(it.opacity));
+          group.appendChild(el);
+        } else if (it.kind === 'circle') {
+          const el = document.createElementNS(ns, 'circle');
+          el.setAttribute('cx', fmt(it.x));
+          el.setAttribute('cy', fmt(it.y));
+          el.setAttribute('r', fmt(it.r));
+          el.setAttribute('fill', typeof it.fill === 'string' ? it.fill : 'none');
+          if (it.stroke) {
+            el.setAttribute('stroke', it.stroke);
+            el.setAttribute('stroke-width', String(it.width || 1));
+          }
+          if (it.opacity != null && it.opacity !== 1) el.setAttribute('opacity', String(it.opacity));
+          group.appendChild(el);
+        }
+      }
+      svg.replaceChildren(defs, group);
+    }
+
     draw() {
       const c=this.canvas, g=this.ctx, th=this.theme;
-      const w=c.clientWidth,h=c.clientHeight,s=Math.min(w,h)/272,dpr=Math.max(1,devicePixelRatio);
+      const w=c.clientWidth,h=c.clientHeight,s=Math.min(w,h)/272,dpr=Math.max(1,window.devicePixelRatio||1);
       if(!s||!th) return;
       if(c.width!==Math.round(w*dpr)||c.height!==Math.round(h*dpr)){
         c.width=Math.round(w*dpr);c.height=Math.round(h*dpr);
       }
       g.save();
       g.clearRect(0,0,c.width,c.height);
-      g.translate(c.width/2,c.height/2+(this.speed?5:0)*s*dpr);
+      const offsetY = (this.speed&&!th.instrument?5:0)*s;
+      g.translate(c.width/2,c.height/2+offsetY*dpr);
       g.scale(dpr*s,dpr*s);
       g.lineCap=g.lineJoin='round';
       g.textAlign='center';g.textBaseline='middle';
       this.scale=s;
+      this.domReadout=Boolean(c.parentElement);
+      this.rainHalfWidth=w/(2*s);
       this.start=(this.speed?160:140)*DEG;
       this.sweep=(this.speed?220:260)*DEG;
       this.end=this.start+this.sweep*this.shown;
+      if(th.instrument) {
+        window.BenchInstruments.draw(g,this);
+        g.restore();
+        return;
+      }
       const {start:a,sweep:b,end:e,time:t}=this;
       const fx=th.fx, r=105, width=th.arcWidth||14;
-      const fog=this.weather==='foggy', rain=this.weather==='rainy', snow=this.weather==='snowy';
+      const snow=this.weather==='snowy';
       const y=this.speed?49:0;
       const color=this.warning?th.warning:th.gaugePrimary;
       this.arc(r,a,a+b,th.track,width,'轨道');
       this.arc(r-width/2+1,a,a+b,snow?fx.frost:th.surface,1.2,'内缘');
-      if(rain)this.water=0;
       if(this.available && this.shown>0){
         this.arc(r,a,e,color,width,'进度');
-        if(rain) this.rain(r,width);
       }
       if(this.available){
-        if(fog) this.fog(y);
         if(snow) this.snowfall(r+width/2);
-        if(this.weather==='clear-day') this.sun();
-        if(this.weather==='cloudy') this.clouds();
-        if(rain||this.weather==='thunderstorm') this.storm(rain);
       }
-      // Draw needle below ticks and labels, never above numbers.
-      if(this.speed&&this.available){
+      // Draw needle via SVG overlay when DOM-mounted so it stays razor-sharp at any DPI.
+      if(this.domReadout){
+        if(this.speed&&this.available){
+          const [ux,uy]=polar(0,0,1,e+Math.PI/2);
+          const tipPt=polar(0,0,85,e);
+          const baseHalf=2.6, tipHalf=1.05;
+          const pts=[
+            [tipPt[0]-ux*tipHalf, tipPt[1]-uy*tipHalf],
+            [tipPt[0]+ux*tipHalf, tipPt[1]+uy*tipHalf],
+            [ux*baseHalf, uy*baseHalf],
+            [-ux*baseHalf, -uy*baseHalf],
+          ];
+          this.syncNeedleOverlay([
+            {role:'needle',kind:'polygon',fill:th.gauge.needle,roundTip:true,tipRadius:tipHalf,points:pts},
+            {role:'hub',kind:'circle',x:0,y:0,r:5.0,fill:th.gauge.hub},
+            {role:'pin',kind:'circle',x:0,y:0,r:1.75,fill:th.gauge.hub_core},
+          ], w, h, s, offsetY);
+        } else {
+          this.syncNeedleOverlay([], w, h, s, offsetY);
+        }
+      } else if(this.speed&&this.available){
         this.line([[0,0],polar(0,0,85,e)],th.gauge.needle,1.9,'指针');
         this.dot(0,0,5,th.gauge.hub);
         this.dot(0,0,2,th.gauge.hub_core);
@@ -141,10 +338,20 @@
           this.label(String(i*5),x,yy,12,11,th.muted,500);
         }
       }
-      this.label(this.valueText||'—',0,y,this.speed?35:37,24,
-        !this.available?th.faint:this.warning?th.warning:fog?fx.lamp:th.ink,700);
-      if(this.speed || !this.available)
-        this.label(this.available?this.unitText:'暂无采样',0,y+31,14,12,th.muted,500);
+      const valColor = !this.available?th.faint:this.warning?th.warning:th.ink;
+      const valSize = Math.max(this.speed?35:37, 24/this.scale);
+      if (this.domReadout) {
+        const items = [{role:'value', value:this.valueText||'—', y, size:valSize, weight:700, fill:valColor, max:156}];
+        if (this.speed || !this.available) {
+          items.push({role:'unit', value:this.available?this.unitText:'暂无采样', y:y+31,
+            size:Math.max(14,12/this.scale), weight:500, fill:th.muted, max:156});
+        }
+        this.syncReadoutOverlay(items, w, h, s, offsetY);
+      } else {
+        this.label(this.valueText||'—',0,y,this.speed?35:37,24,valColor,700);
+        if(this.speed || !this.available)
+          this.label(this.available?this.unitText:'暂无采样',0,y+31,14,12,th.muted,500);
+      }
       g.restore();
     }
 
@@ -167,119 +374,6 @@
     dot(x,y,r,color,name='圆芯'){
       const g=this.ctx;
       g._part=name;g.beginPath();g.arc(x,y,r,0,tau);g.fillStyle=color;g.fill();
-    }
-    wash(x,y,rx,ry,color,alpha,name){
-      const g=this.ctx;
-      g.save();g.translate(x,y);g.scale(1,ry/rx);
-      const grad=g.createRadialGradient(0,0,0,0,0,rx);
-      grad.addColorStop(0,rgba(color,alpha));grad.addColorStop(1,rgba(color,0));
-      this.dot(0,0,rx,grad,name);g.restore();
-    }
-    sun(){
-      const {end:e,time:t,theme:{fx}}=this;
-      const [x,y]=polar(0,0,115,e);
-      this.wash(x,y,18,18,fx.sun,.28,'日晕');
-      for(const k of [-1,1]){
-        const a=e+k*(.14+.016*Math.sin(t*1.1));
-        this.line([polar(0,0,113,a),polar(0,0,119,a)],rgba(fx.sun,fx.beam??.73),3,'伴飞光束');
-      }
-      this.dot(x,y,8,fx.sun,'暖阳');
-      const core=this.ctx.createRadialGradient(x-1,y-1,1,x,y,7);
-      core.addColorStop(0,fx.sunCore);core.addColorStop(1,fx.sun);
-      this.dot(x,y,7,core,'日芯');
-    }
-    clouds(){
-      const {end:e,time:t,theme:{fx}}=this;
-      const [x,y]=polar(0,0,114,e);
-      const k=this.shown ? .98 : .69;
-      for(const i of [-1,1]){
-        const u=x+i*(6+1.6*Math.sin(.85*t)), v=y+i*3;
-        this.silhouette(u,v, i===1?34*k:28*k,i===1?fx.cloud:fx.cloudLine,fx.cloudLine,'extreme',i===1?'前云':'后云');
-      }
-    }
-    silhouette(x,y,size,fill,stroke,variant='extreme',name='乌云'){
-      const g=this.ctx;
-      g.save();g.translate(x,y);g.scale(size/128,size/128);g.translate(-64,-62);
-      g.lineWidth=1.15*128/size;
-      for(const path of cloudPaths[variant]){
-        g._part=name;g.strokeStyle=stroke;g.stroke(path);g.fillStyle=fill;g.fill(path);
-      }
-      g.restore();
-    }
-    rain(r,width){
-      // Unroll the glass channel into angle (downstream) and radius (cross-stream).
-      const {start:a,end:e,sweep:b,shown:f,time:t,theme:th}=this;
-      const water=this.warning?th.warning:th.fx.rain;
-      const h=width/2-1;
-      this.arc(r,a,e,this.warning?th.warningWash:th.fx.cloud,width-2,'玻璃内腔');
-      this.dot(...polar(0,0,r,a),h,water,'瓶底');
-      this.arc(r+h-1,a,e,rgba(th.white,.68),1.1,'玻璃反光');
-      this.water=Math.min(f,Math.max(.05,f/8));
-      const level=a+b*this.water;
-      // Meniscus follows a travelling wave across the bore.
-      for(let i=-h+1;i<=h-1;i+=1.4){
-        const angle=Math.min(e,level+.012*Math.sin(2.7*t+i*.52));
-        this.arc(r+i,a,angle,water,1.8,'水面');
-      }
-      if(e<=level) return;
-      for(let i=0;i<12;i++){
-        const u=(t*(.34+(i%3)*.061)+i*.619+this.seed)%1;
-        const tip=e-(e-level)*u*u;
-        const tail=Math.min(e,tip+.018+.11*u);
-        const side=i%2?1:-1;
-        const radial=side*(h-1.6)*Math.sin(unit(u/.32)*Math.PI/2);
-        const pts=[];
-        for(let j=0;j<=6;j++){
-          const v=j/6;
-          pts.push(polar(0,0,r+radial*(1-v*(u<.32 ? .45 : 0)),tip+(tail-tip)*v));
-        }
-        this.line(pts,rgba(water,.7),1.6+u,'沿壁汇流');
-        this.dot(...pts[0],1.6,water,'雨滴');
-      }
-    }
-    fog(y){
-      const {time:t,theme:th}=this;
-      for(let layer=0;layer<2;layer++){
-        if(layer) this.wash(0,y,76,46,th.fx.mist,.63,'雾灯');
-        for(let i=0;i<4;i++){
-          const x=(i%2?1:-1)*43+12*Math.sin(t*.49+i+layer);
-          const v=(i-1.5)*31+9*Math.cos(t*.33+i)+layer*16;
-          this.wash(x,v,66,16+i*2,layer?th.white:th.fx.cloudLine,layer ? .67 : .21,'流雾');
-        }
-      }
-    }
-    storm(rain){
-      const {time:t,end:e,theme:th}=this,fx=th.fx;
-      const [x,y]=polar(0,0,113,e);
-      this.silhouette(x,y,46,th.muted,th.ink,rain?'extreme-drizzle':'extreme');
-      if(rain||!this.speed||!this.active||this.still){
-        this.strike=-1;this.nextStrike=Math.max(this.nextStrike,t+.9);return;
-      }
-      if(t>=this.nextStrike){
-        this.strike=t;
-        this.nextStrike=t+3.7+Math.random()*4.9;
-      }
-      const u=t-this.strike;
-      if(this.strike<0||u>.48) return;
-      this.wash(x,y,12,7,fx.core,.6*Math.sin(u/.48*Math.PI),'云内微光');
-      const pose=Math.floor(u*18);
-      const point=(j,branch=0)=>{
-        const r=100-j*6, offset=Math.sin(j*1.7+pose*.9)*2.7+Math.sin(j*.73)*4+branch;
-        return [r*Math.cos(e)-offset*Math.sin(e),r*Math.sin(e)+offset*Math.cos(e)];
-      };
-      const end=u<.1?3:15;
-      const fade=unit((.48-u)/.20);
-      for(let i=0;i<end;i++){
-        if(u>.28 && ((i*7+pose)%11)/11>fade)continue;
-        const pts=[point(i),point(i+1)];
-        this.line(pts,rgba(fx.bolt,fade),u<.1?1.2:3.4-i*.1,'主放电');
-        this.line(pts,rgba(fx.core,fade),1.15,'电弧内核');
-        if(u>.16 && [3,8,11].includes(i)){
-          const side=i===8?-1:1;
-          this.line([point(i),point(i+1,6*side),point(i+2,9*side),point(i+2.6,18*side)],
-            rgba(fx.bolt,fade),1.45,'分支');
-        }
-      }
     }
     crystal(x,y,size,color){
       for(let k=0;k<6;k++){
@@ -397,6 +491,7 @@
     ctx.fillStyle = color;
     ctx.fill();
     ctx.restore();
+    return coords; // Penpot export reuses the measured trend points.
   }
 
   function drawStartupRing(canvas, progress, theme, weatherAccent) {

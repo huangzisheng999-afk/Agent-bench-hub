@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from build_release import files as release_files  # noqa: E402
 from version import APP_NAME, APP_VERSION, RELEASE_REPO, PYTHON_VERSION  # noqa: E402
 
 HOST_FILES = (
@@ -36,87 +37,13 @@ HOST_FILES = (
     'WebView2Loader.dll',
 )
 HOST_SOURCE_FILES = ('BenchWebViewHost.cs', 'build.ps1')
-SKIP_APP_DIRS = {'__pycache__', '.pytest_cache', 'agent-logos'}
-
-# Payloads are deliberately allow-listed rather than copied from a working
-# directory scan. A developer checkout can contain ignored runtime state,
-# locally captured demo data, logs or databases under app/data or web/; none
-# of those files may ever be bundled into a release installer.
-ROOT_PYTHON_FILES = (
-    'backend_server.py',
-    'collab_design.py',
-    'control_design.py',
-    'evaluate_six_offline.py',
-    'focus_design.py',
-    'installer_support.py',
-    'palette.py',
-    'provider_presets.py',
-    'run_demo.py',
-    'superagent_bridge.py',
-    'verify_report.py',
-    'version.py',
-)
-ROOT_DOC_FILES = (
-    'requirements.txt',
-    'README.md',
-    'README.en.md',
-    'LICENSE',
-    'SECURITY.md',
-    'CONTRIBUTING.md',
-    'start-demo.cmd',
-)
-APP_SOURCE_FILES = (
-    'agent_branding.py',
-    'agent_overview.py',
-    'bench_core.py',
-    'bench_fingerprint_mcp.py',
-    'bench_tasks.py',
-    'cli_metadata.cjs',
-    'degradation_detector.py',
-    'desktop_probe.py',
-    'dubias_detector.py',
-    'geo_weather.py',
-    'live_agents.py',
-    'live_monitor.py',
-    'local_proxy.py',
-    'model_fingerprint.py',
-    'model_identifier.py',
-    'observations.py',
-    'offline_fixtures.py',
-    'presentation.py',
-    'probe_runner.py',
-    'runtime_monitor.py',
-    'six_checks.py',
-    'ui_demo_style.py',
-    'ui_weather_palette.py',
-)
-APP_DATA_FILES = (
-    'DUBIAS-LICENSE.txt',
-    'KBF-LICENSE.txt',
-    'KBF-NOTICE.md',
-    'PAMELA-LICENSE.txt',
-    'THIRD_PARTY_NOTICES.md',
-    'dubias_demo_samples.json',
-    'dubias_retest_samples.json',
-    'kbf-brief.json',
-    'pamela-openrouter-8cell-v1.json',
-    'shared_detector.bin',
-    'tokenizer_bank.json',
-)
-WEB_FILES = (
-    'app.js',
-    'clouds.js',
-    'collaboration.css',
-    'collaboration.js',
-    'controls.css',
-    'fingerprint.css',
-    'fingerprint.js',
-    'focus.css',
-    'gauges.js',
-    'index.html',
-    'stone.css',
-    'styles.css',
-    'ui-select.js',
+# Keep the original installer allow-list policy, but use the tagged release
+# inventory so new runtime modules, fonts, weather assets and icons stay in sync.
+INSTALLER_EXTRAS = (
+    'README.en.md', 'SNOWY_DEMO.md', 'LICENSE', 'SECURITY.md', 'CONTRIBUTING.md',
+    'design-tokens.json', 'app/data/DUBIAS-LICENSE.txt', 'app/data/PAMELA-LICENSE.txt',
+    'app/bench_fingerprint_mcp.py', 'app/local_proxy.py', 'app/offline_fixtures.py',
+    *(f'host/{name}' for name in HOST_SOURCE_FILES),
 )
 
 
@@ -154,40 +81,18 @@ def create_icon(path: Path) -> None:
     image.save(path, format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
 
 
-def _include_app_file(path: Path) -> bool:
-    if any(part in SKIP_APP_DIRS for part in path.parts):
-        return False
-    if path.name.endswith(('.pyc', '.pyo', '.log', '.lnk')):
-        return False
-    return True
-
-
 def collect_payload_files(include_host: bool) -> list[tuple[Path, str]]:
-    files: list[tuple[Path, str]] = []
-
-    def add(path: Path, arcname: str) -> None:
-        if path.is_file():
-            files.append((path, arcname))
-
-    for name in ROOT_PYTHON_FILES:
-        add(ROOT / name, name)
-    for name in ROOT_DOC_FILES:
-        add(ROOT / name, name)
-
-    for name in APP_SOURCE_FILES:
-        add(ROOT / 'app' / name, f'app/{name}')
-    for name in APP_DATA_FILES:
-        add(ROOT / 'app' / 'data' / name, f'app/data/{name}')
-    for name in WEB_FILES:
-        add(ROOT / 'web' / name, f'web/{name}')
-
-    host_dir = ROOT / 'host'
-    for name in HOST_SOURCE_FILES:
-        add(host_dir / name, f'host/{name}')
-    if include_host:
-        for name in HOST_FILES:
-            add(host_dir / name, f'host/{name}')
-    return files
+    names = list(release_files('runtime', root=ROOT, include_host=include_host))
+    seen = {name.casefold() for name in names}
+    for name in INSTALLER_EXTRAS:
+        path = ROOT / name
+        if name.casefold() in seen or not path.exists():
+            continue
+        if not path.is_file() or path.resolve(strict=True) != path:
+            raise ValueError('Invalid installer asset: ' + name)
+        names.append(name)
+        seen.add(name.casefold())
+    return [(ROOT / name, name) for name in names]
 
 
 def host_is_complete() -> bool:

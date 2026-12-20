@@ -1,0 +1,244 @@
+{
+  "schema": "agent-bench/design-tokens/v1",
+  "active": {
+    "season": "spring",
+    "weather": "snowy"
+  },
+  "primitive": {
+    "surface": {
+      "canvas": "#e6eff6",
+      "surface": "#f6fafd",
+      "sidebar": "#d8e6f1",
+      "border": "#b3c7d8",
+      "source": "#d8e6f1",
+      "track": "#c7d8e6"
+    },
+    "spacing": {
+      "xxs": 2,
+      "xs": 4,
+      "sm": 8,
+      "md": 12,
+      "lg": 16,
+      "xl": 24,
+      "xxl": 32
+    },
+    "radius": {
+      "xs": 6,
+      "sm": 9,
+      "control": 9,
+      "button": 10,
+      "card": 14,
+      "lg": 17,
+      "xl": 21,
+      "panel": 24
+    },
+    "typography": {
+      "family": {
+        "ui": "Noto Sans SC Medium",
+        "bold": "Noto Sans SC",
+        "numeric": "Noto Sans SC",
+        "mono": "Cascadia Mono"
+      },
+      "scale_pt": {
+        "badge": 9,
+        "aux": 10,
+        "control": 10,
+        "body": 10,
+        "card": 11,
+        "section": 13,
+        "page": 16,
+        "metric_small": 15,
+        "metric": 24,
+        "metric_empty": 15
+      }
+    },
+    "motion_ms": {
+      "hover": 150,
+      "fast": 150,
+      "control": 200,
+      "panel": 260,
+      "drawer": 260,
+      "drawer_open": 240,
+      "drawer_close": 200,
+      "tabs_slide": 250,
+      "theme_fade": 160,
+      "page_reveal": 180,
+      "scroll": 140,
+      "gauge_frame": 33
+    },
+    "seasons": {
+      "spring": {
+        "name": "春 · 苔石新绿",
+        "swatches": [
+          "#F8FBF5",
+          "#EDF2E6",
+          "#DEE7D3",
+          "#6F9279",
+          "#355E43"
+        ],
+        "base": {
+          "canvas": "#f8fbf5",
+          "surface": "#ffffff",
+          "sidebar": "#edf2e6",
+          "border": "#cdd9be",
+          "source": "#edf2e6",
+          "track": "#dee7d3"
+        }
+      },
+      "summer": {
+        "name": "夏 · 碧水松青",
+        "swatches": [
+          "#F5FBFA",
+          "#E6F3F1",
+          "#D3E8E6",
+          "#4E898B",
+          "#2A4548"
+        ],
+        "base": {
+          "canvas": "#f5fbfa",
+          "surface": "#ffffff",
+          "sidebar": "#e6f3f1",
+          "border": "#bfdbd8",
+          "source": "#e6f3f1",
+          "track": "#d3e8e6"
+        }
+      },
+      "autumn": {
+        "name": "秋 · 琥珀赭石",
+        "swatches": [
+          "#FDF9F3",
+          "#F8EEE2",
+          "#F1E1CC",
+          "#A37044",
+          "#543828"
+        ],
+        "base": {
+          "canvas": "#fdf9f3",
+          "surface": "#ffffff",
+          "sidebar": "#f8eee2",
+          "border": "#e6d0b6",
+          "source": "#f8eee2",
+          "track": "#f1e1cc"
+        }
+      },
+      "winter": {
+        "name": "冬 · 寒雾岩蓝",
+        "swatches": [
+          "#F7FAFD",
+          "#EAF1F7",
+          "#DAE5EF",
+          "#688099",
+          "#36414D"
+        ],
+        "base": {
+          "canvas": "#f7fafd",
+          "surface": "#ffffff",
+          "sidebar": "#eaf1f7",
+          "border": "#c8d6e3",
+          "source": "#eaf1f7",
+          "track": "#dae5ef"
+        }
+      }
+    }
+  },
+  "semantic": {
+    "text": {
+      "primary": "#242119",
+      "muted": "#463F33",
+      "faint": "#595042",
+      "on_accent": "#152d3c"
+    },
+    "status": {
+      "success": "#3B6648",
+      "warning": "#B45309",
+      "error": "#9F5C55",
+      "info": "#5C7B70",
+      "success_wash": "#EDF4EA",
+      "warning_wash": "#FBECE2",
+      "error_wash": "#F8EDEA"
+    },
+    "accent": {
+      "primary": "#ccdde9",
+      "primary_hover": "#c0d4e3",
+      "primary_active": "#456e84",
+      "primary_strong": "#23475c",
+      "monitor_accent": "#456e84",
+      "monitor_accent_text": "#23475c"
+    },
+    "border": {
+      "default": "#b3c7d8",
+      "strong": "#b3c7d8",
+      "divider": "#c7d8e6",
+      "focus": "#23475c"
+    }
+  },
+  "component": {
+    "button": {
+      "height": 36,
+      "radius": 10,
+      "stroke": 1.2,
+      "focus_stroke": 1.5,
+      "states": {
+        "default": {
+          "bg": "#d8e6f1",
+          "border": "#b3c7d8",
+          "text": "#242119"
+        },
+        "hover": {
+          "bg": "#c7d8e6",
+          "border": "#b3c7d8",
+          "text": "#242119"
+        },
+        "pressed": {
+          "bg": "#b4cadc",
+          "border": "#8fb0c6",
+          "text": "#152d3c"
+        },
+        "focus": {
+          "bg": "#d8e6f1",
+          "border": "#23475c",
+          "text": "#242119"
+        },
+        "disabled": {
+          "bg": "#d8e6f1",
+          "border": null,
+          "text": "#8B978F"
+        }
+      }
+    },
+    "source_bar": {
+      "height": 54,
+      "chip_height": 34,
+      "radius": 16,
+      "chip_radius": 11,
+      "surface": "#d8e6f1",
+      "selected_bg": "#ccdde9",
+      "selected_border": "#8fb0c6",
+      "selected_text": "#152d3c",
+      "inactive_dot": "#7C7263"
+    },
+    "gauge": {
+      "track": "#c7d8e6",
+      "track_rim": "#F3F7F1",
+      "tick_major": "#9AA788",
+      "tick_minor": "#D1D5BF",
+      "needle": "#23475c",
+      "hub": "#456e84",
+      "hub_core": "#FBF6E8",
+      "peak": "#B08F5C",
+      "value": "#242119",
+      "unit": "#463F33",
+      "status": "#595042",
+      "label": "#463F33",
+      "value_empty": "#595042"
+    },
+    "scrollbar": {
+      "width": 14,
+      "thumb_width": 10,
+      "thumb_hover_width": 12,
+      "thumb": "#94b2c7",
+      "thumb_hover": "#7ea0b8",
+      "thumb_active": "#688ca6"
+    }
+  }
+}

@@ -1,0 +1,27 @@
+img.bench-brand {
+  object-fit:contain;
+  flex:none;
+  vertical-align:middle;
+  user-select:none;
+}
+img.brand-inline { width:17px; height:17px; }
+#monitor-source-rail img.brand-inline { width:16px; height:16px; }
+#session-logo:empty { display:none; }
+#session-logo .bench-brand, .agent-card-top .bench-brand.agent-logo,
+.hub-client-cell .bench-brand, .collab-avatar:has(img.bench-brand) {
+  background:transparent;
+  border:0;
+  padding:0;
+  border-radius:0;
+}
+.collab-avatar img.bench-brand {width:24px; height:24px;}
+.collab-avatar:empty {display:none;}
+.agent-card-top > div {min-width:0;}
+.brand-subtitle {display:flex; align-items:center; gap:5px; flex-wrap:wrap;}
+.brand-subtitle img.brand-inline {width:15px; height:15px;}
+.brand-name {display:inline-flex;align-items:center;gap:6px;max-width:100%;}
+.ui-select-trigger > .brand-inline {margin-right:2px;}
+.ui-select-option > .brand-inline {margin-right:2px;}
+@media(max-width:1100px){
+  #monitor-source-rail .rail-tab {gap:4px;padding-inline:6px;}
+}

@@ -10,6 +10,7 @@ import re
 from threading import Lock
 import time
 
+DEFAULT_CONFIG = Path(os.environ.get('AGENT_BENCH_SUPERAGENT_CONFIG') or Path.home()/'.superagent/config.json')
 MAX_BYTES = 16 * 1024 * 1024
 PATHS = frozenset(('/health', '/state', '/agents', '/agents/connections'))
 
@@ -316,3 +317,4 @@ def demo_snapshot(case='normal'):
         data.update(ticketError='oversize', tickets=[], total=None, counts=dict.fromkeys(data['counts']))
     data['at'] = now
     return {'mode': 'demo', 'connection': 'connected', 'data': data}
+

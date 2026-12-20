@@ -299,6 +299,84 @@ def test_pair_same_questions_only_and_unsupported_pairs_rejected(bench):
         bench.run_identification(payload(pairRunId=original['id']))
 
 
+def test_dubias_unique_value_and_out_of_range_bounds(bench):
+    import dubias_detector as DD
+    osc = [10 if i % 2 == 0 else 300 for i in range(240)]
+    shape = DD._sequence_shape([osc])
+    assert shape['unique_values'] == 2 and shape['model_like'] is False
+
+    base_samples = S.sample_set(bench, 'ds1214_match', DS, again=False)
+    stray = deepcopy(base_samples)
+    stray[0] = dict(stray[0], text='2026 0 ' + stray[0]['text'])
+    res_ok = bench.dubias.analyze_outputs(stray, allow_partial=True)
+    assert res_ok['diagnostics'][0]['raw_out_of_range_count'] == 2
+    assert res_ok['diagnostics'][0]['out_of_range_exceeded'] is False
+    assert res_ok['diagnostics'][0]['accepted'] is True
+
+    polluted = deepcopy(base_samples)
+    polluted[0] = dict(polluted[0], text='0 999 888 777 ' + polluted[0]['text'])
+    res_bad = bench.dubias.analyze_outputs(polluted, allow_partial=True)
+    assert res_bad['diagnostics'][0]['out_of_range_exceeded'] is True
+    assert res_bad['diagnostics'][0]['accepted'] is False
+
+
+def test_six_checks_four_valid_threshold_and_anomaly_vs_untested(bench, monkeypatch):
+    orig_sample_set = S.sample_set
+
+    # 5/6 valid (batch 1 loses 1 sample) -> degraded valid, keeps attribution at level='有限'
+    def five_of_six(owner, scenario, mid, again=False):
+        out = deepcopy(orig_sample_set(owner, scenario, mid, again=again))
+        if again:
+            out[2]['text'] = '1 2 3'
+        return out
+    monkeypatch.setattr(S, 'sample_set', five_of_six)
+    r5 = bench.run_identification(payload(includeTokenizer=False), record=False)
+    verify_export(r5)
+    assert r5['samplesValid'] == 5 and r5['canSnapshot'] is False and r5.get('degradedSamples') is True
+    assert r5['verdictLabel'] == '部分样本异常'
+    assert r5['checks'][0]['level'] == '有限' and r5['checks'][0]['value'] != '参考不足'
+    assert r5['checks'][1]['level'] == '有限' and r5['checks'][1]['value'] != '无法确认'
+
+    # 4/6 valid with batch 0 having 1/3 and batch 1 having 3/3 -> primary falls back to batch 1
+    def four_of_six_batch1_primary(owner, scenario, mid, again=False):
+        out = deepcopy(orig_sample_set(owner, scenario, mid, again=again))
+        if not again:
+            out[0]['text'] = '1 2 3'
+            out[1]['text'] = '1 2 3'
+        return out
+    monkeypatch.setattr(S, 'sample_set', four_of_six_batch1_primary)
+    r4 = bench.run_identification(payload(includeTokenizer=False), record=False)
+    verify_export(r4)
+    assert r4['samplesValid'] == 4 and r4['canSnapshot'] is False and r4.get('degradedSamples') is True
+    assert r4['topMatches'] and r4['checks'][0]['level'] == '有限' and r4['checks'][1]['level'] == '有限'
+
+    # 3/6 valid (< 4 threshold) -> invalid, family & version marked '异常' (not '未测')
+    def three_of_six(owner, scenario, mid, again=False):
+        out = deepcopy(orig_sample_set(owner, scenario, mid, again=again))
+        if not again:
+            out[0]['text'] = '1 2 3'
+        else:
+            out[0]['text'] = '1 2 3'
+            out[1]['text'] = '1 2 3'
+        return out
+    monkeypatch.setattr(S, 'sample_set', three_of_six)
+    r3 = bench.run_identification(payload(includeTokenizer=False), record=False)
+    verify_export(r3)
+    assert r3['samplesValid'] == 3 and r3['canSnapshot'] is False
+    assert r3['verdictLabel'] == '无效题目'
+    assert r3['checks'][0]['level'] == '异常' and r3['checks'][1]['level'] == '异常'
+
+    # Tasks with >50% missing -> marked '异常' instead of '实测'/'模拟'
+    monkeypatch.setattr(S, 'sample_set', orig_sample_set)
+    r_half = bench.run_identification(payload(includeTokenizer=False), record=False)
+    r_half['checks'] = []
+    for t in r_half['audit']['tasks'][1:]:
+        t['passed'] = None
+    S.finish(bench, r_half)
+    assert r_half['checks'][3]['level'] == '异常' and '缺测过多' in r_half['checks'][3]['value']
+
+
+
 @pytest.mark.parametrize('case',['ok','partial','duplicate','bad_range','identity','limited'])
 def test_http_six_complete_flow(monkeypatch,bench,case):
     data={}

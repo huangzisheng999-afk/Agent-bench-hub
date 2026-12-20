@@ -1,12 +1,19 @@
 /* Agent Runtime Monitor · WebView2 Qoder GPU Frontend Controller */
 (function () {
-  if (!window.chrome?.webview) document.documentElement.classList.add('browser-mode');
   const PAGE_TITLES = {
     monitor: '实时监控',
     agent: 'Agent 监控',
     collab: '多 Agent 协作',
     models: '模型与 Agent',
     fingerprint: '模型指纹',
+    'hub-home': '工作总览',
+    'hub-clients': '客户端',
+    'hub-tasks': '任务中心',
+    'hub-files': '文件中心',
+    'hub-projects': '项目中心',
+    'hub-results': '交付成果',
+    'hub-storage': '存储分析',
+    'hub-connect': '数据与连接',
     personalize: '个性化',
   };
 
@@ -41,6 +48,7 @@
     agentSortDesc: true,
     modelsFilter: 'all',
     modelSearch: '',
+    selectedAgent: null,
     taskPage: 0,
     expandSources: false,
     toolMode: 'category',
@@ -48,6 +56,7 @@
     drawerOpen: false,
     refreshing: false,
     persPaused: false,
+    persSample: false,
     persWarning: false,
     persShowTokens: false,
     previewMs: 0,
@@ -61,7 +70,23 @@
     startupStatus: '正在定位本机位置与天气…',
   };
 
+  const brands=window.BenchIcons;
+  function installIcons(entries) {
+    if (!brands.update(entries)) return;
+    state.boot.agentIcons=entries;
+    state.boot.logoAgents=Object.keys(entries);
+    window.BenchCollaboration.setLogos(state.boot.logoAgents);
+    for(const id of ['scope-select','fp-cli-select','fp-id-cli-select','fp-desk-client']) {
+      const select=$(id);
+      if (select) window.BenchSelect.refresh(select);
+    }
+    if (state.page==='hub-clients') window.BenchHub.activate('hub-clients');
+    painted.clear();
+  }
   let dials = {};
+  let instrumentPreview = {}, windowPaused = false;
+  const pairedWeather = () => ['clear-day','cloudy','rainy','snowy'].includes(state.weather);
+  const motionHeld = () => state.reducedMotion || (pairedWeather() && windowPaused);
   let ws = null;
   let wsHasOpened = false;
   let wsBackoffMs = 1200;
@@ -170,12 +195,24 @@
     for (const [k, v] of Object.entries(map)) {
       if (v) r.setProperty(k, v);
     }
+    const instrument = window.BenchInstruments.resolve(state.boot.instruments, state.weather,
+      state.cloudVariant, design, instrumentPreview, state.rainIntensity, state.season);
+    document.documentElement.toggleAttribute('data-instruments', Boolean(instrument));
+    document.documentElement.toggleAttribute('data-card-rain', state.weather === 'rainy' || state.weather === 'snowy');
+    if (instrument) {
+      r.setProperty('--dial-air', instrument.style.canvas);
+      for (const mode of ['speed','context']) {
+        const {card} = instrument.style[mode];
+        r.setProperty('--dial-'+mode+'-surface', card.color);
+        r.setProperty('--dial-'+mode+'-line', card.border);
+      }
+    }
     for (const d of Object.values(dials)) {
       const fx={...theme.fx};
       for(const k of Object.keys(fx)) if(design[k]) fx[k]=design[k];
       fx.sunCore=design.sunlight||fx.sunCore;
       fx.beam=design.beam??.73;
-      d.setTheme({...theme,fx,arcWidth:design.width,gaugePrimary:design.arc||theme.gaugePrimary,
+      d.setTheme({...theme,fx,instrument,arcWidth:design.width,gaugePrimary:design.arc||theme.gaugePrimary,
         warning:design.warning||theme.warning}, state.weather);
     }
     const seasonMeta = (state.boot.seasons || []).find((x) => x.key === state.season);
@@ -188,6 +225,7 @@
     const weatherDot = $('topbar-weather-dot');
     if (themeChipText) themeChipText.textContent = `${seasonShort} · ${weatherShort}`;
     if (weatherDot) weatherDot.style.background = theme.sky;
+    window.BenchHub?.onThemeChange();
     postHost({ type: 'theme', bg: theme.bg, ink: theme.ink, border: theme.border, title });
   }
 
@@ -304,6 +342,7 @@
     if(key!=='collab')$('topbar-clock').textContent='更新于 '+(state.monitor.refreshClock||'—');
     document.body.dataset.activePage = key;
     paintIfChanged(key,immediate);
+    if (key.startsWith('hub-')) window.BenchHub?.activate(key);
 
     ensureAnimLoop();
     // Re-sync sliding pills on newly visible page after frame layout
@@ -328,6 +367,12 @@
     const str = String(nextText ?? '');
     if (el.textContent === str) return;
     el.textContent = str;
+    if (el.classList.contains('foot-value')) {
+      // Fit very large token counts in the real cell; preserve every digit.
+      const ems = str.replace(/,/g,'').length*.61 + (str.match(/,/g)||[]).length*.28;
+      el.style.setProperty('--stat-ems', Math.max(1,ems));
+      el.title=str;
+    }
     if (!keyboard && !state.reducedMotion && state.startupDone) {
       if (!el.classList.contains('value-swapped')) {
         el.classList.add('value-swapped');
@@ -349,7 +394,7 @@
     if (!railEl) return;
     railEl._onRailSelect = onClick;
     const prevKey = railEl.dataset.activeKey;
-    const sig = items.map((x) => `${x.key}:${x.label}:${x.count ?? ''}:${x.dot ?? ''}`).join('|');
+    const sig = (showDot?brands.revision+':':'')+items.map((x) => `${x.key}:${x.label}:${x.count ?? ''}:${x.dot ?? ''}`).join('|');
     if (railEl.dataset.sig !== sig) {
       railEl.dataset.sig = sig;
       const existingPill = railEl.querySelector(':scope > .t-tabs-pill');
@@ -363,6 +408,10 @@
         btn.setAttribute('role', 'tab');
         btn.dataset.key = it.key;
         btn.setAttribute('aria-selected', String(it.key === activeKey));
+        if (showDot) {
+          const mark=brands.image(it.key);
+          if (mark) btn.append(mark);
+        }
         if (showDot && it.dot) {
           const dot = document.createElement('span');
           dot.className = `status-dot ${it.dot}`;
@@ -579,11 +628,11 @@
     }
 
     const logo = $('session-logo');
-    if (logo.dataset.agent !== view.agent) {
-      logo.dataset.agent = view.agent;
-      const icon = (state.boot.logoAgents || []).includes(view.agent);
-      logo.innerHTML = icon ? `<img alt="" class="agent-logo" src="/api/agent-logo/${encodeURIComponent(view.agent)}.png">`
-        : `<div class="agent-logo-fallback">${escHtml((view.agent_name || '?')[0])}</div>`;
+    const logoKey=brands.revision+':'+view.agent;
+    if (logo.dataset.agent!==logoKey) {
+      logo.dataset.agent=logoKey;
+      const mark=brands.image(view.agent,'auto','agent-logo');
+      logo.replaceChildren(...(mark?[mark]:[]));
     }
     $('mon-agent-name').textContent = view.agent_name || view.agent_label || view.agent || 'Agent';
     $('mon-model-name').textContent = view.effort ? `${view.model || '—'} · ${view.effort}` : (view.model || '—');
@@ -612,9 +661,15 @@
 
     const spd = view.speed || {};
     const tok = view.tokens || {};
-    const spdAvail = Boolean(spd.available && spd.tps !== null && spd.tps !== undefined);
+    const spdAvail = Boolean(spd.available && spd.tps != null && Number.isFinite(Number(spd.tps)));
     const spdVal = spdAvail ? Number(spd.tps) : 0;
+    const sessionRate = spdAvail && spd.basis === 'session';
+    const seconds = spd.generating_seconds;
+    const elapsed = Number.isFinite(seconds) && seconds>=0 ? ' '+Math.floor(seconds)+'s' : '';
+    const speedStatus = !spdAvail ? (spd.generating ? '等待输出' : '暂无采样') :
+      sessionRate ? '会话估算' : spd.generating ? '生成中'+elapsed : '最近一次采样';
     dials.monSpeed.setData({
+      statusText:speedStatus,
       fraction: spdVal / 200,
       valueText: spdAvail ? spdVal.toFixed(1) : '—',
       unitText: 'token/s',
@@ -623,9 +678,10 @@
       warning: false,
     });
 
-    const ctxAvail = tok.context_ratio !== null && tok.context_ratio !== undefined;
+    const ctxAvail = tok.context_ratio != null && Number.isFinite(Number(tok.context_ratio));
     const ctxRatio = ctxAvail ? Number(tok.context_ratio) : 0;
     dials.monCtx.setData({
+      statusText:!ctxAvail ? '暂无采样' : ctxRatio>=.8 ? '高占用 · ≥80%' : '最近一次请求',
       fraction: ctxRatio,
       valueText: ctxAvail ? `${(ctxRatio * 100).toFixed(1)}%` : '—',
       unitText: '上下文占用',
@@ -634,7 +690,7 @@
       warning: ctxAvail && ctxRatio >= 0.8,
     });
 
-    const sessionRate = spdAvail && spd.basis === 'session';
+    $('speed-caption').textContent = sessionRate ? '会话平均 Token 速率' : '每秒生成的 Token 数';
     $('speed-heading').title = spd.source || '';
     $('speed-heading').textContent = sessionRate ? '会话吞吐' : '模型输出速度';
     $('mon-speed-peak').textContent = sessionRate ? '估算' : spdAvail && mon.speedPeak!=null ? '峰值 ' + mon.speedPeak : '';
@@ -642,8 +698,9 @@
     $('ctx-badge').textContent = ctxAvail ? (ctxRatio >= .8 ? '告警' : '实测') : '无数据';
     $('ctx-badge').className = 'soft-pill ' + (ctxRatio >= .8 ? 'warning' : 'subtle');
     $('gauge-speed').setAttribute('aria-label', spdAvail ? spdVal.toFixed(1)+' token/s' : '无速度采样');
+    $('gauge-speed').setAttribute('aria-description',speedStatus);
     $('gauge-context').dataset.warning=String(ctxAvail && ctxRatio>=.8);
-    $('gauge-context').setAttribute('aria-label', ctxAvail ? '占用 '+(ctxRatio*100).toFixed(1)+'%' : '无占用采样');
+    $('gauge-context').setAttribute('aria-label', ctxAvail ? '占用 '+(ctxRatio*100).toFixed(1)+'%'+(ctxRatio>=.8?'，高占用':'') : '无占用采样');
     setSwappedText($('mon-out-tokens'), fmtInt(tok.output_tokens ?? tok.output));
     setSwappedText($('mon-cache-tokens'), fmtInt(tok.cached ?? tok.cache_read_tokens ?? tok.cache_read));
     setSwappedText($('mon-ctx-used'), fmtInt(tok.last_input));
@@ -690,8 +747,9 @@
     const theme = currentTheme();
     if (!theme) return;
     if (state.page === 'monitor' && state.monitor?.view) {
-      window.BenchGauges.drawSparkline($('spark-speed'), state.monitor.speedSeries, theme.gaugePrimary);
-      window.BenchGauges.drawSparkline($('spark-ctx'), state.monitor.ctxSeries, theme.accent, { min: 0, max: 100, refLine: 80,warning:theme.warning });
+      const pair = dials.monSpeed.theme?.instrument?.style;
+      window.BenchGauges.drawSparkline($('spark-speed'), state.monitor.speedSeries, pair?.speed.progress.color || theme.gaugePrimary);
+      window.BenchGauges.drawSparkline($('spark-ctx'), state.monitor.ctxSeries, pair?.context.progress.color || theme.accent, { min: 0, max: 100, refLine: 80,warning:theme.warning });
     }
     if (state.page === 'agent' && state.agentMonitor?.overview && !$('agent-overview').classList.contains('hidden')) {
       const ov = state.agentMonitor.overview;
@@ -881,7 +939,7 @@
       return `
         <tr tabindex="0" aria-haspopup="dialog" data-key="${escHtml(r.key)}" data-status="${escHtml(r.status_group || 'other')}" data-selected="${String(r.key === state.selectedTaskKey)}">
           <td><strong>${escHtml(r.title || '未命名')}</strong><span class="task-id" title="${escHtml(r.id)}">${escHtml(idShort)}</span></td>
-          <td>${escHtml(r.agent_label || '—')}</td>
+          <td><span class="brand-name">${brands.html(r.agent,am.scope.startsWith('desktop:')?'auto':'cli')}${escHtml(r.agent_label || '—')}</span></td>
           <td class="center"><span class="soft-pill ${pillTone}">${escHtml(r.status_text || '—')}</span></td>
           <td class="right num">${escHtml(first)}</td>
           <td class="right num">${escHtml(tps)}</td>
@@ -1020,6 +1078,7 @@
     const target = state.page === 'agent' ? row || $('agent-search-input') : drawerOrigin;
     target?.focus({preventScroll:true});
     state.drawerOpen = false;
+    lastFrameMs=performance.now();
     ensureAnimLoop();
     $('drawer-overlay').dataset.state = 'closed';
     $('task-drawer').dataset.state = 'closed';
@@ -1031,7 +1090,9 @@
     painted.set('models',m);
     if (!m) return;
     $('models-summary-note').textContent = m.inflight && (m.cards || []).some(c => !c.hasSnapshot) ? '正在读取模型配置…' : (m.summary || '');
-    const counts = m.counts || {};
+    const counts = {...m.counts};
+    counts.cli = m.cards.filter(c=>brands.resolve(c.agent)?.cli).length;
+    counts.desktop = m.cards.filter(c=>brands.resolve(c.agent)?.desktop).length;
     const opts = [
       { key: 'all', label: '全部', count: counts.all ?? 0 },
       { key: 'running', label: '运行中', count: counts.running ?? 0 },
@@ -1049,8 +1110,8 @@
       if (query && ![c.name,c.agent,c.activeModel,c.provider,c.protocol].join(' ').toLowerCase().includes(query)) return false;
       if (state.modelsFilter === 'running') return c.runtimeActive;
       if (state.modelsFilter === 'stopped') return !c.runtimeActive;
-      if (state.modelsFilter === 'cli') return c.kind.toLowerCase().includes('cli');
-      if (state.modelsFilter === 'desktop') return c.kind.toLowerCase().includes('desktop');
+      if (state.modelsFilter === 'cli') return brands.resolve(c.agent)?.cli;
+      if (state.modelsFilter === 'desktop') return brands.resolve(c.agent)?.desktop;
       return true;
     });
 
@@ -1074,25 +1135,26 @@
           : c.modelSource === 'live'
             ? '<span class="soft-pill success">实时模型</span>'
             : '<span class="soft-pill">默认模型</span>';
-      const instPill = !c.hasSnapshot ? (c.loading ? '' : '<span class="soft-pill warning">尚未读取</span>') : c.installed
-        ? '<span class="soft-pill success">已安装</span>'
-        : '<span class="soft-pill error">未找到 CLI</span>';
+      const client=brands.resolve(c.agent);
+      const instPill=client?'':'<span class="soft-pill">未安装</span>';
       const isLive = c.modelSource === 'live';
-      const fallbackLetter = escHtml((c.name || '?').slice(0, 1).toUpperCase());
-      const logoHtml = c.hasLogo && state.boot.logoAgents.includes(c.agent)
-        ? `<img class="agent-logo" src="/api/agent-logo/${encodeURIComponent(c.agent)}.png" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'" />
-           <div class="agent-logo-fallback" style="display:none">${fallbackLetter}</div>`
-        : `<div class="agent-logo-fallback">${fallbackLetter}</div>`;
+      const side=state.modelsFilter==='cli'?'cli':state.modelsFilter==='desktop'?'desktop':'auto';
+      const logoHtml=brands.html(c.agent,side,'agent-logo');
+      const both=client?.desktop && client.cli;
+      const second=both && client.distinct && side==='auto' ? brands.html(c.agent,'cli') : '';
+      const channels=!client?'未检测到客户端':both?'桌面端 + '+second+' CLI':client.cli?'CLI':'桌面端';
+      const activeSelected = state.selectedAgent || (state.monitor?.source && state.monitor.source !== 'auto' ? state.monitor.source : null);
+      const isSelected = activeSelected === c.agent;
       return `
-        <div class="card agent-card" data-active="${String(c.runtimeActive)}">
+        <div class="card agent-card" data-agent="${escHtml(c.agent)}" data-active="${String(c.runtimeActive)}" data-runtime-state="${escHtml(c.runtimeState || 'stopped')}" data-selected="${String(isSelected)}" tabindex="0">
           <div class="agent-card-top">
             ${logoHtml}
             <div>
               <div class="card-title">${escHtml(c.name)}</div>
-              <div class="muted-tiny">${escHtml(c.kind)} · 版本 ${escHtml(c.cliVersion)}</div>
+              <div class="muted-tiny brand-subtitle">${channels} · 版本 ${escHtml(c.cliVersion)}</div>
             </div>
           </div>
-          <div class="agent-card-pills">${rtPill}${c.loading?srcPill:''}${!c.installed?instPill:''}</div>
+          <div class="agent-card-pills">${rtPill}${c.loading?srcPill:''}${instPill}</div>
           <div class="agent-kv-table">
             ${!isLive&&!c.defaultModel?'<span class="muted-label">暂无模型信息</span>':`
             <div class="agent-kv-row"><span class="agent-kv-k">${isLive ? '运行模型' : '默认模型'}</span><span class="agent-kv-v ${isLive ? 'live' : ''}">${escHtml(c.activeModel)}</span></div>
@@ -1118,7 +1180,19 @@
       Object.keys(focusKey).some(k => btn.dataset[k] === focusKey[k]))?.focus({preventScroll:true});
   }
 
+  function selectAgentCard(agent) {
+    if (!agent || state.selectedAgent === agent) return;
+    state.selectedAgent = agent;
+    const grid = $('models-card-grid');
+    if (!grid) return;
+    for (const el of grid.querySelectorAll('.agent-card')) {
+      el.dataset.selected = String(el.dataset.agent === agent);
+    }
+  }
+
   async function modelAction(event) {
+    const card = event.target.closest('.agent-card');
+    if (card?.dataset.agent) selectAgentCard(card.dataset.agent);
     const btn = event.target.closest('button');
     if (!btn) return;
     const {monitorAgent,refreshAgent,openAgent} = btn.dataset;
@@ -1142,11 +1216,29 @@
     $('pers-active-title').textContent = `${sMeta ? sMeta.name : state.season} / ${wMeta ? wMeta.title : state.weather}`;
 
 
+    const isSnow = state.weather === 'snowy';
+    $('rain-intensity').classList.toggle('hidden', state.weather !== 'rainy' && !isSnow);
+    $('rain-intensity').setAttribute('aria-label', isSnow ? '降雪强度' : '降水强度');
+    const precipTitle = $('rain-intensity').querySelector('.cloud-layout-title');
+    if (precipTitle) precipTitle.textContent = isSnow ? '降雪强度' : '降水强度';
+    const precipNames = isSnow ? {light:'小雪',moderate:'中雪',heavy:'大雪'} : {light:'小雨',moderate:'中雨',heavy:'大雨'};
+    for (const button of $('rain-intensity').querySelectorAll('[data-rain]')) {
+      button.textContent = precipNames[button.dataset.rain] || button.textContent;
+      button.setAttribute('aria-pressed', String(button.dataset.rain === state.rainIntensity));
+    }
+    $('cloud-layout').classList.toggle('hidden', state.weather !== 'cloudy');
+    for (const button of $('cloud-layout').querySelectorAll('[data-cloud]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.cloud === state.cloudVariant));
+    }
+    $('btn-pers-sample').classList.toggle('hidden', !pairedWeather() || state.reducedMotion);
+    $('btn-pers-sample').classList.toggle('active', state.persSample);
+    $('btn-pers-sample').setAttribute('aria-pressed',String(state.persSample));
     $('btn-pers-pause').classList.toggle('active', state.persPaused);
     $('btn-pers-warn').classList.toggle('active', state.persWarning);
     $('btn-pers-tokens').classList.toggle('active', state.persShowTokens);
 
-    const modeNote = state.persWarning ? '告警预览' : state.persPaused ? '已暂停' : state.reducedMotion ? '静态预览' : '3s 循环';
+    const modeNote = state.persWarning ? '告警预览' : state.persPaused ? '已暂停' :
+      state.reducedMotion ? '静态预览' : pairedWeather() ? (state.persSample ? '固定读数' : '读数 3s 循环') : '3s 循环';
     $('pers-mode-note-1').textContent = modeNote;
     $('pers-mode-note-2').textContent = modeNote;
 
@@ -1154,10 +1246,23 @@
     drawer.classList.toggle('hidden', !state.persShowTokens);
     if (state.persShowTokens) {
       const th = currentTheme();
+      const dialColors = dials.persSpeed.theme?.instrument?.style.speed;
       const swatches = [
         ['画布', th.bg], ['面板', th.surface], ['侧栏', th.sidebar],
         ['边框', th.border], ['强调', th.accent], ['主色', th.primaryStrong],
       ];
+      if (dialColors) swatches.push(['仪表',dialColors.card.color],['底轨',dialColors.track.color],['进度',dialColors.progress.color]);
+      if (state.weather==='rainy' && dialColors) {
+        for (const [label,k] of [['雨丝','streak'],['水膜','film'],['滑珠','bead'],['高光','glint'],['水花','splash'],['滴落','drip']])
+          swatches.push([label,dialColors[k].color]);
+        swatches.push(['告警',dials.persCtx.theme.instrument.style.context.alert.color]);
+      }
+      if (state.weather==='snowy' && dialColors) {
+        for (const [label,k] of [['雪粒','flake'],['冰晶','crystal'],['积雪','drift'],['雪影','shade'],['星芒','sparkle'],['高光','glint']])
+          swatches.push([label,dialColors[k].color]);
+        swatches.push(['告警',dials.persCtx.theme.instrument.style.context.alert.color]);
+      }
+      while (drawer.childElementCount > swatches.length) drawer.lastChild.remove();
       swatches.forEach(([label,hex],index)=>{
         if(!drawer.children[index]){
           const el=document.createElement('span');
@@ -1204,7 +1309,7 @@
       card.addEventListener('click', () => applyManualTheme(card.dataset.season, state.weather));
     });
 
-    // 6 Weathers
+    // Weather cards
     $('pers-weathers-grid').innerHTML = state.boot.weathers.map((w) => `
       <button class="card theme-card" type="button" data-weather="${escHtml(w.key)}" data-selected="${String(w.key === state.weather)}">
         <div class="theme-card-head">
@@ -1218,9 +1323,32 @@
     $('pers-weathers-grid').querySelectorAll('[data-weather]').forEach((card) => {
       card.addEventListener('click', () => applyManualTheme(state.season, card.dataset.weather));
     });
+
+    // Fingerprint 5D visualization preference cards
+    const fpVizGrid = $('pers-fp-viz-grid');
+    if (fpVizGrid) {
+      const fpVizOptions = [
+        { key: 'radar', title: '五维雷达图 · 轮廓总览', desc: '高清超采样重绘，直观查看五维形态' },
+        { key: 'bars', title: '特征条形图 · 极简清晰', desc: '水平像素对齐，100% 缩放零锯齿' },
+      ];
+      const curFpViz = getFpVizMode();
+      fpVizGrid.innerHTML = fpVizOptions.map((opt) => `
+        <button class="card theme-card" type="button" data-fp-viz="${escHtml(opt.key)}" data-selected="${String(opt.key === curFpViz)}">
+          <div class="theme-card-head">
+            <span class="card-title">${escHtml(opt.title)}</span>
+            <span class="chosen" aria-hidden="true">✓</span>
+          </div>
+          <div class="theme-card-sub">${escHtml(opt.desc)}</div>
+        </button>
+      `).join('');
+      fpVizGrid.querySelectorAll('[data-fp-viz]').forEach((card) => {
+        card.addEventListener('click', () => setFpVizMode(card.dataset.fpViz));
+      });
     }
+    }
+    const curFpVizMode = getFpVizMode();
     for(const card of document.querySelectorAll('.theme-card')){
-      const chosen=card.dataset.season===state.season||card.dataset.weather===state.weather;
+      const chosen=card.dataset.season===state.season||card.dataset.weather===state.weather||card.dataset.fpViz===curFpVizMode;
       card.dataset.selected=String(chosen);
       card.setAttribute('aria-pressed',String(chosen));
       if(card.dataset.season){
@@ -1232,11 +1360,31 @@
     }
   }
 
+  const FP_VIZ_STORAGE_KEY = 'ab_fp_viz_mode';
+  function getFpVizMode() {
+    try {
+      return localStorage.getItem(FP_VIZ_STORAGE_KEY) === 'bars' ? 'bars' : 'radar';
+    } catch (_) {
+      return 'radar';
+    }
+  }
+  function setFpVizMode(mode) {
+    const next = mode === 'bars' ? 'bars' : 'radar';
+    try { localStorage.setItem(FP_VIZ_STORAGE_KEY, next); } catch (_) {}
+    document.querySelectorAll('#pers-fp-viz-grid [data-fp-viz]').forEach((card) => {
+      const chosen = card.dataset.fpViz === next;
+      card.dataset.selected = String(chosen);
+      card.setAttribute('aria-pressed', String(chosen));
+    });
+    window.dispatchEvent(new CustomEvent('ab:fp-viz-mode', { detail: { mode: next } }));
+  }
+
   let geoRevision=0,themeSave=Promise.resolve();
   async function applyManualTheme(season, weather) {
     geoRevision++;
     state.autoWeather = state.geoSyncing = false;
     transitionTheme(season, weather, { animate: true });
+    window.dispatchEvent(new CustomEvent('ab:theme-changed'));
     try {
       const rev=themeRevision;
       const data=await (themeSave=themeSave.catch(()=>{}).then(()=>fetchJson('/api/theme', {
@@ -1304,8 +1452,14 @@
     if (suspended() || !state.boot) return false;
     if (!state.startupDone) return true;
     if (state.drawerOpen) return false;
-    if (state.page === 'personalize') return previewVisible && (frameDirty || (!state.reducedMotion && !state.persPaused));
-    if (state.page === 'monitor' && state.monitor?.view && monitorVisible) return frameDirty || !state.reducedMotion;
+    if (state.page === 'personalize') return previewVisible && (frameDirty || (!motionHeld() && !state.persPaused));
+    if (state.page === 'monitor' && state.monitor?.view && monitorVisible) {
+      if (frameDirty) return true;
+      if (motionHeld()) return false;
+      if (!pairedWeather() || state.weather==='rainy' || state.weather==='snowy') return true;
+      return [dials.monSpeed,dials.monCtx].some(d=>d.available &&
+        (state.weather==='clear-day' || d.target>0 || d.velocity!==0));
+    }
     return false;
   }
 
@@ -1325,9 +1479,13 @@
       return;
     }
     requestAnimationFrame(animationLoop);
-    // Keep pointer movement responsive; steady weather needs only ~30 redraws/s.
-    const settled = state.weather!=='thunderstorm' && state.page === 'monitor' && dials.monSpeed.velocity === 0 && dials.monCtx.velocity === 0;
-    if (state.startupDone && !frameDirty && nowMs - lastFrameMs < (settled ? 32 : 15)) return;
+    // A fixed reading needs only 12 Hz for the original 20 s sunlight.
+    // Cloud drift and moving pointers use the full refresh budget.
+    const settled = state.page === 'monitor' &&
+      dials.monSpeed.velocity === 0 && dials.monCtx.velocity === 0;
+    const fps = ['cloudy','rainy','snowy'].includes(state.weather) ? (dials.monSpeed.theme?.instrument?.style.fps || 60) :
+      settled ? (state.weather==='clear-day' ? 12 : 30) : 60;
+    if (state.startupDone && !frameDirty && nowMs-lastFrameMs < 1000/fps-2) return;
     frameDirty = false;
     const dt = Math.min(0.1, Math.max(0, (nowMs - lastFrameMs) / 1000));
     lastFrameMs = nowMs;
@@ -1339,29 +1497,37 @@
 
     // Update Personalize 3s preview loop
     if (state.page === 'personalize') {
+      const sample = pairedWeather() && (state.persSample || state.reducedMotion) && !state.persWarning;
       let frac = state.persPausedFrac;
       if (state.persWarning) {
         frac = 0.88;
+      } else if (sample) {
+        frac = .406;
+      } else if (pairedWeather() && windowPaused && !state.reducedMotion && !state.persPaused) {
+        frac = dials.persSpeed.target;
       } else if (!state.persPaused && !state.reducedMotion) {
         state.previewMs=(state.previewMs+dt*1000)%3000;
         const u=state.previewMs/3000;
         frac = u <= 0.04 ? 0 : u >= 0.88 ? 1 : (u - 0.04) / 0.84;
       }
       dials.persSpeed.setData({
+        statusText:'模拟输出',
         fraction: frac,
         valueText: (frac * 200).toFixed(1),active:true,
         unitText: 'token/s',
         available: true,
         warning: false,
       });
+      const occupancy = sample ? .184 : frac;
       dials.persCtx.setData({
-        fraction: frac,
-        valueText: `${(frac * 100).toFixed(1)}%`,
+        statusText:occupancy>=.8?'高占用 · ≥80%':'模拟请求',
+        fraction: occupancy,
+        valueText: (occupancy * 100).toFixed(1)+'%',
         unitText: '上下文占用',
         available: true,
-        warning: frac >= 0.8,
+        warning: occupancy >= 0.8,
       });
-      const still = state.reducedMotion || state.persPaused;
+      const still = motionHeld() || state.persPaused;
       dials.persSpeed.step(dt, still,true);
       dials.persCtx.step(dt, still,true);
       dials.persSpeed.draw(nowSec, still);
@@ -1370,8 +1536,8 @@
 
     // Keep Monitor gauges animated only when live content is visible
     if (state.page === 'monitor' && state.monitor && state.monitor.view) {
-      dials.monSpeed.step(dt, state.reducedMotion);
-      dials.monCtx.step(dt, state.reducedMotion);
+      dials.monSpeed.step(dt, motionHeld());
+      dials.monCtx.step(dt, motionHeld());
       dials.monSpeed.draw(nowSec, state.reducedMotion);
       dials.monCtx.draw(nowSec, state.reducedMotion);
     }
@@ -1388,6 +1554,7 @@
     if(!state.hasSnapshot)return;
     if(msg.seq!=null && msg.seq<(state.lastSeq||0))return;
     if(msg.seq!=null)state.lastSeq=msg.seq;
+    installIcons(msg.models?.agentIcons || msg.agentIcons);
     if (msg.monitor && Object.hasOwn(msg.monitor,'view') && !msg.monitor.scanning && !msg.monitor.error && Array.isArray(msg.monitor.sources) && msg.monitor.source === state.monitor.source &&
         msg.monitor.selectedSessionId === state.monitor.selectedSessionId) {
       state.monitor = msg.monitor;
@@ -1447,6 +1614,8 @@
           if (msg.toast) showToast(msg.toast);
         } else if (msg.type === 'fingerprint_progress' && msg.progress) {
           window.BenchFingerprint?.updateProgress(msg.progress);
+        } else if (msg.type === 'hub_catalog' && msg.hub) {
+          window.BenchHub?.onPush(msg.hub);
         } else if (msg.type === 'geo_weather') {
           if(!state.autoWeather||!msg.autoWeather)return;
           state.geoSyncing = Boolean(msg.syncing);
@@ -1488,6 +1657,10 @@
     if (state.boot.isCapture && ['warning','missing','zero','normal','degraded'].includes(target)) {
       state.monitor = await fetchJson('/api/demo/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state:target})});
       selectPage('monitor',{immediate:true});
+    } else if (state.boot.isCapture && /^cloud-[abc]$/.test(target)) {
+      state.cloudVariant=target.slice(-1);
+      transitionTheme('spring','cloudy',{animate:false});
+      selectPage('monitor',{immediate:true});
     } else if(state.boot.isCapture && target.startsWith('weather-')){
       transitionTheme('spring',target.slice(8),{animate:false});
       selectPage('monitor',{immediate:true});
@@ -1526,6 +1699,14 @@
     } else if (target.startsWith('fingerprint')) {
       selectPage('fingerprint', { immediate: true });
       await window.BenchFingerprint?.capture(target);
+    } else if (target.startsWith('hub-')) {
+      const route = target === 'hub-file-drawer' ? 'hub-home'
+        : target.startsWith('hub-storage') ? 'hub-storage' : target;
+      selectPage(route, { immediate: true });
+      await window.BenchHub?.capture(target);
+    } else if (state.boot.isCapture && target === 'personalize-sample') {
+      selectPage('personalize',{immediate:true});
+      if (!state.persSample) $('btn-pers-sample').click();
     } else if (target === 'personalize-pause') {
       selectPage('personalize',{immediate:true});
       if (!state.persPaused) $('btn-pers-pause').click();
@@ -1542,9 +1723,14 @@
     const winMin = $('btn-win-min');
     const winMax = $('btn-win-max');
     const winClose = $('btn-win-close');
-    if (winMin) winMin.addEventListener('click', () => postHost({ type: 'window-action', action: 'minimize' }));
-    if (winMax) winMax.addEventListener('click', () => postHost({ type: 'window-action', action: 'toggle-maximize' }));
-    if (winClose) winClose.addEventListener('click', () => postHost({ type: 'window-action', action: 'close' }));
+    [winMin, winMax, winClose].forEach((btn) => {
+      if (!btn) return;
+      // Keep native pointer focus; only keyboard modality paints the ring.
+      btn.addEventListener('pointerdown', () => cancelPressWave());
+    });
+    if (winMin) winMin.addEventListener('click', () => { postHost({ type: 'window-action', action: 'minimize' }); });
+    if (winMax) winMax.addEventListener('click', () => { postHost({ type: 'window-action', action: 'toggle-maximize' }); });
+    if (winClose) winClose.addEventListener('click', () => { postHost({ type: 'window-action', action: 'close' }); });
 
     const themeChip = $('topbar-theme-chip');
     if (themeChip) themeChip.addEventListener('click', () => selectPage('personalize'));
@@ -1612,12 +1798,22 @@
     try {
       const values = await fetchJson('/api/focus/design', {method:'POST',headers:{'x-bench-design':'1'},body:file});
       const root = document.documentElement.style;
+      if (values.instruments) {
+        instrumentPreview={...instrumentPreview,...values.instruments};
+        applyThemeVars(currentTheme());
+        renderSparklines();
+        renderPersonalize();
+        ensureAnimLoop();
+        const names=Object.keys(values.instruments).map(k=>k==='snowy'?'雪天':k==='rainy'?'雨天':k==='cloudy'?'多云':'晴天').join('、');
+        showToast('已载入'+names+'仪表样式 · 仅当前窗口');
+        return;
+      }
       const prefix = values.controls ? '--ui-' : '--focus-';
       const styles = values.controls || values;
       for (const key of Array.from(root)) if (key.startsWith(prefix)) root.removeProperty(key);
       for (const [key,value] of Object.entries(styles)) root.setProperty(prefix+key,value);
       if (!values.controls) {
-        design=values; applyThemeVars(currentTheme());ensureAnimLoop();
+        design=values; instrumentPreview={}; applyThemeVars(currentTheme());renderSparklines();ensureAnimLoop();
       }
       showToast('已预览 '+Object.keys(styles).length+' 项设计更改 · 仅当前窗口');
     } catch (_) { showToast('请使用本版监控台的标准 Penpot 导出文件'); }
@@ -1629,6 +1825,7 @@
     window.BenchCollaboration.activate(!pause&&state.page==='collab');
     if(ws?.readyState===WebSocket.OPEN)ws.send(pause?'paused':'visible');
     if(pause||!state.boot)return;
+    lastFrameMs=performance.now();
     if(reconnectPending) connectWs();
     paintIfChanged(state.page);
     ensureAnimLoop();
@@ -1667,10 +1864,32 @@
     };
     window.addEventListener('pointerdown',e=>{ inputMode(false); paintPress(e); },true);
     window.addEventListener('pointercancel',cancelPressWave,true);
-    window.addEventListener('blur',cancelPressWave);
+    window.addEventListener('blur',()=>{
+      cancelPressWave();
+      inputMode(false);
+      if (document.activeElement?.closest?.('.window-controls')) document.activeElement.blur();
+      windowPaused=true;
+      if (pairedWeather()) ensureAnimLoop();
+    });
+    window.addEventListener('focus',()=>{
+      windowPaused=false;
+      if (state.boot?.useLiveHost) {
+        const revision=brands.revision;
+        fetchJson('/api/agent-icons').then(entries=>{
+          if (revision!==brands.revision) return;
+          installIcons(entries);
+          if (revision!==brands.revision) {
+            paintIfChanged(state.page,true);
+            renderSparklines();
+          }
+        }).catch(()=>{}); // A failed rescan must not erase the previous good snapshot.
+      }
+      if (pairedWeather()) {lastFrameMs=performance.now();ensureAnimLoop();}
+    });
     window.addEventListener('keydown',e=>{
       cancelPressWave();
-      inputMode(true);
+      const isNavKey = !e.ctrlKey && !e.altKey && !e.metaKey && !['Control','Shift','Alt','Meta'].includes(e.key);
+      if (isNavKey) inputMode(true);
       if(!e.key.startsWith('Arrow')||!e.target.matches('.nav-item,.rail-tab,.theme-card'))return;
       const group=[...e.target.parentElement.querySelectorAll('button:enabled')];
       const delta=['ArrowRight','ArrowDown'].includes(e.key)?1:-1;
@@ -1689,12 +1908,12 @@
       if (!hidden) renderSparklines();
     };
     $('startup-retry').onclick = () => location.reload();
-    $('btn-open-data').title = '打开数据目录';
-    $('btn-open-data').setAttribute('aria-label','打开数据目录');
     $('btn-installer').title = '下载 Windows 安装包';
     $('btn-installer').setAttribute('aria-label','下载 Windows 安装包');
     $('btn-desktop-shortcut').title = '在当前用户桌面创建快捷方式';
     $('btn-desktop-shortcut').setAttribute('aria-label','创建桌面快捷方式');
+    $('btn-open-data').title = '打开数据目录';
+    $('btn-open-data').setAttribute('aria-label','打开数据目录');
     $('scope-select').onchange = event => changeScope({scope:event.target.value});
     $('session-select').onchange = event => selectSession(event.target.value);
     $('session-detail').onclick = () => openTaskDrawer('session:'+state.monitor.view.agent_id);
@@ -1735,6 +1954,32 @@
       previewVisible=entry.isIntersecting;ensureAnimLoop();
     }).observe(document.querySelector('.hero-stage-right'));
     $('focus-file').onchange = previewDesign;
+    $('rain-intensity').addEventListener('click', async e => {
+      const rainIntensity=e.target.closest('[data-rain]')?.dataset.rain;
+      if (!rainIntensity || rainIntensity === state.rainIntensity) return;
+      state.rainIntensity=rainIntensity;
+      applyThemeVars(currentTheme());
+      renderPersonalize();
+      ensureAnimLoop();
+      try {
+        await (themeSave=themeSave.catch(()=>{}).then(()=>fetchJson('/api/theme', {
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rainIntensity})
+        })));
+      } catch (_) { showToast('降水强度仅在当前窗口生效'); }
+    });
+    $('cloud-layout').addEventListener('click', async e => {
+      const variant=e.target.closest('[data-cloud]')?.dataset.cloud;
+      if (!variant || variant === state.cloudVariant) return;
+      state.cloudVariant=variant;
+      applyThemeVars(currentTheme());
+      renderPersonalize();
+      ensureAnimLoop();
+      try {
+        await (themeSave=themeSave.catch(()=>{}).then(()=>fetchJson('/api/theme', {
+          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cloudVariant:variant})
+        })));
+      } catch (_) { showToast('云朵排列仅在当前窗口生效'); }
+    });
     bindWindowChrome();
     window.BenchCollaboration.bind(showToast);
     const motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -1757,6 +2002,9 @@
         if(state.page==='collab') {
           await window.BenchCollaboration.refresh();
           setRefreshingUi(false);
+        }else if(state.page.startsWith('hub-')) {
+          window.BenchHub?.refresh();
+          setRefreshingUi(false);
         }else{
           if(!ws||ws.readyState!==WebSocket.OPEN)throw Error();
           if(state.page==='models')$('btn-models-refresh').click();
@@ -1764,19 +2012,13 @@
         }
       }catch(_){setRefreshingUi(false);showToast('刷新失败');}
     };
-    $('btn-open-data').addEventListener('click', async () => {
-      try {
-        const data = await fetchJson('/api/action/open-data', { method: 'POST' });
-        if (!data.ok && data.error) showToast(data.error);
-      } catch (_) {
-        showToast('打开数据目录失败');
-      }
-    });
-    $('btn-installer').addEventListener('click', async () => {
+    $('btn-hub-connect')?.addEventListener('click', () => selectPage('hub-connect'));
+    $('btn-installer')?.addEventListener('click', async () => {
       const fallback = $('installer-fallback-link');
       const hideFallback = () => {
         if (!fallback) return;
         fallback.classList.add('hidden');
+        fallback.removeAttribute('href');
         fallback.dataset.ready = 'false';
       };
       const showFallback = (href, text) => {
@@ -1821,13 +2063,21 @@
         showToast('获取安装包信息失败，请重试或点击手动下载');
       }
     });
-    $('btn-desktop-shortcut').addEventListener('click', async () => {
+    $('btn-desktop-shortcut')?.addEventListener('click', async () => {
       try {
         const data = await fetchJson('/api/installer/shortcut', { method: 'POST' });
         if (data.ok) showToast('已创建桌面快捷方式');
         else showToast(data.error || '创建桌面快捷方式失败');
       } catch (_) {
         showToast('创建桌面快捷方式失败');
+      }
+    });
+    $('btn-open-data').addEventListener('click', async () => {
+      try {
+        const data = await fetchJson('/api/action/open-data', { method: 'POST' });
+        if (!data.ok && data.error) showToast(data.error);
+      } catch (_) {
+        showToast('打开数据目录失败');
       }
     });
     $('btn-models-refresh').addEventListener('click', () => {
@@ -1907,8 +2157,15 @@
       ensureAnimLoop();
       renderPersonalize();
     });
+    $('btn-pers-sample').addEventListener('click', () => {
+      state.persSample = !state.persSample;
+      state.persWarning = false;
+      ensureAnimLoop();
+      renderPersonalize();
+    });
     $('btn-pers-warn').addEventListener('click', () => {
       state.persWarning = !state.persWarning;
+      state.persSample = false;
       if (!state.persWarning && !state.persPaused) state.previewMs=0;
       ensureAnimLoop();
       renderPersonalize();
@@ -1962,7 +2219,13 @@
     // Keyboard shortcuts (Esc closes drawer; demo fixtures gated to demo mode; ignored while typing)
     window.addEventListener('keydown', async (e) => {
       if (e.key === 'Escape') {
+        if (window.BenchHub?.isModalOpen()) { window.BenchHub.closeModal(); return; }
         if (state.drawerOpen) closeTaskDrawer();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && state.page.startsWith('hub-')) {
+        e.preventDefault();
+        window.BenchHub?.focusSearch();
         return;
       }
       if (e.isComposing || e.defaultPrevented || !state.boot) return;
@@ -1987,6 +2250,11 @@
           e.preventDefault();
           const map = { agent: 'agent-search-input', models: 'model-search', fingerprint: 'fp-search-input' };
           $(map[state.page])?.select();
+          return;
+        }
+        if (!e.shiftKey && (!state.boot.useLiveHost || ['monitor','personalize'].includes(state.page)) && ['F8','F9'].includes(e.key)) {
+          e.preventDefault();
+          if (!e.repeat) applyManualTheme(state.season, e.key==='F8'?'cloudy':'clear-day');
           return;
         }
         if (e.key === 'F4' && state.page !== 'collab') {
@@ -2017,12 +2285,8 @@
           state.monitor=next;
           if(state.page==='monitor')renderMonitor();else selectPage('monitor');
         } catch (_) {}
-      } else if (e.key === 'F8') { e.preventDefault(); applyManualTheme(state.season, 'cloudy'); }
-      else if (e.key === 'F9') { e.preventDefault(); applyManualTheme(state.season, 'clear-day'); }
-      else if (e.key === 'F10') { e.preventDefault(); applyManualTheme(state.season, 'rainy'); }
-      else if (e.key === 'F11') { e.preventDefault(); applyManualTheme(state.season, 'foggy'); }
+      } else if (e.key === 'F10') { e.preventDefault(); applyManualTheme(state.season, 'rainy'); }
       else if (e.key === 'F12' && e.shiftKey) { e.preventDefault(); applyManualTheme(state.season, 'snowy'); }
-      else if (e.key === 'F12') { e.preventDefault(); applyManualTheme(state.season, 'thunderstorm'); }
     });
   }
 
@@ -2073,9 +2337,11 @@
     state.boot = boot;
     state.hasSnapshot=true;
     state.startupStart=performance.now();
-    window.BenchCollaboration.setLogos(boot.logoAgents);
+    installIcons(boot.agentIcons);
     state.season = boot.season;
     state.weather = boot.weather;
+    state.rainIntensity = boot.rainIntensity || 'moderate';
+    state.cloudVariant = boot.cloudVariant || 'c';
     state.autoWeather = boot.autoWeather;
     state.geoSyncing = boot.geoSyncing;
     state.geoSnapshot = boot.geoSnapshot;
@@ -2086,6 +2352,13 @@
     state.fingerprint = boot.fingerprint;
     window.BenchFingerprint?.bind({ onToast: showToast });
     window.BenchFingerprint?.render(state.fingerprint);
+    window.BenchHub?.init(boot.hub, {
+      onNavigate: (pg) => selectPage(pg),
+      onToast: showToast,
+      openDrawer: openCustomDrawer,
+      closeDrawer: closeTaskDrawer,
+      openBenchDataDir: () => $('btn-open-data')?.click(),
+    });
 
     applyThemeVars(currentTheme());
     renderPersonalize();

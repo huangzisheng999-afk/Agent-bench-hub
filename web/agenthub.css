@@ -1,0 +1,831 @@
+/* AgentHub Workspace · Native Agent Bench Moss & Stone Four-Season UI */
+
+/* Grouped Sidebar Layout (fits both Bench Observatory and AgentHub Workbench cleanly) */
+.sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  gap: 2px;
+  padding-bottom: 6px;
+}
+
+.sidebar-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.sidebar-spacer {
+  flex: 0 0 6px;
+}
+
+.nav-group-label {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--faint);
+  padding: 10px 10px 4px 14px;
+  line-height: 1.2;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.nav-group-label:first-of-type {
+  padding-top: 2px;
+}
+
+.sidebar .nav-item {
+  height: 35px;
+  padding: 0 11px 0 16px;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.sidebar-sliding-pill {
+  height: 35px;
+}
+
+.sidebar-sliding-pill::before {
+  top: 8px;
+  bottom: 8px;
+}
+
+.sidebar-footer-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-btn.subtle {
+  background: transparent;
+  border-color: var(--divider);
+  color: var(--muted);
+  height: 28px;
+  font-size: 13px;
+}
+
+.sidebar-btn.subtle:hover {
+  background: var(--nav-hover);
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+/* Shared AgentHub Page Stack */
+[data-page^="hub-"] {
+  transform: none;
+}
+
+.hub-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 20px;
+  min-width: 0;
+}
+
+/* Connection / Warning Banner */
+.hub-alert-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-radius: var(--focus-radius, 14px);
+  background: var(--warning-wash);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+  color: var(--warning);
+  font-size: 13px;
+}
+
+/* 4-Column KPI Grid (unified with Bench Fingerprint KPI cards) */
+.hub-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.hub-kpi-card {
+  position: relative;
+  background: var(--focus-model, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--focus-radius, 14px);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  color: inherit;
+  min-width: 0;
+}
+
+button.hub-kpi-card {
+  cursor: pointer;
+}
+
+button.hub-kpi-card:hover {
+  background: var(--nav-hover);
+  border-color: var(--border-strong);
+}
+
+.hub-kpi-card[data-accent="true"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.hub-kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hub-kpi-label {
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.hub-kpi-arrow {
+  font-size: 13px;
+  color: var(--faint);
+}
+
+.hub-kpi-val {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.35px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.hub-kpi-val[data-tone="accent"] { color: var(--accent-text); }
+.hub-kpi-val[data-tone="warn"] { color: var(--warning); }
+.hub-kpi-val[data-tone="ok"] { color: var(--success); }
+
+.hub-kpi-sub {
+  font-size: 13px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Disk Capacity Card inside Storage */
+.hub-disk-meter {
+  margin: 4px 0 2px;
+}
+
+.hub-disk-meter .capsule-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--focus-track, var(--track));
+  overflow: hidden;
+}
+
+.hub-disk-meter .capsule-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--focus-bar, var(--accent));
+}
+
+.hub-disk-meter .capsule-fill[data-warn="true"] {
+  background: var(--warning);
+}
+
+/* Main Surface Card */
+.hub-card {
+  background: var(--focus-model, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--focus-radius, 14px);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.hub-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hub-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.hub-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hub-sub-note {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* Toolbar & Filters */
+.hub-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hub-toolbar .search-pill {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.hub-toolbar .fp-select {
+  width: auto;
+  min-width: 92px;
+  max-width: 190px;
+  flex: 0 1 auto;
+}
+
+.hub-unit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--accent-wash);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--ink);
+}
+
+/* Tables (Moss & Stone unified table grammar) */
+.hub-table-wrap {
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 520px;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  background: var(--surface);
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.hub-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  table-layout: auto;
+}
+
+.hub-table.hub-file-table {
+  table-layout: fixed;
+}
+
+.hub-table td.num,
+.hub-table th.num,
+.hub-table td.nowrap {
+  white-space: nowrap;
+}
+
+.hub-file-table .col-proj { width: 146px; }
+.hub-file-table .col-state { width: 78px; }
+.hub-file-table .col-size { width: 84px; }
+.hub-file-table .col-time { width: 122px; }
+.hub-file-table .col-ops { width: 96px; }
+
+.hub-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  padding: 9px 11px;
+  background: var(--focus-table, var(--table-head));
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 13px;
+  border-bottom: 1px solid var(--divider);
+  white-space: nowrap;
+}
+
+.hub-table th.right,
+.hub-table td.right {
+  text-align: right;
+}
+
+.hub-table th.center,
+.hub-table td.center {
+  text-align: center;
+}
+
+.hub-table td {
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--divider);
+  color: var(--ink);
+  vertical-align: middle;
+}
+
+.hub-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.hub-table tbody tr[data-clickable="true"] {
+  cursor: pointer;
+}
+
+.hub-table tbody tr[data-clickable="true"]:hover {
+  background: var(--nav-hover);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.hub-table tbody tr[data-selected="true"] {
+  background: var(--selected);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+/* File Cell with Moss & Stone Type Monogram */
+.hub-file-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.hub-ext-tag {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex: none;
+  background: var(--accent-wash);
+  color: var(--accent-text);
+  border: 1px solid var(--divider);
+}
+
+.hub-ext-tag[data-kind="doc"] {
+  background: var(--chip-info-bg);
+  color: var(--accent-text);
+}
+
+.hub-ext-tag[data-kind="code"] {
+  background: var(--chip-success-bg);
+  color: var(--success);
+}
+
+.hub-ext-tag[data-kind="data"] {
+  background: var(--accent-wash);
+  color: var(--primary-strong);
+}
+
+.hub-ext-tag[data-kind="media"] {
+  background: var(--chip-warning-bg);
+  color: var(--warning);
+}
+
+.hub-ext-tag[data-kind="archive"] {
+  background: var(--source-chip);
+  color: var(--muted);
+}
+
+.hub-file-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.hub-file-name {
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-file-path {
+  font-size: 13px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-client-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 140px;
+}
+
+.hub-client-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: var(--bg);
+  border: 1px solid var(--divider);
+  padding: 2px;
+  flex: none;
+}
+
+.hub-client-fallback {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 700;
+  background: var(--accent-wash);
+  color: var(--accent-text);
+  border: 1px solid var(--divider);
+  flex: none;
+}
+
+/* Row Actions & Pager */
+.hub-row-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.hub-foot-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.hub-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Storage Distribution Bars (Replaces Tk block characters with Bench capsule tracks) */
+.hub-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hub-bar-item {
+  display: grid;
+  grid-template-columns: minmax(120px, 1.15fr) minmax(90px, 1.8fr) 74px 92px 54px;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--divider);
+  font-size: 13px;
+}
+
+.hub-bar-label {
+  font-weight: 700;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hub-bar-item .capsule-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--focus-track, var(--track));
+  overflow: hidden;
+}
+
+.hub-bar-item .capsule-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--focus-bar, var(--accent));
+}
+
+.hub-bar-num {
+  text-align: right;
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.hub-bar-bytes {
+  text-align: right;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.hub-bar-pct {
+  text-align: right;
+  font-weight: 700;
+  color: var(--accent-text);
+  white-space: nowrap;
+}
+
+/* Storage Growth Chart Canvas */
+.hub-chart-box {
+  background: var(--bg);
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hub-growth-canvas {
+  width: 100%;
+  height: 156px;
+  display: block;
+}
+
+/* Task Detail Banner */
+.hub-detail-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--divider);
+}
+
+/* Data & Connection Info Grid */
+.hub-info-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.hub-info-card {
+  background: var(--focus-model, var(--surface));
+  border: 1px solid var(--border);
+  border-radius: var(--focus-radius, 14px);
+  padding: 15px 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hub-info-card h3 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hub-info-card p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* Drawer Rich Sections for AgentHub */
+.hub-drawer-path {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.hub-drawer-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.hub-drawer-cell {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hub-drawer-cell span {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.hub-drawer-cell strong {
+  font-size: 13px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.hub-drawer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hub-evidence-item {
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.hub-evidence-path {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* Inline Moss & Stone Modal (Create Task / Bind File) */
+.hub-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in srgb, var(--ink) 26%, transparent);
+  display: grid;
+  place-items: center;
+  z-index: 120;
+  padding: 20px;
+}
+
+.hub-modal-overlay.hidden {
+  display: none;
+}
+
+.hub-modal {
+  width: min(490px, 100%);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--focus-radius, 14px);
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.hub-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hub-modal-head h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--ink);
+}
+
+.hub-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Responsive Breakpoints (verified down to 760x600) */
+@media (max-width: 1160px) {
+  .hub-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .hub-info-grid {
+    grid-template-columns: 1fr;
+  }
+  .hub-bar-item {
+    grid-template-columns: minmax(110px, 1fr) minmax(70px, 1.2fr) 64px 84px 48px;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 1000px) {
+  .sidebar {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .brand-header {
+    margin-bottom: 6px;
+    padding-bottom: 6px;
+  }
+  .sidebar-nav {
+    gap: 1px;
+    padding-bottom: 2px;
+  }
+  .sidebar-spacer {
+    flex: 0 0 2px;
+  }
+  .nav-group-label {
+    font-size: 0;
+    padding: 0;
+    height: 1px;
+    margin: 4px 8px;
+    background: var(--divider);
+  }
+  .nav-group-label:first-of-type {
+    display: none;
+  }
+  .sidebar .nav-item {
+    height: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+  .sidebar-sliding-pill {
+    height: 28px;
+  }
+  .sidebar-sliding-pill::before {
+    top: 6px;
+    bottom: 6px;
+  }
+  .sidebar-footer {
+    gap: 5px;
+    padding-top: 6px;
+  }
+  .sidebar-footer-actions {
+    gap: 4px;
+  }
+  #sidebar-hub-status {
+    display: none;
+  }
+  #btn-hub-connect,
+  #btn-open-data {
+    font-size: 0;
+    height: 26px;
+    padding: 0;
+  }
+  #btn-hub-connect::after {
+    content: "连接";
+    font-size: 13px;
+  }
+  #btn-open-data::after {
+    content: "目录";
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 820px) {
+  .hub-file-table .col-ops,
+  .hub-file-table th.col-ops,
+  .hub-file-table td.col-ops {
+    display: none;
+  }
+  .hub-file-table .col-proj { width: 116px; }
+  .hub-file-table .col-time { width: 108px; }
+}
+
+@media (max-width: 720px) {
+  .hub-file-table .col-time,
+  .hub-file-table th.col-time,
+  .hub-file-table td.col-time {
+    display: none;
+  }
+  .hub-file-table .col-proj { width: 96px; }
+  .hub-file-table .col-state { width: 64px; }
+  .hub-file-table .col-size { width: 72px; }
+  .hub-table.hub-file-table {
+    min-width: 390px;
+  }
+}
+
+@media (max-width: 780px) {
+  .hub-bar-item {
+    grid-template-columns: minmax(90px, 1fr) minmax(60px, 1fr) 74px 46px;
+  }
+  .hub-bar-num {
+    display: none;
+  }
+  .hub-drawer-kv {
+    grid-template-columns: 1fr;
+  }
+}

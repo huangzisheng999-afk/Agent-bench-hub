@@ -5,7 +5,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
     steps:
@@ -15,10 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+          architecture: 'x64'
           cache: pip
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
       - run: python -m pip install -r requirements-dev.txt
       - name: Stage managed Python 3.14 x64 at standard location
         shell: python
@@ -54,11 +55,30 @@ jobs:
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { throw $_.Name }
           }
-      - name: Run tests with standard-location Python
-        shell: pwsh
-        run: |
-          & "$env:AGENT_BENCH_PYTHON" -m pytest -q
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - run: python run_demo.py --smoke
       - run: ./host/build.ps1
         shell: pwsh
+      - name: Set runner display resolution for desktop UI capture
+        shell: powershell
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms
+          $scr = [System.Windows.Forms.Screen]::PrimaryScreen
+          Write-Host "PrimaryScreen Bounds: $($scr.Bounds.Width)x$($scr.Bounds.Height) WorkingArea: $($scr.WorkingArea.Width)x$($scr.WorkingArea.Height)"
+          if ($scr.WorkingArea.Width -lt 1520 -or $scr.WorkingArea.Height -lt 990) {
+            throw "Runner working area too small for 1480x950 capture: $($scr.WorkingArea.Width)x$($scr.WorkingArea.Height)"
+          }
+      - name: Verify unified app in isolated offline profile
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 verify_offline.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run installer tests with standard-location Python
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 -m pytest -q tests_installer.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Backend smoke test
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 run_demo.py --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

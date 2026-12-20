@@ -1,4 +1,4 @@
-/* Model Fingerprint, Blind Attribution (HTTP / CLI / Desktop Harvest), Local Proxy, MCP & Degradation Controller */
+/* Model Fingerprint, Blind Attribution (HTTP / CLI / Desktop Harvest) & Degradation Controller */
 (function () {
   const $ = (id) => document.getElementById(id);
 
@@ -64,10 +64,14 @@
 
   const local = {
     data: null,
-    provider: 'go',
-    providerModels: { go:{}, d1:{}, custom:{} },
-    custom: {}, profile: null, drafts: new Map(),
-    activeTab: 'identify', // 'identify' | 'probe' | 'desktop-tools'
+    providers: [],
+    activeProviderId: '',
+    providerModels: {},
+    providerBusy: false,
+    providerModalOpen: false,
+    editingProviderId: '',
+    clearKeyFlag: false,
+    activeTab: 'identify', // 'identify' | 'probe'
     bankOpen: false,
     bankQuery: '',
     bankItems: [],
@@ -106,8 +110,6 @@
     running: false,
     // Real-time progress from backend
     progress: { active: false },
-    // Proxy poll timer
-    proxyBusy: false,
     // Fetched /v1/models lists per workbench tab
     fetchedModels: { identify: [], probe: [] },
     fetchingModels: false,
@@ -300,11 +302,15 @@
     }
   }
 
+  function activeProvider() {
+    return local.providers.find((p) => p.id === local.activeProviderId) || null;
+  }
+
   function normalizeGroupChannel(ch) {
     const s = String(ch || '').trim().toLowerCase();
-    if (!s) return 'http:go';
-    if (s === 'go' || s === 'd1' || s === 'custom') return `http:${s}`;
-    return s;
+    if (!s) return 'http:custom';
+    if (s.startsWith('http:') || s.startsWith('cli:') || s.startsWith('desktop:')) return s;
+    return `http:${s}`;
   }
 
   function activeChannel() {
@@ -323,9 +329,9 @@
       const optText = sel?.selectedOptions?.[0]?.textContent?.trim();
       return { key: `desktop:${client}`, label: `桌面端 · ${optText || client}` };
     }
-    const prov = (local.provider || 'go').trim().toLowerCase();
-    const labels = { go: 'OpenCode Go', d1: 'D1 API', custom: '自定义配置' };
-    return { key: `http:${prov}`, label: labels[prov] || prov };
+    const cur = activeProvider();
+    if (cur) return { key: `http:custom:${cur.id}`, label: cur.name };
+    return { key: 'http:custom', label: '未配置接口' };
   }
 
   function channelGroups(ident = local.data?.identification) {
@@ -593,254 +599,319 @@
     }
   }
 
-  function renderDesktopToolsTab(proxy, mcp) {
-    const isLive = Boolean(local.data && local.data.useLiveHost);
-    const p = proxy || {};
-    const running = Boolean(p.running);
 
-    const stBadge = $('fp-proxy-status-badge');
-    if (stBadge) {
-      stBadge.textContent = running ? `监听中 ${p.listenUrl}` : '未启动';
-      stBadge.dataset.tone = running ? 'ok' : 'muted';
-    }
-    const togBtn = $('fp-proxy-toggle-btn');
-    if (togBtn) {
-      togBtn.textContent = running ? '停止代理' : '启动代理';
-      togBtn.disabled = local.proxyBusy;
-    }
-    $('fp-proxy-copy-btn')?.classList.toggle('hidden', !running);
-    $('fp-proxy-sim-btn')?.classList.toggle('hidden', isLive);
-
-    const listenBar = $('fp-proxy-listen-bar');
-    if (listenBar) {
-      listenBar.innerHTML = running
-        ? `桌面端请将自定义 Base URL 设为 <strong>${esc(p.listenUrl)}</strong> → 透明转发至 <code>${esc(p.upstreamUrl)}</code>（支持 SSE 流式，不存 Key / 不记正文）`
-        : '仅监听 127.0.0.1，默认关闭。支持 OpenAI / Anthropic SSE，不记录密钥与正文。启动后，请将桌面端的 Base URL 指向监听地址。';
-    }
-
-    const alertsBox = $('fp-proxy-alerts');
-    if (alertsBox) {
-      const alerts = p.alerts || [];
-      alertsBox.innerHTML = alerts.length ? `
-        <strong>观测提醒 · ${alerts.length}</strong>
-        <ul>${alerts.map(a => `<li>${esc(a)}</li>`).join('')}</ul>` : '';
-    }
-
-    const tbody = $('fp-proxy-tbody');
-    if (tbody) {
-      const evs = p.events || [];
-      tbody.innerHTML = evs.map((e) => {
-        const hdrs = Object.entries(e.notableHeaders || {});
-        const clues = hdrs.map(([k, v]) => `<div>${esc(k)}=<wbr>${esc(v)}</div>`).join('');
-        return `
-          <tr>
-            <td class="num">
-              <div>${esc(e.at)}</div>
-              <div class="fp-model-sub">${esc(e.protocol.toUpperCase())}</div>
-              ${e.simulated ? '<div class="fp-model-sub">模拟</div>' : ''}
-            </td>
-            <td>
-              <div>${esc(e.requestedModel)}</div>
-              <div class="fp-model-main" data-alert="${Boolean(e.modelMismatch)}">→ ${esc(e.responseModel)}</div>
-              <div class="fp-model-sub">${e.modelComparable === false ? '缺少模型名' : e.modelMismatch ? '模型名不一致' : '名称一致'}${e.systemFingerprint ? ` · <wbr>${esc(e.systemFingerprint)}` : ''}</div>
-            </td>
-            <td class="num">
-              <div>输入 ${e.promptTokens} <wbr>· 输出 ${e.completionTokens}</div>
-              <div class="fp-model-sub">缓存 ${e.cacheReadTokens ?? '—'} <wbr>· 思考 ${e.reasoningTokens}</div>
-            </td>
-            <td class="num">
-              <div>${e.ttftMs != null ? `${Math.round(e.ttftMs)} ms` : '—'}${e.tps != null ? ` · 全程 ${e.tps}&nbsp;tok/s` : ''}</div>
-              <div class="fp-model-sub">${clues || esc(e.path)}</div>
-            </td>
-          </tr>
-        `;
-      }).join('') || '<tr><td colspan="4" class="muted-label" style="text-align:center;padding:14px">暂无代理抓包记录（启动代理后在桌面端发送请求，或在演示模式点「模拟桌面端流量」）</td></tr>';
-    }
-
-    if (mcp) {
-      if ($('fp-mcp-json')) $('fp-mcp-json').value = mcp.mcpConfigJson || '';
-      if ($('fp-mcp-skill')) $('fp-mcp-skill').value = mcp.skillPrompt || '';
-    }
-  }
 
   function setProviderOpen(open, restore = false) {
     const toggle = $('fp-provider-toggle');
+    const bar = $('fp-provider-bar');
     const drawer = $('fp-provider-drawer');
+    if (!toggle || !drawer) return;
+    if (open && !local.providers.length) {
+      openProviderModal('');
+      return;
+    }
     toggle.setAttribute('aria-expanded', String(open));
+    if (bar) bar.dataset.open = String(open);
     drawer.hidden = !open;
-    if (open) drawer.querySelector('[aria-pressed=true]').focus({ preventScroll:true });
-    else if (restore) toggle.focus({ preventScroll:true });
+    if (open) {
+      drawer.scrollTop = 0;
+      $('fp-provider-card').scrollIntoView({block:'nearest', behavior:'instant'});
+      (drawer.querySelector('[aria-pressed=true]') || drawer.querySelector('button'))?.focus();
+    } else if (restore) {
+      toggle.focus({ preventScroll: true });
+    }
   }
 
   function syncProviderLock() {
-    const busy = local.fetchingModels || local.running || local.identRunning || local.progress.active || local.custom.busy;
-    $('fp-custom-url').disabled = !!busy;
-    $('fp-custom-key').disabled = !!busy;
-    $('fp-custom-reset').disabled = !!busy;
-    $('fp-custom-save').disabled = !!busy || !local.data?.useLiveHost || local.custom.saved || !$('fp-custom-url').value.trim();
-    if (busy && !$('fp-provider-drawer').hidden) setProviderOpen(false);
-    $('fp-provider-toggle').disabled = !!busy;
+    const busy = local.fetchingModels || local.running || local.identRunning || local.progress.active || local.providerBusy;
+    if (busy && $('fp-provider-drawer') && !$('fp-provider-drawer').hidden) setProviderOpen(false);
+    if ($('fp-provider-toggle')) $('fp-provider-toggle').disabled = !!busy;
+    if ($('fp-provider-chevron-btn')) $('fp-provider-chevron-btn').disabled = !!busy;
+    if ($('fp-provider-settings-btn')) $('fp-provider-settings-btn').disabled = !!busy;
+    if ($('fp-set-save')) $('fp-set-save').disabled = !!local.providerBusy || !($('fp-set-endpoint')?.value || '').trim();
+    if ($('fp-set-delete')) $('fp-set-delete').disabled = !!local.providerBusy;
   }
 
-  function httpConfig() {
-    const provider = local.provider;
-    if (local.profile !== currentSlot()) throw new Error('请确认当前 API 配置');
-    if (local.custom.busy) throw new Error('正在读取或保存配置，请稍候');
-    const endpoint = $('fp-custom-url').value.trim();
-    if (!endpoint) throw new Error('请填写自定义接口地址');
-    const apiKey = $('fp-custom-key').value.trim();
-    return {provider, endpoint, apiKey, useSavedKey: local.custom.storedKey && !apiKey};
-  }
-
-  function showCustomState() {
-    const c = local.custom;
-    $('fp-custom-note').textContent = c.busy ? '正在处理…' : c.saved ? '已保存到 Windows 凭据管理器'
-      : local.data?.useLiveHost ? '仅本次使用' : '离线演示，不保存凭据';
-    $('fp-custom-key').placeholder = c.storedKey ? '已保存密钥，输入可替换' : '无需密钥时可留空';
+  function renderProviderUI() {
+    const cur = activeProvider();
+    const nameEl = $('fp-provider-name');
+    const subEl = $('fp-provider-sub');
+    const toggle = $('fp-provider-toggle');
+    const drawer = $('fp-provider-drawer');
+    if (nameEl) nameEl.textContent = cur ? cur.name : '未配置接口';
+    if (subEl) {
+      const subText = cur ? `${cur.endpoint}${cur.hasKey ? ' · 已配 Key' : ''}` : '点击右侧设置添加';
+      subEl.textContent = subText;
+      subEl.title = cur ? cur.endpoint : '';
+    }
+    if (toggle) {
+      toggle.setAttribute('aria-label', cur ? `切换自定义 API 配置，当前 ${cur.name}` : '未配置自定义 API，点击设置添加');
+    }
+    if (drawer) {
+      const checkSvg = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8 3.5 3.5 6.5-7"/></svg>';
+      const rows = local.providers.map((p) => (
+        `<button type="button" data-provider-id="${esc(p.id)}" aria-pressed="${String(p.id === local.activeProviderId)}" title="${esc(p.endpoint)}">${esc(p.name)}${checkSvg}</button>`
+      )).join('');
+      drawer.innerHTML = `${rows}<button type="button" class="fp-provider-add-row" data-provider-action="new">+ 新增 / 管理接口</button>`;
+    }
     syncProviderLock();
   }
 
-  function activeProtocol() {
-    return $(local.activeTab === 'identify' ? 'fp-id-protocol' : 'fp-protocol-select').value;
+  function applyCustomProvidersPayload(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    local.providers = Array.isArray(payload.profiles) ? payload.profiles : [];
+    const nextActive = String(payload.activeId || '');
+    local.activeProviderId = local.providers.some((p) => p.id === nextActive)
+      ? nextActive
+      : (local.providers[0]?.id || '');
+    renderProviderUI();
   }
 
-  function currentSlot() {
-    return local.provider === 'go' && activeProtocol() === 'anthropic' ? 'go-messages' : local.provider;
+  function httpConfig() {
+    if (local.providerBusy) throw new Error('正在保存自定义配置，请稍候');
+    const cur = activeProvider();
+    if (!cur) {
+      if (local.data?.useLiveHost) {
+        openProviderModal('');
+        throw new Error('请先设置自定义接口地址与 Key');
+      }
+      return { providerId: '' };
+    }
+    return { providerId: cur.id };
   }
 
-  function switchProfile() {
-    if (!local.data) return;
-    const slot = currentSlot();
-    if (slot === local.profile) return;
-    const url = $('fp-custom-url'), key = $('fp-custom-key');
-    if (local.profile) {
-      Object.assign(local.custom, {url:url.value, key:key.value});
+  function populateProviderModalForm() {
+    const editing = local.providers.find((p) => p.id === local.editingProviderId) || null;
+    const tabsEl = $('fp-set-tabs');
+    if (tabsEl) {
+      const pills = local.providers.map((p) => (
+        `<button type="button" class="fp-set-tab" role="tab" data-edit-id="${esc(p.id)}" aria-selected="${String(p.id === local.editingProviderId)}">${esc(p.name)}</button>`
+      )).join('');
+      tabsEl.innerHTML = `${pills}<button type="button" class="fp-set-tab fp-set-tab-new" role="tab" data-edit-id="" aria-selected="${String(!editing)}">+ 新建配置</button>`;
     }
-    local.profile = slot;
-    if (!local.drafts.has(slot)) {
-      local.drafts.set(slot, {url:local.data.providerDefaults[slot], key:'', loaded:false});
+    if ($('fp-set-name')) $('fp-set-name').value = editing ? editing.name : '';
+    if ($('fp-set-endpoint')) $('fp-set-endpoint').value = editing ? editing.endpoint : '';
+    if ($('fp-set-key')) {
+      $('fp-set-key').value = '';
+      $('fp-set-key').placeholder = (editing && editing.hasKey && !local.clearKeyFlag)
+        ? '已保存密钥，留空保持不变，输入可替换'
+        : '无需密钥时可留空';
     }
-    const c = local.custom = local.drafts.get(slot);
-    url.value = c.url;
-    key.value = c.key;
-    $('fp-profile-label').textContent = $('fp-provider-name').textContent +
-      (slot === 'go-messages' ? ' · Messages' : '') + ' 接口地址';
-    showCustomState();
-    if (!c.loaded && !c.busy) customSettings('load');
+    const clearBtn = $('fp-set-clear-key');
+    if (clearBtn) {
+      const showClear = Boolean(editing && editing.hasKey && !local.clearKeyFlag);
+      clearBtn.classList.toggle('hidden', !showClear);
+    }
+    if ($('fp-set-delete')) $('fp-set-delete').classList.toggle('hidden', !editing);
+    if ($('fp-set-note')) {
+      $('fp-set-note').textContent = local.providerBusy
+        ? '正在保存…'
+        : local.clearKeyFlag
+          ? '保存后将清除该配置已存的 API Key'
+          : local.data?.useLiveHost
+            ? '配置名称与地址保存至本机，API Key 安全存入 Windows 凭据管理器'
+            : '离线演示模式：配置仅在当前会话生效';
+    }
+    syncProviderLock();
   }
 
-  async function customSettings(action) {
-    const c = local.custom;
-    if (c.busy) return;
-    const live = local.data?.useLiveHost;
-    if (!live && action === 'load') { c.loaded = true; return; }
-    if (action === 'reset' && !window.confirm('恢复当前配置的默认地址，并清除该配置已保存的密钥？')) return;
-    const request = {action, provider:local.provider, protocol:activeProtocol()};
-    if (action === 'save') {
-      request.endpoint = $('fp-custom-url').value.trim();
-      request.apiKey = $('fp-custom-key').value.trim();
+  function openProviderModal(editId) {
+    if ($('fp-provider-drawer') && !$('fp-provider-drawer').hidden) setProviderOpen(false);
+    local.providerModalOpen = true;
+    local.clearKeyFlag = false;
+    local.editingProviderId = editId !== undefined ? editId : (local.activeProviderId || '');
+    populateProviderModalForm();
+    const modal = $('fp-provider-modal');
+    if (modal) modal.hidden = false;
+    ($('fp-set-endpoint') || $('fp-set-name'))?.focus({ preventScroll: true });
+  }
+
+  function closeProviderModal() {
+    local.providerModalOpen = false;
+    local.clearKeyFlag = false;
+    const modal = $('fp-provider-modal');
+    if (modal) modal.hidden = true;
+    $('fp-provider-settings-btn')?.focus({ preventScroll: true });
+  }
+
+  function resetFetchedModelPickers() {
+    for (const [scope, prefix] of [['identify', 'fp-id'], ['probe', 'fp-probe']]) {
+      local.fetchedModels[scope] = [];
+      $(prefix + '-model-picker')?.replaceChildren();
+      if ($(prefix + '-models-count')) $(prefix + '-models-count').textContent = '';
     }
-    c.busy = true;
-    showCustomState();
+  }
+
+  async function saveProviderModal() {
+    if (local.providerBusy) return;
+    const endpoint = ($('fp-set-endpoint')?.value || '').trim();
+    if (!endpoint) {
+      local.onToast('请填写接口地址或端口号');
+      $('fp-set-endpoint')?.focus();
+      return;
+    }
+    const name = ($('fp-set-name')?.value || '').trim();
+    const apiKey = ($('fp-set-key')?.value || '').trim();
+    local.providerBusy = true;
+    populateProviderModalForm();
     try {
-      const body = await apiPost('/api/fingerprint/custom', request);
-      Object.assign(c, {loaded:true, saved:body.saved, storedKey:body.hasKey, url:body.endpoint, key:''});
-      if (c !== local.custom) return;
-      $('fp-custom-url').value = c.url;
-      $('fp-custom-key').value = '';
-      if (action === 'reset') editCustom({target:$('fp-custom-url')});
-      if (action !== 'load') local.onToast(body.saved ? '已保存当前配置' : '已恢复默认地址');
+      const body = await apiPost('/api/fingerprint/custom', {
+        action: 'save',
+        id: local.editingProviderId,
+        name,
+        endpoint,
+        apiKey,
+        clearKey: local.clearKeyFlag,
+      });
+      applyCustomProvidersPayload(body);
+      resetFetchedModelPickers();
+      closeProviderModal();
+      syncFormVisibility();
+      syncChannelView();
+      local.onToast(`已保存并启用「${body.profile?.name || '自定义接口'}」`);
     } catch (e) {
       local.onToast(e.message);
     } finally {
-      c.busy = false;
-      if (c === local.custom) showCustomState();
+      local.providerBusy = false;
+      if (local.providerModalOpen) populateProviderModalForm();
+      syncProviderLock();
     }
   }
 
-  function editCustom(event) {
-    const c = local.custom;
-    c.storedKey = false;
-    c.saved = false;
-    c.loaded = true;
-    if (event.target === $('fp-custom-url')) $('fp-custom-key').value = '';
-    for (const [scope,prefix] of [['identify','fp-id'],['probe','fp-probe']]) {
-      local.fetchedModels[scope] = [];
-      $(prefix+'-model-picker').replaceChildren();
-      $(prefix+'-models-count').textContent = '';
+  async function deleteProviderModal() {
+    if (local.providerBusy || !local.editingProviderId) return;
+    local.providerBusy = true;
+    populateProviderModalForm();
+    try {
+      const body = await apiPost('/api/fingerprint/custom', {
+        action: 'delete',
+        id: local.editingProviderId,
+      });
+      applyCustomProvidersPayload(body);
+      resetFetchedModelPickers();
+      local.editingProviderId = local.activeProviderId || '';
+      local.clearKeyFlag = false;
+      syncFormVisibility();
+      syncChannelView();
+      local.onToast('已删除该自定义配置');
+      if (local.providers.length) populateProviderModalForm();
+      else closeProviderModal();
+    } catch (e) {
+      local.onToast(e.message);
+    } finally {
+      local.providerBusy = false;
+      if (local.providerModalOpen) populateProviderModalForm();
+      syncProviderLock();
     }
-    showCustomState();
-    syncFormVisibility();
-    syncChannelView();
   }
 
-  function selectProvider(button) {
-    if ($('fp-provider-toggle').disabled) return;
-    const next = button.dataset.provider;
-    if (local.provider !== next) {
-      for (const [scope,prefix,field,mode] of [
-        ['identify','fp-id','fp-id-model',local.identMode],
-        ['probe','fp-probe','fp-model-input',local.probeMode],
+  async function selectProviderById(nextId) {
+    if ($('fp-provider-toggle')?.disabled) return;
+    const prevId = local.activeProviderId;
+    if (prevId !== nextId) {
+      for (const [scope, field, mode] of [
+        ['identify', 'fp-id-model', local.identMode],
+        ['probe', 'fp-model-input', local.probeMode],
       ]) {
         const input = $(field);
-        if (mode === 'http') {
-          local.providerModels[local.provider][scope] = input.value;
-          input.value = local.providerModels[next][scope] ?? (local.data?.useLiveHost ? '' : input.defaultValue);
+        if (input && mode === 'http') {
+          if (prevId) {
+            local.providerModels[prevId] = local.providerModels[prevId] || {};
+            local.providerModels[prevId][scope] = input.value;
+          }
+          input.value = local.providerModels[nextId]?.[scope] ?? (local.data?.useLiveHost ? '' : input.defaultValue);
         }
-        local.fetchedModels[scope] = [];
-        $(prefix+'-model-picker').replaceChildren();
-        $(prefix+'-models-count').textContent = '';
       }
-      local.provider = next;
-      const label = button.textContent.trim();
-      $('fp-provider-name').textContent = label;
-      $('fp-provider-toggle').setAttribute('aria-label','切换 API 配置，当前 '+label);
-      for (const b of $('fp-provider-drawer').querySelectorAll('button')) {
-        b.setAttribute('aria-pressed',String(b===button));
+      resetFetchedModelPickers();
+      local.activeProviderId = nextId;
+      renderProviderUI();
+      try {
+        const body = await apiPost('/api/fingerprint/custom', { action: 'select', id: nextId });
+        applyCustomProvidersPayload(body);
+      } catch (e) {
+        local.onToast(e.message);
       }
     }
-    setProviderOpen(false,true);
-    {
-      if (local.activeTab === 'desktop-tools') local.activeTab = 'probe';
-      if (local.activeTab === 'identify') local.identMode='http';
-      else local.probeMode='http';
-    }
+    setProviderOpen(false, true);
     syncFormVisibility();
     syncChannelView();
   }
 
   function bindProvider() {
-    $('fp-custom-url').addEventListener('input', editCustom);
-    $('fp-custom-key').addEventListener('input', editCustom);
-    $('fp-custom-reset').addEventListener('click', () => customSettings('reset'));
-    $('fp-custom-save').addEventListener('click', () => customSettings('save'));
     const card = $('fp-provider-card');
     const drawer = $('fp-provider-drawer');
-    $('fp-provider-toggle').addEventListener('click', () => setProviderOpen(drawer.hidden));
-    drawer.addEventListener('click', ev => {
-      const row = ev.target.closest('[data-provider]');
-      if (row) selectProvider(row);
+    const toggleDrawer = () => setProviderOpen(drawer.hidden);
+    $('fp-provider-toggle')?.addEventListener('click', toggleDrawer);
+    $('fp-provider-chevron-btn')?.addEventListener('click', toggleDrawer);
+    $('fp-provider-settings-btn')?.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      openProviderModal();
     });
-    card.addEventListener('keydown', ev => {
-      if (ev.key==='Escape' && !drawer.hidden) {
+    drawer?.addEventListener('click', (ev) => {
+      const addBtn = ev.target.closest('[data-provider-action=new]');
+      if (addBtn) {
+        openProviderModal('');
+        return;
+      }
+      const row = ev.target.closest('[data-provider-id]');
+      if (row) selectProviderById(row.dataset.providerId);
+    });
+    card?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && !drawer.hidden) {
         ev.preventDefault();
         ev.stopPropagation();
-        setProviderOpen(false,true);
-      } else if (['ArrowDown','ArrowUp'].includes(ev.key)) {
+        setProviderOpen(false, true);
+      } else if (['ArrowDown', 'ArrowUp'].includes(ev.key)) {
         ev.preventDefault();
         if (drawer.hidden) setProviderOpen(true);
         else {
           const options = Array.from(drawer.querySelectorAll('button'));
-          const step = ev.key==='ArrowDown' ? 1 : -1;
-          options[(options.indexOf(document.activeElement)+step+options.length)%options.length].focus({preventScroll:true});
+          if (!options.length) return;
+          const step = ev.key === 'ArrowDown' ? 1 : -1;
+          options[(options.indexOf(document.activeElement) + step + options.length) % options.length].focus({ preventScroll: true });
         }
       }
     });
-    const outside = ev => {
-      if (!drawer.hidden && !card.contains(ev.target)) setProviderOpen(false);
+    const outside = (ev) => {
+      if (drawer && !drawer.hidden && card && !card.contains(ev.target)) setProviderOpen(false);
     };
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('focusin', outside);
+
+    // Settings modal events
+    $('fp-set-tabs')?.addEventListener('click', (ev) => {
+      const tab = ev.target.closest('[data-edit-id]');
+      if (!tab) return;
+      local.editingProviderId = tab.dataset.editId || '';
+      local.clearKeyFlag = false;
+      populateProviderModalForm();
+    });
+    $('fp-set-endpoint')?.addEventListener('input', () => syncProviderLock());
+    $('fp-set-key')?.addEventListener('input', () => {
+      if ($('fp-set-key').value.trim()) local.clearKeyFlag = false;
+    });
+    $('fp-set-clear-key')?.addEventListener('click', () => {
+      local.clearKeyFlag = true;
+      if ($('fp-set-key')) $('fp-set-key').value = '';
+      populateProviderModalForm();
+    });
+    $('fp-set-save')?.addEventListener('click', saveProviderModal);
+    $('fp-set-delete')?.addEventListener('click', deleteProviderModal);
+    $('fp-set-cancel')?.addEventListener('click', closeProviderModal);
+    $('fp-set-close')?.addEventListener('click', closeProviderModal);
+    $('fp-provider-modal')?.addEventListener('click', (ev) => {
+      if (ev.target === $('fp-provider-modal')) closeProviderModal();
+    });
+    $('fp-provider-modal')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeProviderModal();
+      } else if (ev.key === 'Enter' && ev.target.matches('input')) {
+        ev.preventDefault();
+        saveProviderModal();
+      }
+    });
   }
 
   function syncFormVisibility() {
@@ -848,20 +919,11 @@
     const isLive = Boolean(local.data && local.data.useLiveHost);
     const isIdentTab = local.activeTab === 'identify';
     const isProbeTab = local.activeTab === 'probe';
-    const isToolsTab = local.activeTab === 'desktop-tools';
-    const custom = $('fp-custom-fields');
-    const host = isIdentTab ? $('fp-id-http-fields') : $('fp-http-fields');
-    custom.hidden = isToolsTab ||
-      (isIdentTab ? local.identMode : local.probeMode) !== 'http';
-    if (!custom.hidden) switchProfile();
-    if (!custom.hidden && custom.parentElement !== host) host.appendChild(custom);
 
     $('fp-tab-identify')?.setAttribute('aria-selected', String(isIdentTab));
     $('fp-tab-probe')?.setAttribute('aria-selected', String(isProbeTab));
-    $('fp-tab-desktop-tools')?.setAttribute('aria-selected', String(isToolsTab));
     $('fp-pane-identify')?.classList.toggle('hidden', !isIdentTab);
     $('fp-pane-probe')?.classList.toggle('hidden', !isProbeTab);
-    $('fp-pane-desktop-tools')?.classList.toggle('hidden', !isToolsTab);
     $('fp-bank-toggle-btn')?.setAttribute('aria-expanded', String(local.bankOpen));
     $('fp-bank-drawer')?.classList.toggle('hidden', !local.bankOpen);
 
@@ -1015,27 +1077,553 @@
     }
   }
 
-  function checkPanel(run) {
+  function _runTopPct(run) {
+    const top1 = (run?.topMatches || [])[0];
+    if (!top1) return 0;
+    const isDubias = run.metricMode === 'prob' || run.engine === 'dubias';
+    const raw = isDubias ? Number(top1.probabilityPct ?? top1.probPct ?? 0) : Number(top1.similarityPct ?? 0);
+    return Math.max(0, Math.min(100, Number.isFinite(raw) ? raw : 0));
+  }
+
+  function _toneColorVar(tone) {
+    if (tone === 'alert' || tone === 'error') return 'var(--error)';
+    if (tone === 'warn') return 'var(--warning)';
+    if (tone === 'ok') return 'var(--success)';
+    return 'var(--accent)';
+  }
+
+  function _isInvalidRun(run) {
+    if (!run) return true;
+    const v = String(run.verdict || '').toUpperCase();
+    const lbl = String(run.verdictLabel || '');
+    return ['INCONCLUSIVE', 'INVALID_PROMPT', 'ERROR', 'NOT_MODEL_OUTPUT'].includes(v)
+      || lbl.includes('无效') || lbl.includes('无法归因') || lbl.includes('样本不足') || lbl.includes('数列重复');
+  }
+
+  function _radarMetrics(run) {
+    if (!run) return null;
+    const checks = run.checks || [];
+    const byName = (kw) => checks.find((c) => String(c.name || '').includes(kw));
+    const isUntestedCheck = (c) => {
+      if (!c) return true;
+      const val = String(c.value || '');
+      const lvl = String(c.level || '');
+      return lvl === '未测' || val === '未测';
+    };
+    const isAnomalyCheck = (c) => {
+      if (!c) return false;
+      const val = String(c.value || '');
+      const lvl = String(c.level || '');
+      return lvl === '异常' || val.includes('缺测') || val.includes('参考不足') || val.includes('无法确认') || val.includes('复测不完整');
+    };
+    const toneScore = (c, fallback = 0.5) => {
+      if (!c) return fallback;
+      if (c.tone === 'ok') return 0.96;
+      if (c.tone === 'warn') return 0.52;
+      if (c.tone === 'alert') return 0.16;
+      return fallback;
+    };
+    // 1. Fingerprint confidence (0..1) — distinguish anomaly (tested but invalid) vs untested
+    const famCheck = byName('家族');
+    const verCheck = byName('版本');
+    let fpState = 'measured';
+    let fpReason = '';
+    if (_isInvalidRun(run) || (isAnomalyCheck(famCheck) && isAnomalyCheck(verCheck))) {
+      fpState = 'anomaly';
+      fpReason = run.verdictLabel ? `${run.verdictLabel}（有效样本不足）` : '有效样本不足或存在异常题';
+    } else if (isUntestedCheck(famCheck) && isUntestedCheck(verCheck)) {
+      fpState = 'untested';
+    }
+    const fpMeasured = fpState === 'measured';
+    const fpVal = fpMeasured ? Math.max(0.08, Math.min(1, _runTopPct(run) / 100)) : 0.2;
+
+    // 2. Tokenizer consistency (0..1) — baselineDrift or unknown is anomaly, not fake 45%
+    const tok = run.tokenizer || {};
+    let tokState = 'untested';
+    let tokReason = '';
+    let tokVal = 0.2;
+    if (!tok.supported) {
+      const rsn = String(tok.reason || '');
+      if (rsn && !/未启用|未开启/.test(rsn)) {
+        tokState = 'anomaly';
+        tokReason = rsn;
+      }
+    } else if (tok.baselineDrift || tok.unknown) {
+      tokState = 'anomaly';
+      tokReason = tok.baselineDrift
+        ? `基线漂移${tok.baselineDriftDelta ? ` +${tok.baselineDriftDelta} tok` : ''}`
+        : '词表未识别';
+    } else {
+      tokState = 'measured';
+      const tc = tok.verdict?.claim;
+      if (tc && Number.isFinite(Number(tc.probability))) {
+        tokVal = tc.status === 'inconsistent' ? Math.max(0.1, Number(tc.probability)) : Math.max(0.25, Number(tc.probability));
+      } else {
+        const topTok = (tok.topClasses || [])[0];
+        tokVal = topTok ? Math.max(0.2, Math.min(1, Number(topTok.total || topTok.exact || 0.5))) : 0.45;
+      }
+    }
+    const tokMeasured = tokState === 'measured';
+
+    // 3. Routing purity (0..1) — separate anomaly (证据不足/异常) vs untested vs measured
+    const routeCheck = byName('路由');
+    let routeState = 'untested';
+    let routeReason = '';
+    let routeVal = 0.2;
+    if (routeCheck && !isUntestedCheck(routeCheck)) {
+      const rv = String(routeCheck.value || '');
+      if (routeCheck.level === '异常' || rv.includes('不足') || rv.includes('不完整')) {
+        routeState = 'anomaly';
+        routeReason = routeCheck.note || rv;
+      } else if (routeCheck.tone === 'muted' && !rv.includes('未见明显分歧')) {
+        routeState = 'anomaly';
+        routeReason = routeCheck.note || rv;
+      } else {
+        routeState = 'measured';
+        routeVal = toneScore(routeCheck, run.verdict === 'SUSPECTED_ROUTING' ? 0.18 : 0.88);
+      }
+    }
+    const routeMeasured = routeState === 'measured';
+
+    // 4. Reasoning pass rate (0..1) — require at least half graded, otherwise anomaly
+    const tasks = run.audit?.tasks || [];
+    const rc = byName('推理');
+    let reasonState = 'untested';
+    let reasonReason = '';
+    let reasonVal = 0.2;
+    if (tasks.length) {
+      const valid = tasks.filter((t) => t.passed != null);
+      if (valid.length >= Math.ceil(tasks.length / 2)) {
+        reasonVal = valid.filter((t) => t.passed).length / valid.length;
+        reasonState = 'measured';
+      } else {
+        reasonState = 'anomaly';
+        reasonReason = `仅 ${valid.length}/${tasks.length} 题可判分`;
+      }
+    } else if (rc) {
+      if (rc.level === '异常' || String(rc.value || '').includes('缺测')) {
+        reasonState = 'anomaly';
+        reasonReason = rc.note || rc.value;
+      } else if (!isUntestedCheck(rc)) {
+        const m = String(rc.value || '').match(/(\d+)\s*\/\s*(\d+)/);
+        if (m && Number(m[2]) > 0) { reasonVal = Number(m[1]) / Number(m[2]); reasonState = 'measured'; }
+        else { reasonVal = toneScore(rc, 0.55); reasonState = 'measured'; }
+      }
+    }
+    const reasonMeasured = reasonState === 'measured';
+
+    // 5. Tool calling pass rate (0..1) — require at least half graded, otherwise anomaly
+    const tools = run.audit?.tools || [];
+    const tc2 = byName('工具');
+    let toolState = 'untested';
+    let toolReason = '';
+    let toolVal = 0.2;
+    if (tools.length) {
+      const valid = tools.filter((t) => t.passed != null);
+      if (valid.length >= Math.ceil(tools.length / 2)) {
+        toolVal = valid.filter((t) => t.passed).length / valid.length;
+        toolState = 'measured';
+      } else {
+        toolState = 'anomaly';
+        toolReason = `仅 ${valid.length}/${tools.length} 题可判分`;
+      }
+    } else if (tc2) {
+      if (tc2.level === '异常' || String(tc2.value || '').includes('缺测')) {
+        toolState = 'anomaly';
+        toolReason = tc2.note || tc2.value;
+      } else if (!isUntestedCheck(tc2)) {
+        const m = String(tc2.value || '').match(/(\d+)\s*\/\s*(\d+)/);
+        if (m && Number(m[2]) > 0) { toolVal = Number(m[1]) / Number(m[2]); toolState = 'measured'; }
+        else { toolVal = toneScore(tc2, 0.55); toolState = 'measured'; }
+      }
+    }
+    const toolMeasured = toolState === 'measured';
+
+    return [
+      { label: '指纹', v: Math.max(0.06, Math.min(1, fpVal)), measured: fpMeasured, state: fpState, reason: fpReason },
+      { label: '词表', v: Math.max(0.06, Math.min(1, tokVal)), measured: tokMeasured, state: tokState, reason: tokReason },
+      { label: '纯净', v: Math.max(0.06, Math.min(1, routeVal)), measured: routeMeasured, state: routeState, reason: routeReason },
+      { label: '工具', v: Math.max(0.06, Math.min(1, toolVal)), measured: toolMeasured, state: toolState, reason: toolReason },
+      { label: '推理', v: Math.max(0.06, Math.min(1, reasonVal)), measured: reasonMeasured, state: reasonState, reason: reasonReason },
+    ];
+  }
+
+  function _getFpVizMode() {
+    try {
+      return localStorage.getItem('ab_fp_viz_mode') === 'bars' ? 'bars' : 'radar';
+    } catch (_) {
+      return 'radar';
+    }
+  }
+
+  function _needsRetest(run) {
+    if (_isInvalidRun(run) || run?.degradedSamples) return true;
+    const lbl = String(run?.verdictLabel || '');
+    if (/部分样本异常|批间结果待复核|待复核|待复测/.test(lbl)) return true;
+    const checks = run?.checks || [];
+    return checks.some((c) => /待复测|待复核|复测不完整|同题计数变化|疑似混切|疑似替代|缺测/.test(String(c?.value || '')));
+  }
+
+  function _dimTone(d) {
+    if (!d) return 'muted';
+    if (d.state === 'anomaly') return 'warn';
+    if (!d.measured) return 'muted';
+    if (d.v >= 0.85) return 'ok';
+    if (d.v >= 0.5) return 'warn';
+    return 'alert';
+  }
+
+  function buildConfidenceRingSvg(pct, tone, invalid = false, needsRetest = false) {
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    const hasVal = clamped > 0;
+    const label = !hasVal ? '—' : (clamped >= 10 ? `${clamped.toFixed(0)}%` : `${clamped.toFixed(1)}%`);
+    const suggestRetest = invalid || needsRetest;
+    const subLabel = !hasVal ? '未确认' : (suggestRetest ? '建议复测' : '置信度');
+    const title = suggestRetest
+      ? `本轮存在样本异常或分布分歧，建议复测确认（当前参考 ${label}）`
+      : `首选模型归因置信度 ${label}`;
+    // Independent confidence tone: never force red from an unrelated check
+    const selfTone = !hasVal || invalid ? 'muted' : (clamped >= 80 && !needsRetest ? 'ok' : 'accent');
+    const barCol = selfTone === 'muted'
+      ? 'color-mix(in srgb, var(--muted) 72%, var(--bg))'
+      : _toneColorVar(selfTone);
+    return `
+      <div class="fp-score-badge" data-tone="${esc(selfTone)}" data-retest="${String(suggestRetest && hasVal)}" title="${esc(title)}">
+        <strong class="fp-score-val num">${label}</strong>
+        <span class="fp-score-sub">${subLabel}</span>
+        <div class="fp-score-bar" aria-hidden="true"><i style="width:${clamped.toFixed(1)}%;background:${barCol}"></i></div>
+      </div>`;
+  }
+
+  function buildStackedDistBar(topMatches, isDubias, run) {
+    if (!topMatches.length) return '';
+    const invalid = _isInvalidRun(run);
+    // Keep distribution bar neutral accent/muted so unrelated alerts do not paint it red
+    const primaryTone = invalid ? 'muted' : 'accent';
+    const primaryCol = primaryTone === 'muted'
+      ? 'color-mix(in srgb, var(--muted) 72%, var(--bg))'
+      : _toneColorVar(primaryTone);
+    const palette = [
+      primaryCol,
+      'color-mix(in srgb, var(--muted) 46%, var(--bg))',
+      'color-mix(in srgb, var(--muted) 28%, var(--bg))',
+      'color-mix(in srgb, var(--muted) 18%, var(--bg))',
+    ];
+    const segs = [];
+    let used = 0;
+    const items = topMatches.slice(0, 3);
+    if (isDubias) {
+      items.forEach((m, i) => {
+        const p = Math.max(0, Math.min(100, Number(m.probabilityPct ?? m.probPct ?? 0)));
+        if (p > 0.05) {
+          segs.push({ name: m.model.split('/').pop(), full: m.model, pct: p, color: palette[i], score: m.score });
+          used += p;
+        }
+      });
+      const rest = Math.max(0, 100 - used);
+      if (rest >= 0.4) segs.push({ name: '其余候选', full: '其余候选模型合计', pct: rest, color: palette[3], score: null });
+    } else {
+      const sum = items.reduce((acc, m) => acc + Math.max(0, Number(m.similarityPct || 0)), 0) || 1;
+      items.forEach((m, i) => {
+        const raw = Math.max(0, Number(m.similarityPct || 0));
+        const share = (raw / sum) * 100;
+        segs.push({ name: m.model.split('/').pop(), full: m.model, pct: share, rawPct: raw, color: palette[i] });
+      });
+    }
+    if (!segs.length) return '';
+    const barHtml = segs.map((s) => {
+      const tip = isDubias
+        ? `${s.full} · ${s.pct.toFixed(1)}%${s.score != null ? ` (得分 ${Number(s.score).toFixed(2)})` : ''}`
+        : `${s.full} · 相似度 ${(s.rawPct ?? s.pct).toFixed(0)}%`;
+      return `<span class="fp-stack-seg" style="width:${s.pct.toFixed(2)}%;background:${s.color}" title="${esc(tip)}"></span>`;
+    }).join('');
+    const legendHtml = segs.slice(0, 4).map((s) => {
+      const valTxt = isDubias ? `${s.pct >= 10 ? s.pct.toFixed(0) : s.pct.toFixed(1)}%` : `${(s.rawPct ?? s.pct).toFixed(0)}%`;
+      return `<span class="fp-stack-leg"><i style="background:${s.color}"></i><span class="fp-stack-leg-name" title="${esc(s.full)}">${esc(s.name)}</span><b class="num">${valTxt}</b></span>`;
+    }).join('');
+    return `
+      <div class="fp-stack-wrap" aria-label="候选权重分布">
+        <div class="fp-stack-bar">${barHtml}</div>
+        <div class="fp-stack-legend">${legendHtml}</div>
+      </div>`;
+  }
+
+  function buildTaskPills(items, fallbackValue) {
+    if (Array.isArray(items) && items.length) {
+      const pills = items.map((t, idx) => {
+        const st = t.passed === true ? 'pass' : (t.passed === false ? 'fail' : 'skip');
+        const stText = st === 'pass' ? '✓ 通过' : (st === 'fail' ? '× 未通过' : '— 缺测');
+        const tip = `${t.test || `项 #${idx + 1}`} · ${stText}`;
+        return `<i class="fp-seg-pill" data-st="${st}" title="${esc(tip)}"></i>`;
+      }).join('');
+      return `<div class="fp-seg-pills" aria-label="逐题通过分布">${pills}</div>`;
+    }
+    const m = String(fallbackValue || '').match(/(\d+)\s*\/\s*(\d+)/);
+    if (m && Number(m[2]) > 0 && Number(m[2]) <= 16) {
+      const passed = Number(m[1]), total = Number(m[2]);
+      let pills = '';
+      for (let i = 0; i < total; i++) {
+        const st = i < passed ? 'pass' : 'fail';
+        pills += `<i class="fp-seg-pill" data-st="${st}" title="第 ${i + 1} 题 · ${st === 'pass' ? '通过' : '未通过'}"></i>`;
+      }
+      return `<div class="fp-seg-pills">${pills}</div>`;
+    }
+    return '';
+  }
+
+  function buildRadarSvg(run, prevRun) {
+    const cur = _radarMetrics(run);
+    if (!cur) return '';
+    const prev = prevRun ? _radarMetrics(prevRun) : null;
+    const anomalyCount = cur.filter((d) => d.state === 'anomaly').length;
+    const untestedCount = cur.filter((d) => d.state === 'untested').length;
+    const unmeasuredCount = cur.filter((d) => !d.measured).length;
+    const barTone = unmeasuredCount >= 4 ? 'muted' : 'accent';
+    const stateText = (d, pct) => (d.state === 'measured' ? `${pct}%` : (d.state === 'anomaly' ? '异常' : '未测'));
+    const stateTip = (d, pct, pItem) => {
+      if (d.state === 'measured') {
+        return `${d.label}：${pct}%${pItem && pItem.measured ? `（上次 ${Math.round(pItem.v * 100)}%）` : ''}`;
+      }
+      if (d.state === 'anomaly') {
+        return `${d.label}：异常${d.reason ? `（${d.reason}）` : '（样本或计量异常）'}`;
+      }
+      return `${d.label}：未测`;
+    };
+    if (_getFpVizMode() === 'bars') {
+      const rowsHtml = cur.map((d, i) => {
+        const pct = Math.round(d.v * 100);
+        const pItem = prev ? prev[i] : null;
+        const rowTone = _dimTone(d);
+        const rowColor = rowTone === 'muted'
+          ? 'color-mix(in srgb, var(--muted) 72%, var(--bg))'
+          : _toneColorVar(rowTone);
+        const prevMark = (pItem && pItem.measured && d.measured && Math.abs(pItem.v - d.v) >= 0.04)
+          ? `<i class="fp-prof-prev" style="left:${Math.round(pItem.v * 100)}%" title="上次 ${Math.round(pItem.v * 100)}%"></i>`
+          : '';
+        const valText = stateText(d, pct);
+        const tip = stateTip(d, pct, pItem);
+        return `
+          <div class="fp-prof-row" data-measured="${d.measured}" data-state="${esc(d.state)}" title="${esc(tip)}">
+            <div class="fp-prof-meta">
+              <span class="fp-prof-name">${esc(d.label)}</span>
+              <strong class="fp-prof-val num">${valText}</strong>
+            </div>
+            <div class="fp-prof-track">
+              ${d.measured ? `<div class="fp-prof-fill" style="width:${pct}%;background:${rowColor}"></div>` : ''}
+              ${prevMark}
+            </div>
+          </div>`;
+      }).join('');
+      const titleText = prev ? '五维画像 · 竖线为上次' : '五维特征画像';
+      return `
+        <div class="fp-profile-card" aria-label="五维特征画像">
+          <div class="fp-profile-head">${titleText}</div>
+          <div class="fp-profile-list">${rowsHtml}</div>
+        </div>`;
+    }
+    const payload = JSON.stringify({ cur, prev, tone: barTone });
+    const lblHtml = cur.map((d, i) => {
+      const pct = Math.round(d.v * 100);
+      const pItem = prev ? prev[i] : null;
+      const valText = stateText(d, pct);
+      const tip = stateTip(d, pct, pItem);
+      return `<div class="fp-radar-lbl fp-radar-lbl-${i}" data-measured="${d.measured}" data-state="${esc(d.state)}" title="${esc(tip)}"><span>${esc(d.label)}</span><b class="num">${valText}</b></div>`;
+    }).join('');
+    const titleText = prev ? '五维特征雷达 · 虚线为上次' : '五维特征雷达';
+    const footText = (anomalyCount > 0 && untestedCount > 0)
+      ? '实点实测 · 橙圈异常 · 灰圈未测'
+      : (anomalyCount > 0 ? '实点实测 · 橙圈异常' : (untestedCount > 0 ? '实点实测 · 灰圈未测' : '五维综合特征轮廓'));
+    return `
+      <div class="fp-radar-card" aria-label="五维特征雷达">
+        <div class="fp-profile-head">${titleText}</div>
+        <div class="fp-radar-stage">
+          <canvas class="fp-radar-canvas" width="236" height="186" data-radar="${esc(payload)}"></canvas>
+          ${lblHtml}
+        </div>
+        <div class="fp-radar-foot">${footText}</div>
+      </div>`;
+  }
+
+  function paintRadarCanvases(root) {
+    if (!root) return;
+    const canvases = root.querySelectorAll('canvas.fp-radar-canvas[data-radar]');
+    canvases.forEach((cv) => {
+      let spec = null;
+      try { spec = JSON.parse(cv.dataset.radar || ''); } catch (_) { return; }
+      const cur = spec?.cur || [];
+      if (cur.length !== 5) return;
+      const prev = spec?.prev || null;
+      const tone = spec?.tone || 'accent';
+      const cssW = 236;
+      const cssH = 186;
+      const dpr = Math.max(window.devicePixelRatio || 1, 2);
+      cv.width = Math.round(cssW * dpr);
+      cv.height = Math.round(cssH * dpr);
+      const ctx = cv.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      const cs = getComputedStyle(cv);
+      const readVar = (name, fb) => (cs.getPropertyValue(name) || '').trim() || fb;
+      const toneVarMap = { ok: '--success', warn: '--warning', alert: '--error', muted: '--muted', accent: '--accent' };
+      const mainCol = readVar(toneVarMap[tone] || '--accent', '#3a6b7c');
+      const mutedCol = readVar('--muted', '#64748b');
+      const dividerCol = readVar('--divider', 'rgba(100,116,139,0.22)');
+      const surfaceCol = readVar('--surface', '#ffffff');
+
+      const cx = cssW / 2;
+      const cy = 96;
+      const R = 52;
+      const pt = (idx, ratio) => {
+        const ang = (-90 + idx * 72) * Math.PI / 180;
+        return [cx + Math.cos(ang) * R * ratio, cy + Math.sin(ang) * R * ratio];
+      };
+
+      // 4 concentric pentagons + 5 spokes
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = dividerCol;
+      [0.25, 0.5, 0.75, 1].forEach((lv) => {
+        ctx.beginPath();
+        for (let i = 0; i < 5; i++) {
+          const [x, y] = pt(i, lv);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.stroke();
+      });
+      for (let i = 0; i < 5; i++) {
+        const [x, y] = pt(i, 1);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      }
+
+      // Previous run dashed outline
+      if (Array.isArray(prev) && prev.length === 5) {
+        ctx.save();
+        ctx.beginPath();
+        prev.forEach((d, i) => {
+          const [x, y] = pt(i, d.measured ? Math.max(0.12, d.v) : 0.14);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = mutedCol;
+        ctx.globalAlpha = 0.55;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Current polygon fill + crisp stroke
+      ctx.save();
+      ctx.beginPath();
+      cur.forEach((d, i) => {
+        const [x, y] = pt(i, d.measured ? Math.max(0.12, d.v) : 0.14);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.closePath();
+      ctx.fillStyle = mainCol;
+      ctx.globalAlpha = 0.16;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = mainCol;
+      ctx.stroke();
+      ctx.restore();
+
+      // Vertex dots: each dimension colored independently by its own score
+      const okCol = readVar('--success', '#2f6f4e');
+      const warnCol = readVar('--warning', '#b45309');
+      const errCol = readVar('--error', '#b91c1c');
+      cur.forEach((d, i) => {
+        const [x, y] = pt(i, d.measured ? Math.max(0.12, d.v) : 0.14);
+        ctx.beginPath();
+        ctx.arc(x, y, 4.4, 0, Math.PI * 2);
+        if (d.measured) {
+          ctx.fillStyle = d.v >= 0.85 ? okCol : (d.v >= 0.5 ? warnCol : errCol);
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = surfaceCol;
+          ctx.stroke();
+        } else if (d.state === 'anomaly') {
+          ctx.fillStyle = surfaceCol;
+          ctx.fill();
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = warnCol;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = surfaceCol;
+          ctx.fill();
+          ctx.lineWidth = 1.8;
+          ctx.strokeStyle = mutedCol;
+          ctx.stroke();
+        }
+      });
+    });
+  }
+
+  function buildTrendSparklineSvg(runs, currentRun) {
+    const series = (runs || [])
+      .filter((r) => !currentRun.channel || !r.channel || r.channel === currentRun.channel)
+      .slice(0, 8)
+      .reverse();
+    if (series.length < 2) return '';
+    const barsHtml = series.map((r) => {
+      const pct = Math.max(8, Math.round(_runTopPct(r)));
+      const isCur = r.id === currentRun.id;
+      const topModel = (r.topMatches?.[0]?.model || '—').split('/').pop();
+      const col = _isInvalidRun(r) ? 'var(--muted)' : _toneColorVar(r.tone);
+      return `<i class="fp-spark-col" data-cur="${isCur}" style="height:${pct}%;background:${col}" title="${esc(r.timestamp || '')} · ${esc(topModel)} (${Math.round(_runTopPct(r))}%)"></i>`;
+    }).join('');
+    return `
+      <div class="fp-spark-wrap" title="近 ${series.length} 次盲测 Top-1 置信度柱图">
+        <div class="fp-spark-cols" aria-label="历次盲测趋势">${barsHtml}</div>
+        <span class="fp-spark-label num">近 ${series.length} 次</span>
+      </div>`;
+  }
+
+  function checkPanel(run, prevRun = null) {
     const checks = run.checks || [];
     if (!checks.length) return '<div class="fp-diff-banner">历史结果 · 未采集五项证据</div>';
     const a = run.audit, tok = run.tokenizer || {}, kb = a?.knowledge, mix = run.mixScreen;
     const open = local.proofId === run.id;
     const paired = run.pairedComparison;
     const stats = part => part.pairs+' 组可比 · 新通过 '+part.gained+' · 退步 '+part.lost+' · 缺测 '+part.unpaired;
-    const card = x => `<div class="six-item" data-tone="${esc(x.tone)}">
-      <div class="six-key"><i></i>${esc(x.name)}<small>${esc(x.level)}</small></div>
-      <b>${esc(x.value)}</b><span>${esc(x.note)}</span></div>`;
+    const card = x => {
+      const name = String(x.name || '');
+      let vizBar = '';
+      if (name.includes('推理')) {
+        vizBar = buildTaskPills(a?.tasks, x.value, x.tone);
+      } else if (name.includes('工具')) {
+        vizBar = buildTaskPills(a?.tools, x.value, x.tone);
+      }
+      return `<div class="six-item" data-tone="${esc(x.tone)}">
+        <div class="six-key"><i></i>${esc(x.name)}<small>${esc(x.level)}</small></div>
+        <b>${esc(x.value)}</b>
+        ${vizBar}
+        <span>${esc(x.note)}</span></div>`;
+    };
     const evidence = (k,v) => `<div class="six-line"><b>${esc(k)}</b><span>${esc(v)}</span></div>`;
     const signed = x => x==null ? '—' : (x>=0?'+':'') + Number(x).toFixed(3);
     const seq = (run.challengeEvidence || []).map(r=>evidence(
       '第 '+(r.index<3?'一':'二')+'批 · '+(r.index%3+1),
       r.winner ? r.winner+' · 声明分差 '+signed(r.claimGap)+' · 近邻距离 '+Number(r.distance).toFixed(3)+(r.shapeOk?'':' · 形态异常')+(r.raw_out_of_range_count?' · 存在越界数值':'') : '有效数字不足')).join('');
-    const grouped = data => (data||[]).map(i=>i.test+(i.passed==null?'缺测':' '+(i.passed?'✓':'×'))).join(' / ');
+    const grouped = data => (data||[]).map(i=>i.test+(i.passed==null?'缺测':'\u00a0'+(i.passed?'✓':'×'))).join(' / ');
     const total = a ? (run.simulated?'离线回放 · ':'本轮 ') + a.requests + ' 步' : '快速归因';
+    const radarHtml = buildRadarSvg(run, prevRun);
+    const gridChecks = checks;
     return `<section class="six-report" aria-label="五项核验">
       <header><strong>五项核验</strong><span>${esc(total)}</span>
         <button type="button" class="fp-mini-btn" data-six="proof" aria-expanded="${open}" aria-controls="six-why">${open?'收起依据 ↑':'查看依据 ↓'}</button></header>
-      <div class="six-grid">${checks.map(card).join('')}</div>
+      <div class="six-viz-layout">
+        <div class="six-grid">${gridChecks.map(card).join('')}</div>
+        ${radarHtml}
+      </div>
       <div id="six-why" class="six-why" ${open?'':'hidden'}>
        ${evidence('参考来源',(run.referenceSource || '—')+' · '+(run.simulated?(a?'数值回放，其他项为模拟':'离线演示'):'当前采样')+' · '+(run.claimedRef || '声明未覆盖'))}
        ${a ? evidence('分批首选',a.batchTops.map(x=>x||'缺测').join(' → ')) : ''}
@@ -1058,19 +1646,24 @@
 
   function renderIdentResult(ident) {
     const box = $('fp-ident-result');
+    const samplesHost = $('fp-ident-samples-host');
     if (!box) return;
     const runs = ident?.runs || [];
     if (!runs.length) {
       box.innerHTML = '<div class="muted-label" style="padding:18px 4px">尚未执行模型身份盲测。可在左侧选择 HTTP API、本机 CLI 或桌面端回采，比对内置 161 模型行为指纹库与 280 模型分词器词表库。</div>';
+      if (samplesHost) { samplesHost.innerHTML = ''; samplesHost.classList.add('hidden'); }
       return;
     }
     if (!local.selectedIdentId || !runs.some((r) => r.id === local.selectedIdentId)) {
       local.selectedIdentId = runs[0].id;
     }
-    const run = runs.find((r) => r.id === local.selectedIdentId) || runs[0];
+    const runIdx = Math.max(0, runs.findIndex((r) => r.id === local.selectedIdentId));
+    const run = runs[runIdx] || runs[0];
+    const prevRun = runs.slice(runIdx + 1).find((r) => !run.channel || !r.channel || r.channel === run.channel) || null;
     const isDubias = run.metricMode === 'prob' || run.engine === 'dubias';
     const topMatches = run.topMatches || [];
     const top1 = topMatches[0] || null;
+    const top2 = topMatches[1] || null;
     const threshold = run.threshold==null ? null : Number(run.threshold);
     const thLabel = threshold==null ? '阈值不适用' : '阈值 ≤ '+threshold.toFixed(3);
     const customList = ident?.bank?.customList || [];
@@ -1097,6 +1690,41 @@
       </div>
     ` : '';
 
+    // Hero KPI telemetry metrics (unified semantic tone, plain-language copy)
+    const isInvalid = _isInvalidRun(run);
+    const top1Pct = _runTopPct(run);
+    const top2Pct = top2 ? (isDubias ? Number(top2.probabilityPct ?? top2.probPct ?? 0) : Number(top2.similarityPct ?? 0)) : 0;
+    const marginVal = top1 && top2 ? Math.max(0, top1Pct - top2Pct) : 0;
+    const marginTone = (isInvalid || run.openSetRejected) ? 'muted' : (marginVal >= 45 ? 'ok' : (marginVal >= 15 ? 'warn' : 'alert'));
+    let heroMetricHtml = '';
+    if (run.verdict !== 'INCONCLUSIVE' && top1 && top2) {
+      const marginStr = marginVal.toFixed(1);
+      const isClose = marginVal < 15;
+      const heroMetricText = run.openSetRejected
+        ? `虽领先第二名 ${marginStr} 个百分点，但疑似未收录模型`
+        : isInvalid
+          ? (isClose ? `首批仅领先第二名 ${marginStr} 个百分点` : `首批领先第二名 ${marginStr} 个百分点`)
+          : (isClose ? `仅领先第二名 ${marginStr} 个百分点` : `领先第二名 ${marginStr} 个百分点`);
+      const top1Short = (top1.model || '').split('/').pop();
+      const top2Short = (top2.model || '').split('/').pop();
+      const scoreDetail = (isDubias && top1.score != null && top2.score != null)
+        ? `；原始特征分比第二名高 ${(Number(top1.score) - Number(top2.score)).toFixed(2)}`
+        : '';
+      const stateDetail = run.openSetRejected
+        ? '。整体相似度未达库内判定线，疑似新模型或未收录模型。'
+        : (isInvalid ? '。本轮未凑齐两批有效样本，仅作首批参考，暂不作最终定论。' : '。');
+      const heroMetricTitle = `第一名 ${top1Short}（${top1Pct.toFixed(1)}%）比第二名 ${top2Short}（${top2Pct.toFixed(1)}%）高 ${marginStr} 个百分点${scoreDetail}${stateDetail}`;
+      heroMetricHtml = `<span class="fp-hero-metric num" data-tone="${marginTone}" title="${esc(heroMetricTitle)}">${esc(heroMetricText)}</span>`;
+    }
+    const tok = run.tokenizer || {};
+    const respModel = (run.responseModels || [])[0] || '';
+    const claimedShort = (run.claimedModel || '').split('/').pop().toLowerCase();
+    const respShort = respModel.split('/').pop().toLowerCase();
+    const idAligned = Boolean(claimedShort && respShort && (claimedShort === respShort || respShort.includes(claimedShort) || claimedShort.includes(respShort)));
+    const respChipVal = !respModel ? '未回传标识' : (idAligned ? '响应标识一致' : `响应 ${respModel.split('/').pop()}`);
+    const respChipTone = !respModel ? 'muted' : (idAligned ? 'ok' : 'warn');
+
+    const maxScore = Math.max(0.01, ...topMatches.map((m) => Math.max(0, Number(m.score ?? 0))));
     const renderRank = (m, conflict = false) => {
       const claimed = run.claimedRef === m.model;
       const vendor = m.source === 'custom' ? '本机自收录' : m.vendorName;
@@ -1104,17 +1732,22 @@
         const pct = Math.max(0, Math.min(100, Number(m.probabilityPct ?? m.probPct ?? 0)));
         const over = conflict ? true : Boolean(run.openSetRejected);
         const note = conflict ? '声明批次 · 未居首位' : (claimed ? '声明型号' : vendor);
-        const scoreVal = m.score != null && Number.isFinite(Number(m.score)) ? Number(m.score).toFixed(2) : '—';
+        const scoreNum = m.score != null && Number.isFinite(Number(m.score)) ? Number(m.score) : null;
+        const scoreVal = scoreNum != null ? scoreNum.toFixed(2) : '—';
+        const scoreRatio = scoreNum != null ? Math.max(4, Math.min(100, (scoreNum / maxScore) * 100)) : 0;
         const pctTxt = m.probability == null ? '未标定' : pct >= 10 || pct === 0 ? `${pct.toFixed(0)}%` : `${pct.toFixed(1)}%`;
         return `
-          <div class="fp-rank-row" data-top="${m === top1 && !over && run.tone==='ok'}" data-conflict="${conflict}">
+          <div class="fp-rank-row" data-top="${m === top1 && !over && run.tone==='ok'}" data-claimed="${claimed}" data-conflict="${conflict}">
             <span class="fp-rank-num num">#${m.rank}</span>
             <div class="fp-rank-name">
               <span class="fp-rank-id" title="${esc(m.model)}">${esc(m.model)}</span>
-              <span class="fp-badge" data-tone="${conflict ? 'alert' : 'muted'}">${esc(note)}</span>
+              <span class="fp-badge" data-tone="${conflict ? 'alert' : (claimed ? 'accent' : 'muted')}">${esc(note)}</span>
             </div>
             <div class="fp-rank-bar-wrap">
-              <div class="fp-rank-bar"><div class="fp-rank-bar-fill" style="width:${pct}%"></div></div>
+              <div class="fp-rank-bars-dual">
+                <div class="fp-rank-bar"><div class="fp-rank-bar-fill" style="width:${pct}%"></div></div>
+                ${scoreNum != null ? `<div class="fp-rank-score-bar" title="相对特征得分 ${scoreVal}"><i style="width:${scoreRatio.toFixed(1)}%"></i></div>` : ''}
+              </div>
               <span class="num">${pctTxt}</span>
             </div>
             <span class="fp-rank-jsd num" data-over="${over}" title="Dubias 原始排名分差前的特征得分">${scoreVal}</span>
@@ -1124,11 +1757,11 @@
       const pct = Math.max(0, Math.min(100, Number(m.similarityPct || 0)));
       const note = conflict ? (over ? '声明参考 · 严重偏离' : '声明参考 · 排名靠后') : (claimed ? '声明型号' : vendor);
       return `
-        <div class="fp-rank-row" data-top="${m === top1 && !over && run.tone==='ok'}" data-conflict="${conflict}">
+        <div class="fp-rank-row" data-top="${m === top1 && !over && run.tone==='ok'}" data-claimed="${claimed}" data-conflict="${conflict}">
           <span class="fp-rank-num num">#${m.rank}</span>
           <div class="fp-rank-name">
             <span class="fp-rank-id" title="${esc(m.model)}">${esc(m.model)}</span>
-            <span class="fp-badge" data-tone="${conflict && over ? 'alert' : 'muted'}">${esc(note)}</span>
+            <span class="fp-badge" data-tone="${conflict && over ? 'alert' : (claimed ? 'accent' : 'muted')}">${esc(note)}</span>
           </div>
           <div class="fp-rank-bar-wrap">
             <div class="fp-rank-bar"><div class="fp-rank-bar-fill" style="width:${pct}%"></div></div>
@@ -1141,7 +1774,6 @@
     const claimedOutsideTop5 = run.claimedMatch && !topMatches.some(m => m.model === run.claimedMatch.model);
     const claimedConflictRow = claimedOutsideTop5 ? renderRank(run.claimedMatch, true) : '';
 
-    const tok = run.tokenizer || {};
     let tokHtml = '';
     if (tok.supported) {
       const tv = tok.verdict || {};
@@ -1181,41 +1813,61 @@
         </div>
       `).join('');
 
+      const idBadge = `<span class="fp-badge" data-tone="${respChipTone}" title="声明 ${esc(run.claimedModel || '未指定')} / 响应 ${esc(respModel || '未回传')}">${esc(respChipVal)}</span>`;
       tokHtml = `
         <div class="fp-tok-card">
           <div class="fp-tok-head">
-            <strong>分词器贝叶斯后验（Dubias 280 词表库 · ${tok.answered || 0} 探针）</strong>
-            <div class="fp-row-actions">${claimChip}${driftChip}</div>
+            <strong>分词器后验与标识核验（280 词表 · ${tok.answered || 0} 探针）</strong>
+            <div class="fp-row-actions">${idBadge}${claimChip}${driftChip}</div>
           </div>
           <div class="fp-tok-bars">${barsHtml}</div>
           ${run.crossCheck ? `<div class="fp-tok-note">交叉印证：${esc(run.crossCheck.note)}</div>` : ''}
         </div>
       `;
     } else {
+      const idBadge = `<span class="fp-badge" data-tone="${respChipTone}">${esc(respChipVal)}</span>`;
       tokHtml = `
         <div class="fp-tok-card">
-          <div class="fp-tok-head"><strong>分词器贝叶斯后验</strong><span class="fp-badge" data-tone="muted">已跳过</span></div>
+          <div class="fp-tok-head"><strong>分词器后验与标识核验</strong><div class="fp-row-actions">${idBadge}<span class="fp-badge" data-tone="muted">词表已跳过</span></div></div>
           <div class="fp-tok-note">${esc(tok.reason || '当前通道未启用分词器后验。')}</div>
         </div>
       `;
     }
 
-    const cellsHtml = (run.cells || []).map((c) => {
-      const cid = String(c.id || '');
-      const label = cid.startsWith('dubias-ch')
-        ? `挑战 #${cid.slice('dubias-ch'.length)}`
-        : cid.replace('-random', '').replace('|', ' · ');
-      return `
-      <span class="fp-cell-chip num" title="${esc(cid)} · 有效 ${c.valid}/${c.requested}">
-        <span>${esc(label)}</span>
-        <strong dir="auto">${esc(c.mode)}</strong><span>${c.valid}/${c.requested}</span>
-      </span>`;
-    }).join('');
+    // Render challenge/sample cells cleanly into left rail below the blind-test form
+    const cellsList = run.cells || [];
+    if (samplesHost) {
+      if (cellsList.length) {
+        const sampleItems = cellsList.map((c) => {
+          const cid = String(c.id || '');
+          const label = cid.startsWith('dubias-ch')
+            ? `挑战 #${cid.slice('dubias-ch'.length)}`
+            : cid.replace(/^challenge-/i, '挑战 #').replace('-random', '').replace('|', ' · ');
+          const ok = Number(c.valid || 0) >= Number(c.requested || 1) && !String(c.mode || '').includes('失败');
+          return `
+            <div class="fp-sample-item" title="${esc(cid)} · ${esc(c.mode)} · 有效 ${c.valid}/${c.requested}">
+              <span class="fp-sample-name"><i class="fp-hist-dot" style="background:${ok ? 'var(--success)' : 'var(--warning)'}"></i>${esc(label)}</span>
+              <strong class="fp-sample-mode" data-ok="${ok}" dir="auto">${esc(c.mode)}</strong>
+              <span class="fp-sample-ratio num">${c.valid}/${c.requested}</span>
+            </div>`;
+        }).join('');
+        samplesHost.innerHTML = `
+          <div class="fp-samples-head">
+            <strong>本轮采样探针</strong>
+            <span class="fp-badge num" data-tone="${run.samplesValid >= run.samplesRequested ? 'ok' : 'warn'}">有效 ${run.samplesValid}/${run.samplesRequested}</span>
+          </div>
+          <div class="fp-samples-list">${sampleItems}</div>`;
+        samplesHost.classList.remove('hidden');
+      } else {
+        samplesHost.innerHTML = '';
+        samplesHost.classList.add('hidden');
+      }
+    }
 
     const histHtml = runs.slice(0, 6).map((r) => {
-      const top1 = r.topMatches?.[0];
-      const topShort = (top1?.model || '—').split('/').pop();
-      const topDisp = (top1?.displayName || '').trim();
+      const rTop1 = r.topMatches?.[0];
+      const topShort = (rTop1?.model || '—').split('/').pop();
+      const topDisp = (rTop1?.displayName || '').trim();
       const tag = r.mode === 'desktop' ? '桌面' : (r.openSetRejected ? '拒识' : (r.verdictLabel || '盲测').replace('模型真身', '').split(' / ')[0]);
       const hasTopInTag = topShort !== '—' && (
         tag.toLowerCase().includes(topShort.toLowerCase()) ||
@@ -1224,27 +1876,32 @@
       const chipText = hasTopInTag ? tag : `${tag} · ${topShort}`;
       return `
         <button type="button" class="fp-hist-chip" data-fp-ident="${esc(r.id)}" aria-selected="${String(r.id === run.id)}">
-          ${esc(chipText)}${r.simulated ? ' · 模拟' : ''}
+          <i class="fp-hist-dot" style="background:${_toneColorVar(r.tone)}"></i>${esc(chipText)}${r.simulated ? ' · 模拟' : ''}
         </button>
       `;
     }).join('');
 
     const metaRight = isDubias
-      ? `Dubias v2 · ${run.totalBankCompared ?? 83} 旗舰 · 有效回答 ${run.samplesValid}/${run.samplesRequested}`
-      : `${thLabel}${run.eerPct==null?"":" · 参考库 EER "+run.eerPct+"%"} · 样本 ${run.samplesValid}/${run.samplesRequested}`;
+      ? `Dubias v2 · ${run.totalBankCompared ?? 83} 旗舰 · 有效 ${run.samplesValid}/${run.samplesRequested}`
+      : `${thLabel}${run.eerPct==null?"":" · EER "+run.eerPct+"%"} · 样本 ${run.samplesValid}/${run.samplesRequested}`;
     const rankHeading = isDubias
-      ? `Top-5 · ${run.audit?'首批 ':''}Dubias 闭集（${run.totalBankCompared ?? 83} 型号）`
-      : `Top-5 · Pamela 行为分布（${run.totalBankCompared ?? 161} 参考）`;
+      ? `Top-5 · ${run.audit?'首批 ':''}Dubias 闭集（${run.totalBankCompared ?? 83}）`
+      : `Top-5 · Pamela 分布（${run.totalBankCompared ?? 161}）`;
     const rankHeadCols = isDubias
-      ? '<span>排名</span><span>候选模型</span><span>权重</span><span>得分</span>'
+      ? '<span>排名</span><span>候选模型</span><span>权重 / 得分</span><span>得分</span>'
       : '<span>排名</span><span>候选模型</span><span>相似度</span><span>JSD</span>';
     const dc = run.driftCompare || null;
     const driftTone = dc ? (dc.status === 'alert' ? 'alert' : (dc.status === 'warn' ? 'warn' : 'ok')) : 'muted';
     const driftBadgeLabel = dc ? (dc.status === 'alert' ? '跨时间异动' : (dc.status === 'warn' ? '指标波动' : '首选未变')) : '';
-    const driftHtml = dc ? `
-      <div class="fp-drift-card" data-status="${esc(dc.status)}">
-        <span><span class="fp-badge" data-tone="${driftTone}">${esc(driftBadgeLabel)}</span> ${esc(dc.summary)}</span>
-        ${dc.latencyDeltaPct != null ? `<span class="num muted-label">耗时变化 ${dc.latencyDeltaPct >= 0 ? '+' : ''}${dc.latencyDeltaPct}%</span>` : ''}
+    const sparkHtml = buildTrendSparklineSvg(runs, run);
+    const driftHtml = (dc || sparkHtml) ? `
+      <div class="fp-drift-card fp-drift-viz" data-status="${esc(dc?.status || 'stable')}">
+        <div class="fp-drift-main">
+          ${dc ? `<span><span class="fp-badge" data-tone="${driftTone}">${esc(driftBadgeLabel)}</span> ${esc(dc.summary)}</span>`
+            : `<span class="muted-label">历次盲测置信度轨迹</span>`}
+          ${dc?.latencyDeltaPct != null ? `<span class="fp-delta-pill num">耗时 ${dc.latencyDeltaPct >= 0 ? '+' : ''}${dc.latencyDeltaPct}%</span>` : ''}
+        </div>
+        ${sparkHtml}
       </div>
     ` : '';
     const enrollBtnHtml = isDubias ? '' : `
@@ -1253,43 +1910,62 @@
       </button>
     `;
 
+    const needsRetest = _needsRetest(run);
+    const routeCheck = (run.checks || []).find((c) => String(c.name || '').includes('混合路由')) || null;
+    const summaryText = routeCheck
+      ? `混合路由 · ${routeCheck.value}：${routeCheck.note}`
+      : (run.summary || '');
+    const summaryTitle = routeCheck && run.summary ? `原判定说明：${run.summary}` : '';
+    const summaryAlert = routeCheck ? routeCheck.tone === 'alert' : run.verdict === 'SUSPECTED_ROUTING';
+    const summaryTone = summaryAlert ? 'alert' : (routeCheck?.tone === 'warn' ? 'warn' : '');
     box.innerHTML = `
-      <div class="fp-ident-hero">
-        <div class="fp-result-title">
-          <div class="fp-ident-caption">
-            <span class="fp-badge" data-tone="${esc(run.tone || 'muted')}">${esc(run.verdictLabel)}</span>
-            <span>${esc(source)}${run.simulated ? ' · 离线演示' : ''}</span>
-            ${run.groupName && run.groupModelName ? `<span class="fp-badge" data-tone="accent">${esc(run.groupName)} / ${esc(run.groupModelName)}</span>` : ''}
+      <div class="fp-viz-hero" data-tone="accent">
+        <div class="fp-hero-top">
+          ${buildConfidenceRingSvg(top1Pct, 'accent', isInvalid, needsRetest)}
+          <div class="fp-result-title">
+            <div class="fp-ident-caption">
+              <span class="fp-badge" data-tone="${esc(run.tone || 'muted')}">${esc(run.verdictLabel)}</span>
+              <span>${esc(source)}${run.simulated ? ' · 离线演示' : ''}</span>
+              ${run.groupName && run.groupModelName ? `<span class="fp-badge" data-tone="accent">${esc(run.groupName)} / ${esc(run.groupModelName)}</span>` : ''}
+            </div>
+            <div class="fp-ident-anchor">
+              <span>${run.openSetRejected ? '最接近候选' : isInvalid ? '首批最像' : '首选模型'}</span>
+              <strong class="fp-ident-model">${esc(headlineModel)}</strong>
+              ${heroMetricHtml}
+            </div>
           </div>
-          <div class="fp-ident-anchor">
-            <span>${run.openSetRejected ? '最近候选' : run.audit ? '首批候选' : 'Top-1'}</span>
-            <strong class="fp-ident-model">${esc(headlineModel)}</strong>
+          <div class="fp-row-actions">
+            <button type="button" class="soft-btn" id="fp-ident-snapshot-btn" data-run-id="${esc(run.id)}" ${isPinnedSnapshot || run.canSnapshot === false ? 'disabled' : ''} title="${esc(snapTargetHint)}">
+              ${isPinnedSnapshot ? '已存为信道快照' : '设为信道快照'}
+            </button>
+            ${enrollBtnHtml}
           </div>
         </div>
-        <div class="fp-row-actions">
-          <button type="button" class="soft-btn" id="fp-ident-snapshot-btn" data-run-id="${esc(run.id)}" ${isPinnedSnapshot || run.canSnapshot === false ? 'disabled' : ''} title="${esc(snapTargetHint)}">
-            ${isPinnedSnapshot ? '已存为信道快照' : '设为信道快照'}
-          </button>
-          ${enrollBtnHtml}
+        ${buildStackedDistBar(topMatches, isDubias, run)}
+        <div class="fp-viz-summary" data-alert="${String(summaryAlert)}" data-tone="${esc(summaryTone)}" title="${esc(summaryTitle)}">
+          <span>${esc(summaryText)}</span>
+          <span class="num muted-label">${esc(metaRight)}</span>
         </div>
       </div>
       ${enrollBarHtml}
-      <div class="fp-diff-banner" data-alert="${String(['SUSPECTED_SWAP','SUSPECTED_ROUTING'].includes(run.verdict))}">
-        <span>${esc(run.summary)}</span>
-        <span class="num muted-label">${esc(metaRight)}</span>
-      </div>
-      ${checkPanel(run)}
+      ${checkPanel(run, prevRun)}
       ${driftHtml}
-      <div class="fp-sub-heading">
-        <strong>${esc(rankHeading)}</strong>
-        <span>声明 ${esc(run.claimedModel || '未指定')} · 响应模型 ${esc((run.responseModels || [])[0] || '—')}</span>
+      <div class="fp-evidence-split">
+        <div class="fp-evidence-col">
+          <div class="fp-sub-heading">
+            <strong>${esc(rankHeading)}</strong>
+            <span>声明 ${esc((run.claimedModel || '未指定').split('/').pop())}</span>
+          </div>
+          <div class="fp-rank-head">${rankHeadCols}</div>
+          <div class="fp-rank-list">${rankRows}${claimedConflictRow}</div>
+        </div>
+        <div class="fp-evidence-col fp-evidence-side">
+          ${tokHtml}
+        </div>
       </div>
-      <div class="fp-rank-head">${rankHeadCols}</div>
-      <div class="fp-rank-list">${rankRows}${claimedConflictRow}</div>
-      ${tokHtml}
-      <div class="fp-cells-strip">${cellsHtml}</div>
-      <div class="fp-history-bar"><span class="muted-label" style="font-size:11px">最近盲测：</span>${histHtml}</div>
+      <div class="fp-history-bar"><span class="muted-label" style="font-size:13px">最近盲测：</span>${histHtml}</div>
     `;
+    paintRadarCanvases(box);
   }
 
   function resultStatus(name,status,kind) {
@@ -1400,7 +2076,7 @@
       ${interrupt}
       ${diffBanner}
       <div class="fp-probe-list">${probesHtml}</div>
-      <div class="fp-history-bar"><span class="muted-label" style="font-size:11px">最近探针：</span>${histHtml}</div>
+      <div class="fp-history-bar"><span class="muted-label" style="font-size:13px">最近探针：</span>${histHtml}</div>
     `;
   }
 
@@ -1414,6 +2090,8 @@
       }
     }
     local.data = data;
+    if (data.customProviders) applyCustomProvidersPayload(data.customProviders);
+    else renderProviderUI();
     if (data.progress) local.progress = data.progress;
     syncGroupControls(data.identification);
     renderKpis(data.summary, data.identification);
@@ -1422,7 +2100,6 @@
     renderIdentResult(data.identification);
     renderProbeResult(data.probeRuns, data.probeBaselines);
     renderDesktopHarvestPanel(data.desktopHarvest);
-    renderDesktopToolsTab(data.localProxy, data.mcp);
     syncFormVisibility();
     if (local.bankOpen) refreshBankList();
   }
@@ -1464,9 +2141,9 @@
     local.onToast(`已将 ${row.name} 带入 L1 盲测工作台`);
   }
 
-  async function apiPost(url, bodyObj) {
+  async function apiPost(url, bodyObj, signal) {
     const res = await fetch(url, {
-      method: 'POST',
+      signal, method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Bench-Fingerprint': '1' },
       body: JSON.stringify(bodyObj || {}),
     });
@@ -1512,19 +2189,27 @@
   }
 
   async function fetchEndpointModels(scope) {
-    if (local.fetchingModels) return;
+    if (local.fetchingModels) {
+      if (scope === local.fetchScope) local.modelController?.abort();
+      return;
+    }
     const isIdent = scope === 'identify';
     const btn = $(isIdent ? 'fp-id-fetch-models' : 'fp-probe-fetch-models');
     const protocol = $(isIdent ? 'fp-id-protocol' : 'fp-protocol-select')?.value || 'openai';
     const provider = local.provider;
+    const controller = new AbortController();
+    local.modelController = controller;
+    local.fetchScope = scope;
+    let expired = false;
+    const timer = setTimeout(() => { expired = true; controller.abort(); }, 11000);
     local.fetchingModels = true;
     syncProviderLock();
     if (btn) {
-      btn.disabled = true;
-      btn.textContent = '拉取中…';
+      btn.textContent = '取消拉取';
     }
     try {
-      const body = await apiPost('/api/fingerprint/models', { protocol, ...httpConfig() });
+      const body = await apiPost('/api/fingerprint/models', { protocol, ...httpConfig() }, controller.signal);
+      if (controller.signal.aborted) throw new DOMException('Cancelled','AbortError');
       if (provider !== local.provider || protocol !== $(isIdent ? 'fp-id-protocol' : 'fp-protocol-select').value) return;
       const models = Array.isArray(body.models) ? body.models : [];
       local.fetchedModels[scope] = models;
@@ -1545,8 +2230,13 @@
         local.onToast(`已拉取 ${models.length} 个可用模型`);
       }
     } catch (err) {
-      local.onToast(`拉取模型失败：${err.message}`);
+      local.onToast(controller.signal.aborted
+        ? (expired ? '拉取超时，请检查接口后重试' : '已取消拉取')
+        : '拉取模型失败：' + err.message);
     } finally {
+      clearTimeout(timer);
+      local.modelController = null;
+      local.fetchScope = null;
       local.fetchingModels = false;
       syncProviderLock();
       if (btn) {
@@ -1623,52 +2313,6 @@
       local.onToast(`已解析 ${body.added} 条桌面端样本并更新 Top-5 归因`);
     } catch (err) {
       local.onToast(`解析失败：${err.message}`);
-    }
-  }
-
-  async function toggleLocalProxy() {
-    if (local.proxyBusy) return;
-    local.proxyBusy = true;
-    syncFormVisibility();
-    try {
-      const running = Boolean(local.data?.localProxy?.running);
-      if (running) {
-        const body = await apiPost('/api/fingerprint/proxy/stop', {});
-        if (body.overview) render(body.overview);
-        local.onToast('已停止本机 127.0.0.1 观测代理');
-      } else {
-        const body = await apiPost('/api/fingerprint/proxy/start', {
-          upstreamUrl: $('fp-proxy-upstream')?.value || '',
-          port: Number($('fp-proxy-port')?.value || 0),
-        });
-        if (body.overview) render(body.overview);
-        local.onToast(`本机观测代理已启动：${body.proxy?.listenUrl || ''}`);
-      }
-    } catch (err) {
-      local.onToast(`代理操作失败：${err.message}`);
-    } finally {
-      local.proxyBusy = false;
-      syncFormVisibility();
-    }
-  }
-
-  async function clearLocalProxy() {
-    try {
-      const body = await apiPost('/api/fingerprint/proxy/clear', {});
-      if (body.overview) render(body.overview);
-      local.onToast('已清空代理观测记录');
-    } catch (err) {
-      local.onToast(`清空失败：${err.message}`);
-    }
-  }
-
-  async function simulateLocalProxy() {
-    try {
-      const body = await apiPost('/api/fingerprint/proxy/simulate', {});
-      if (body.overview) render(body.overview);
-      local.onToast('已注入 3 条桌面端代理观测演示样本');
-    } catch (err) {
-      local.onToast(`模拟失败：${err.message}`);
     }
   }
 
@@ -1921,6 +2565,12 @@
   function bind({ onToast } = {}) {
     bindProvider();
     if (typeof onToast === 'function') local.onToast = onToast;
+    window.addEventListener('ab:fp-viz-mode', () => {
+      if (local.data?.identification) renderIdentResult(local.data.identification);
+    });
+    window.addEventListener('ab:theme-changed', () => {
+      requestAnimationFrame(() => paintRadarCanvases($('fp-ident-result')));
+    });
 
     document.querySelectorAll('#fp-filter-bar [data-fp-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2031,7 +2681,6 @@
 
     $('fp-tab-identify')?.addEventListener('click', () => { local.activeTab = 'identify'; syncFormVisibility(); syncChannelView(); });
     $('fp-tab-probe')?.addEventListener('click', () => { local.activeTab = 'probe'; syncFormVisibility(); syncChannelView(); });
-    $('fp-tab-desktop-tools')?.addEventListener('click', () => { local.activeTab = 'desktop-tools'; syncFormVisibility(); syncChannelView(); });
 
     // Blind Identification controls
     $('fp-id-mode-http')?.addEventListener('click', () => { local.identMode = 'http'; syncFormVisibility(); syncChannelView(); });
@@ -2098,14 +2747,6 @@
     $('fp-desk-harvest-btn')?.addEventListener('click', desktopHarvestLogs);
     $('fp-desk-paste-btn')?.addEventListener('click', desktopPasteAnalyze);
 
-    // Local Proxy & MCP controls
-    $('fp-proxy-toggle-btn')?.addEventListener('click', toggleLocalProxy);
-    $('fp-proxy-clear-btn')?.addEventListener('click', clearLocalProxy);
-    $('fp-proxy-sim-btn')?.addEventListener('click', simulateLocalProxy);
-    $('fp-proxy-copy-btn')?.addEventListener('click', (event) => copyText(local.data?.localProxy?.listenUrl || '', '本地观测代理地址', event.currentTarget));
-    $('fp-copy-mcp-btn')?.addEventListener('click', (event) => copyText($('fp-mcp-json')?.value || '', 'MCP 配置 JSON', event.currentTarget));
-    $('fp-copy-skill-btn')?.addEventListener('click', (event) => copyText($('fp-mcp-skill')?.value || '', '会话内自测指令', event.currentTarget));
-
     $('fp-id-sim-select')?.addEventListener('change', (ev) => {
       const sc = ev.target.value;
       local.identSim = sc;
@@ -2149,14 +2790,6 @@
     setInterval(() => {
       if (document.body.dataset.activePage !== 'fingerprint' || document.hidden) return;
       renderEtaBanners();
-      if (local.data?.localProxy?.running && local.activeTab === 'desktop-tools') {
-        fetch('/api/fingerprint/proxy').then((r) => (r.ok ? r.json() : null)).then((px) => {
-          if (px && local.data) {
-            local.data.localProxy = px;
-            renderDesktopToolsTab(px, local.data.mcp);
-          }
-        }).catch(() => {});
-      }
     }, 10000);
 
     const page = $('page-fingerprint');
@@ -2289,17 +2922,13 @@
         $('page-fingerprint').scrollTop=0;
         if (local.proofId) $('six-why').scrollIntoView({block:'center',behavior:'instant'});
       } else if (target.startsWith('fingerprint-provider')) {
-        local.activeTab='probe';
-        local.probeMode='http';
-        local.probeSuite='quick';
+        local.activeTab = 'probe';
+        local.probeMode = 'http';
+        local.probeSuite = 'quick';
         syncFormVisibility();
-        setProviderOpen(true);
-        if (!target.endsWith('-open')) selectProvider($('fp-provider-drawer').querySelector(target.endsWith('-custom') ? '[data-provider=custom]' : target.endsWith('-d1') ? '[data-provider=d1]' : '[data-provider=go]'));
-        if (local.data?.isCapture) {
-          $('fp-provider-toggle').blur();
-          if (!$('fp-provider-drawer').hidden) document.activeElement?.blur();
-        }
-        $('page-fingerprint').scrollTop=0;
+        if (target.endsWith('-settings')) openProviderModal();
+        else if (local.providers.length) setProviderOpen(true);
+        $('page-fingerprint').scrollTop = 0;
       } else if (target === 'fingerprint-budget' || target === 'fingerprint-quick') {
         local.activeTab = 'probe';
         local.probeMode = 'http';
@@ -2327,10 +2956,6 @@
       } else if (target === 'fingerprint-desktop') {
         local.activeTab = 'identify';
         local.identMode = 'desktop';
-        syncFormVisibility();
-        $('page-fingerprint').scrollTop = 0;
-      } else if (target === 'fingerprint-proxy') {
-        local.activeTab = 'desktop-tools';
         syncFormVisibility();
         $('page-fingerprint').scrollTop = 0;
       } else if (target === 'fingerprint-l0') {

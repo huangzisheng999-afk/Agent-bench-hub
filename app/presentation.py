@@ -182,7 +182,20 @@ def _label(mapping, value, fallback=None):
     return mapping.get(str(value), fallback or '其他')
 
 
-def agent_name(agent): return _label(AGENT_NAMES, agent, '未知 Agent')
+def agent_name(agent):
+    if not agent:
+        return '未知 Agent'
+    key = str(agent)
+    if key in AGENT_NAMES:
+        return AGENT_NAMES[key]
+    try:
+        import agent_registry as _AR
+        spec = _AR.get_spec(key)
+        if spec is not None:
+            return spec.label
+    except Exception:
+        pass
+    return '未知 Agent'
 def suite_name(suite): return _label(SUITE_NAMES, suite, '其他基准')
 def split_name(split): return _label(SPLIT_NAMES, split, '其他题集')
 def condition_name(condition): return _label(CONDITION_NAMES, condition, '其他条件')

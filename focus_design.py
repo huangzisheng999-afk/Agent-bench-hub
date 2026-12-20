@@ -10,7 +10,7 @@ from collab_design import HEX, MAX_UPLOAD
 PAGE = 'Agent Bench · 苔石工作台'
 BASELINE = Path(__file__).with_name('focus-baseline.json')
 KEYS = frozenset('sidebar brand nav source banner gauge metrics analysis track bar scope table drawer model warning meter provider providerpick customapi sixcell sixproof'.split())
-LINES={'arc','ice','rain','cloud','sun','bolt','sunlight','mist','beam'}
+LINES={'arc','ice','rain','cloud','sun','sunlight','beam'}
 TAG = re.compile(r'\[bench\.focus\.([a-z]+)\]$')
 
 
@@ -38,6 +38,21 @@ def read_focus(blob):
         if len(pages)==1 and pages[0][1]==CONTROLS:
             return {'controls': read_controls(read(f) for f in files
                     if f.filename.startswith(pages[0][0]) and f.filename.endswith('.json'))}
+        if len(pages) == 1:
+            import instrument_design
+            prefix, name = pages[0]
+            try:
+                if name in (instrument_design.PAGE, instrument_design.RAIN_PAGE,
+                            instrument_design.LEGACY_RAIN_PAGE, instrument_design.SNOW_PAGE):
+                    return {'instruments': instrument_design.read_instruments(
+                        (read(f) for f in files if f.filename.startswith(prefix) and f.filename.endswith('.json')),
+                        rain=name in (instrument_design.RAIN_PAGE, instrument_design.LEGACY_RAIN_PAGE),
+                        legacy=name == instrument_design.LEGACY_RAIN_PAGE,
+                        snow=name == instrument_design.SNOW_PAGE)}
+                if original := instrument_design.read_original(blob, name):
+                    return {'instruments': original}
+            except (IndexError, AttributeError, OverflowError) as exc:
+                raise ValueError('Invalid instrument properties') from exc
         pages = [prefix for prefix,name in pages if name==PAGE]
         if len(pages) != 1:
             raise ValueError('Missing design page')
@@ -50,21 +65,26 @@ def read_focus(blob):
             if not match:
                 continue
             key = match[1]
+            # Obsolete paint tags are inert in earlier workbench exports.
+            if key in ('mist','bolt'):
+                continue
             if key in values: raise ValueError('Duplicate binding')
             if key in LINES:
                 if item.get('type')!='path': raise ValueError('Path required')
-                channel = 'fill' if key in ('cloud','sun','sunlight','mist') else 'stroke'
+                channel = 'fill' if key in ('cloud','sun','sunlight') else 'stroke'
+                if key=='beam' and item.get('fills') and not item.get('strokes'):
+                    channel='fill'
                 parts=item.get(channel+'s')
                 if not isinstance(parts,list) or len(parts)!=1 or not isinstance(parts[0],dict):
                     raise ValueError('Solid paint required')
                 paint=parts[0]
                 if key=='beam':
-                    opacity=paint.get('strokeOpacity',1)
+                    opacity=paint.get(channel+'Opacity',1)
                     if type(opacity) not in (int,float) or not 0<=opacity<=1:
                         raise ValueError('Invalid beam opacity')
                     values[key]=opacity
                     continue
-                if key in ('sunlight','mist'):
+                if key == 'sunlight' or (key=='cloud' and paint.get('fillColorGradient')):
                     gradient=paint.get('fillColorGradient')
                     stops=gradient.get('stops') if isinstance(gradient,dict) else None
                     if not isinstance(stops,list) or not stops or not isinstance(stops[0],dict):

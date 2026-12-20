@@ -1,8 +1,9 @@
 @echo off
+setlocal
 cd /d "%~dp0"
-if exist ".venv\Scripts\python.exe" (
-  ".venv\Scripts\python.exe" -X utf8 run_demo.py --demo
-) else (
-  python -X utf8 run_demo.py --demo
+if not exist ".venv\Scripts\pythonw.exe" (
+  echo Please run setup.cmd first. Python 3.14 x64 and WebView2 required.
+  if not defined AGENT_BENCH_BATCH pause
+  exit /b 1
 )
-if errorlevel 1 pause
+start "" ".venv\Scripts\pythonw.exe" -B -X utf8 "%~dp0run_demo.py" --demo %*
