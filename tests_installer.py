@@ -544,6 +544,182 @@ def test_frontend_installer_entry_contract():
         state.stop()
 
 
+def test_build_installer_payload_allowlist_excludes_local_demo_and_user_data(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        'build_installer_payload_module', ROOT / 'tools' / 'build_installer.py')
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    fake_root = tmp_path / 'repo'
+    safe_files = {
+        'run_demo.py': b'# launcher\n',
+        'backend_server.py': b'# backend\n',
+        'version.py': b'APP_VERSION = "1.1.1"\n',
+        'requirements.txt': b'fastapi\n',
+        'README.md': b'# readme\n',
+        'app/bench_core.py': b'# core\n',
+        'app/cli_metadata.cjs': b'module.exports = {};\n',
+        'app/data/shared_detector.bin': b'detector',
+        'app/data/dubias_demo_samples.json': b'{"reference": true}\n',
+        'app/data/THIRD_PARTY_NOTICES.md': b'# notices\n',
+        'web/index.html': b'<!doctype html>\n',
+        'web/app.js': b'// ui\n',
+        'host/build.ps1': b'# host build\n',
+        'host/BenchWebViewHost.cs': b'// host\n',
+    }
+    local_only = {
+        'local_demo_data.py': b'LOCAL_DEMO_SENTINEL_ROOT',
+        'appearance.json': b'{"local": true}',
+        'banks.json': b'{"private": true}',
+        'evidence/monitor.png': b'LOCAL_DEMO_SENTINEL_EVIDENCE',
+        'mcp-data/custom-fingerprint-bank.json': b'LOCAL_DEMO_SENTINEL_MCP',
+        'mcp-data/ident-runs.json': b'LOCAL_DEMO_SENTINEL_MCP_RUNS',
+        'dist/AgentBench-Setup-1.1.1-win-x64.exe': b'LOCAL_DEMO_SENTINEL_BUILD',
+        'app/local_demo.py': b'LOCAL_DEMO_SENTINEL_APP_SCRIPT',
+        'app/local-state.json': b'LOCAL_DEMO_SENTINEL_APP_STATE',
+        'app/data/custom-fingerprint-bank.json': b'LOCAL_DEMO_SENTINEL_BANK',
+        'app/data/ident-runs.json': b'LOCAL_DEMO_SENTINEL_IDENT_RUNS',
+        'app/data/fingerprint-state.json': b'LOCAL_DEMO_SENTINEL_STATE',
+        'app/data/bench.sqlite3': b'LOCAL_DEMO_SENTINEL_SQLITE',
+        'app/data/bench.sqlite3-wal': b'LOCAL_DEMO_SENTINEL_WAL',
+        'app/data/monitor-events.jsonl': b'LOCAL_DEMO_SENTINEL_EVENTS',
+        'app/data/local-demo-samples.json': b'LOCAL_DEMO_SENTINEL_SAMPLES',
+        'app/data/runs/demo-monitor-run-0001/result.json': b'LOCAL_DEMO_SENTINEL_RUN',
+        'app/data/agent-logos/codex.png': b'LOCAL_DEMO_SENTINEL_LOGO',
+        'app/data/model-catalog.json': b'LOCAL_DEMO_SENTINEL_CATALOG',
+        'web/local-demo.json': b'LOCAL_DEMO_SENTINEL_WEB',
+        'web/debug.log': b'LOCAL_DEMO_SENTINEL_LOG',
+        'web/local.js': b'LOCAL_DEMO_SENTINEL_WEB_SCRIPT',
+    }
+    for relative, content in {**safe_files, **local_only}.items():
+        path = fake_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    monkeypatch.setattr(module, 'ROOT', fake_root)
+    payload = module.collect_payload_files(include_host=False)
+    names = {arcname for _, arcname in payload}
+    assert set(safe_files) <= names
+    assert names.isdisjoint(local_only)
+    assert all(str(path).startswith(str(fake_root)) for path, _ in payload)
+
+    icon = tmp_path / 'AgentBench.ico'
+    icon.write_bytes(b'icon')
+    staging = tmp_path / 'staging'
+    module.stage_payload(staging, '1.1.1', icon)
+    portable = tmp_path / 'portable.zip'
+    module.zip_staging(staging, portable)
+    from zipfile import ZipFile
+    with ZipFile(portable) as archive:
+        archived = set(archive.namelist())
+    assert set(safe_files) <= archived
+    assert archived.isdisjoint(local_only)
+
+    # Filtering must never clean or move data from the developer checkout.
+    for relative, content in local_only.items():
+        assert (fake_root / relative).read_bytes() == content
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows installer test')
+def test_fresh_install_strips_local_demo_data_and_preserves_existing_user_data(tmp_path):
+    csc = Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319' / 'csc.exe'
+    if not csc.is_file():
+        pytest.skip('No .NET Framework 4.8 C# compiler')
+    source = tmp_path / 'source'
+    shutil.copytree(
+        ROOT, source,
+        ignore=shutil.ignore_patterns(
+            '.git', '.venv', 'build', 'dist', '__pycache__', '.pytest_cache',
+            'node_modules', 'evidence', 'mcp-data'),
+    )
+    local_only = {
+        'appearance.json': 'LOCAL_DEMO_SENTINEL_APPEARANCE',
+        'local_demo_data.py': 'LOCAL_DEMO_SENTINEL_ROOT_SCRIPT',
+        'app/local_demo.py': 'LOCAL_DEMO_SENTINEL_APP_SCRIPT',
+        'app/data/custom-fingerprint-bank.json': 'LOCAL_DEMO_SENTINEL_BANK',
+        'app/data/ident-runs.json': 'LOCAL_DEMO_SENTINEL_IDENT_RUNS',
+        'app/data/fingerprint-state.json': 'LOCAL_DEMO_SENTINEL_STATE',
+        'app/data/bench.sqlite3': 'LOCAL_DEMO_SENTINEL_SQLITE',
+        'app/data/local-demo-samples.json': 'LOCAL_DEMO_SENTINEL_SAMPLES',
+        'app/data/runs/demo-monitor-run-0001/result.json': 'LOCAL_DEMO_SENTINEL_RUN',
+        'app/data/agent-logos/codex.png': 'LOCAL_DEMO_SENTINEL_LOGO',
+        'web/local-demo.json': 'LOCAL_DEMO_SENTINEL_WEB',
+        'web/debug.log': 'LOCAL_DEMO_SENTINEL_LOG',
+    }
+    for relative, content in local_only.items():
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+    local_before = {
+        relative: (source / relative).read_bytes() for relative in local_only
+    }
+
+    dist = tmp_path / 'dist'
+    build = subprocess.run(
+        [sys.executable, '-X', 'utf8', str(source / 'tools' / 'build_installer.py'),
+         '--skip-host', '--version', '0.0.0-strip-test', '--output-dir', str(dist)],
+        cwd=str(source), capture_output=True, text=True, timeout=180,
+    )
+    assert build.returncode == 0, build.stdout + '\n' + build.stderr
+    setup = dist / 'AgentBench-Setup-0.0.0-strip-test-win-x64.exe'
+    portable = dist / 'AgentBench-0.0.0-strip-test-win-x64.zip'
+
+    from zipfile import ZipFile
+    with ZipFile(portable) as archive:
+        names = set(archive.namelist())
+    assert 'app/data/shared_detector.bin' in names
+    assert 'app/data/dubias_demo_samples.json' in names
+    assert names.isdisjoint(local_only)
+    for relative, content in local_before.items():
+        assert (source / relative).read_bytes() == content
+
+    fresh = tmp_path / 'fresh-install'
+    desktop = tmp_path / 'desktop'
+    installer = subprocess.run(
+        [str(setup), '--quiet', '--install-dir', str(fresh),
+         '--shortcut-dir', str(desktop), '--no-launch', '--skip-deps'],
+        cwd=str(tmp_path), capture_output=True, text=True, timeout=180,
+    )
+    error_log = fresh / 'install-error.log'
+    assert installer.returncode == 0, (
+        f'installer failed rc={installer.returncode}\n' +
+        (error_log.read_text('utf-8') if error_log.is_file() else '') + '\n' +
+        installer.stdout + installer.stderr)
+    for relative in local_only:
+        assert not (fresh / relative).exists(), relative
+    for relative in ('app/data/shared_detector.bin', 'web/index.html', 'app/bench_core.py'):
+        assert (fresh / relative).is_file(), relative
+
+    # Reinstalling over an existing install must leave every existing user
+    # data file byte-for-byte intact and isolate the new clean copy.
+    existing = tmp_path / 'existing-install'
+    (existing / 'app' / 'data').mkdir(parents=True)
+    user_data = {
+        'appearance.json': b'{"userTheme": "custom"}',
+        'app/data/custom-fingerprint-bank.json': b'{"enrolled": ["my-model"]}',
+        'app/data/ident-runs.json': b'[{"run": "keep-me"}]',
+        'notes/private.txt': b'LOCAL_DEMO_SENTINEL_EXISTING_USER',
+    }
+    for relative, content in user_data.items():
+        path = existing / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    existing_before = _snapshot_regular_files(existing)
+    reinstall = subprocess.run(
+        [str(setup), '--quiet', '--install-dir', str(existing),
+         '--shortcut-dir', str(tmp_path / 'desktop-reinstall'), '--no-launch', '--skip-deps'],
+        cwd=str(tmp_path), capture_output=True, text=True, timeout=180,
+    )
+    assert reinstall.returncode == 0, reinstall.stdout + reinstall.stderr
+    assert _snapshot_regular_files(existing) == existing_before
+    isolated = sorted(tmp_path.glob('existing-install-isolated-*'))
+    assert len(isolated) == 1
+    for relative in local_only:
+        assert not (isolated[0] / relative).exists(), relative
+    assert (isolated[0] / 'app/data/shared_detector.bin').is_file()
+
+
 def test_wheelhouse_validation_enforces_python_314_x64(tmp_path):
     spec = importlib.util.spec_from_file_location(
         'build_installer_module', ROOT / 'tools' / 'build_installer.py')

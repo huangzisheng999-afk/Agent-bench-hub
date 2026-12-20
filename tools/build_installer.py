@@ -38,6 +38,87 @@ HOST_FILES = (
 HOST_SOURCE_FILES = ('BenchWebViewHost.cs', 'build.ps1')
 SKIP_APP_DIRS = {'__pycache__', '.pytest_cache', 'agent-logos'}
 
+# Payloads are deliberately allow-listed rather than copied from a working
+# directory scan. A developer checkout can contain ignored runtime state,
+# locally captured demo data, logs or databases under app/data or web/; none
+# of those files may ever be bundled into a release installer.
+ROOT_PYTHON_FILES = (
+    'backend_server.py',
+    'collab_design.py',
+    'control_design.py',
+    'evaluate_six_offline.py',
+    'focus_design.py',
+    'installer_support.py',
+    'palette.py',
+    'provider_presets.py',
+    'run_demo.py',
+    'superagent_bridge.py',
+    'verify_report.py',
+    'version.py',
+)
+ROOT_DOC_FILES = (
+    'requirements.txt',
+    'README.md',
+    'README.en.md',
+    'LICENSE',
+    'SECURITY.md',
+    'CONTRIBUTING.md',
+    'start-demo.cmd',
+)
+APP_SOURCE_FILES = (
+    'agent_branding.py',
+    'agent_overview.py',
+    'bench_core.py',
+    'bench_fingerprint_mcp.py',
+    'bench_tasks.py',
+    'cli_metadata.cjs',
+    'degradation_detector.py',
+    'desktop_probe.py',
+    'dubias_detector.py',
+    'geo_weather.py',
+    'live_agents.py',
+    'live_monitor.py',
+    'local_proxy.py',
+    'model_fingerprint.py',
+    'model_identifier.py',
+    'observations.py',
+    'offline_fixtures.py',
+    'presentation.py',
+    'probe_runner.py',
+    'runtime_monitor.py',
+    'six_checks.py',
+    'ui_demo_style.py',
+    'ui_weather_palette.py',
+)
+APP_DATA_FILES = (
+    'DUBIAS-LICENSE.txt',
+    'KBF-LICENSE.txt',
+    'KBF-NOTICE.md',
+    'PAMELA-LICENSE.txt',
+    'THIRD_PARTY_NOTICES.md',
+    'dubias_demo_samples.json',
+    'dubias_retest_samples.json',
+    'kbf-brief.json',
+    'pamela-openrouter-8cell-v1.json',
+    'shared_detector.bin',
+    'tokenizer_bank.json',
+)
+WEB_FILES = (
+    'app.js',
+    'clouds.js',
+    'collaboration.css',
+    'collaboration.js',
+    'controls.css',
+    'fingerprint.css',
+    'fingerprint.js',
+    'focus.css',
+    'gauges.js',
+    'index.html',
+    'stone.css',
+    'styles.css',
+    'ui-select.js',
+)
+
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -88,25 +169,17 @@ def collect_payload_files(include_host: bool) -> list[tuple[Path, str]]:
         if path.is_file():
             files.append((path, arcname))
 
-    for path in sorted(ROOT.glob('*.py')):
-        if not path.name.startswith('tests_'):
-            add(path, path.name)
-    for name in ('requirements.txt', 'README.md', 'README.en.md', 'LICENSE',
-                 'SECURITY.md', 'CONTRIBUTING.md', 'start-demo.cmd'):
+    for name in ROOT_PYTHON_FILES:
+        add(ROOT / name, name)
+    for name in ROOT_DOC_FILES:
         add(ROOT / name, name)
 
-    for folder in ('app', 'web'):
-        base = ROOT / folder
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob('*')):
-            if not path.is_file():
-                continue
-            if folder == 'app' and not _include_app_file(path):
-                continue
-            if folder == 'web' and any(part in SKIP_APP_DIRS for part in path.parts):
-                continue
-            add(path, path.relative_to(ROOT).as_posix())
+    for name in APP_SOURCE_FILES:
+        add(ROOT / 'app' / name, f'app/{name}')
+    for name in APP_DATA_FILES:
+        add(ROOT / 'app' / 'data' / name, f'app/data/{name}')
+    for name in WEB_FILES:
+        add(ROOT / 'web' / name, f'web/{name}')
 
     host_dir = ROOT / 'host'
     for name in HOST_SOURCE_FILES:
