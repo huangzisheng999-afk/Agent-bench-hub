@@ -562,7 +562,8 @@
     const sbDot = $('sidebar-status-dot');
     const sbTxt = $('sidebar-status-text');
     const isLiveHost = Boolean(mon.useLiveHost ?? (state.boot && state.boot.useLiveHost));
-    if (sbTxt) sbTxt.textContent = isLiveHost ? '本机实时观测' : '演示数据';
+    const isInstalledApp = Boolean(state.boot && state.boot.installed) && !isLiveHost;
+    if (sbTxt) sbTxt.textContent = isLiveHost ? '本机实时观测' : (isInstalledApp ? '离线就绪' : '演示数据');
     if (sbDot) sbDot.className = `status-dot ${isLiveHost ? 'success' : 'warning'}`;
 
     $('sidebar-status-text').parentElement.title = sbTxt.textContent;
@@ -798,7 +799,7 @@
     const type = desktop ? 'desktop:all' : 'all';
     const options = am.scopeOptions.filter(o => o.key.startsWith('desktop:') === desktop);
     renderSlidingRail($('agent-scope-rail'), [
-      {key:'all',label:state.boot.useLiveHost ? '示例任务' : '评测任务'}, {key:'desktop:all',label:state.boot.useLiveHost?'本机会话':'示例会话'}
+      {key:'all',label:state.boot.useLiveHost ? '示例任务' : '评测任务'}, {key:'desktop:all',label:state.boot.useLiveHost?'本机会话':(state.boot.installed?'已保存会话':'示例会话')}
     ], type, scope => changeScope({scope}));
     populateSelect($('scope-select'),options.map(o => [o.key,o.key === type ? '全部 Agent' : o.label.replace(/^本机\s*·\s*/, '')]),am.scope);
     renderSlidingRail($('agent-range-rail'), am.rangeOptions || [], am.range, range => changeScope({range}));
@@ -1599,7 +1600,8 @@
           return;
         }
       }
-      connectionNote(state.boot.useLiveHost ? '本机观测 · 已连接' : '演示数据 · 本地连接正常');
+      connectionNote(state.boot.useLiveHost ? '本机观测 · 已连接' :
+        (state.boot.installed ? '离线就绪 · 未加载演示数据' : '演示数据 · 本地连接正常'));
     };
     ws.onmessage = (ev) => {
       try {

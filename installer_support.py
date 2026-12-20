@@ -275,7 +275,7 @@ def launcher_command(root: Path | None = None) -> dict[str, str]:
     base = Path(os.path.abspath(os.path.expandvars(os.fspath(root if root is not None else ROOT))))
     target = _python_launcher(base)
     run_demo = base / 'run_demo.py'
-    arguments = f'-E -s -X utf8 "{run_demo}" --demo'
+    arguments = f'-E -s -X utf8 "{run_demo}" --installed'
     icon = base / 'AgentBench.ico'
     if not _is_regular_file_no_reparse(icon):
         host_exe = base / 'host' / 'BenchWebViewHost.exe'

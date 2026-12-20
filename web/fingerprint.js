@@ -917,6 +917,7 @@
   function syncFormVisibility() {
     syncProviderLock();
     const isLive = Boolean(local.data && local.data.useLiveHost);
+    const fixtureMode = !isLive && !Boolean(local.data && local.data.installed);
     const isIdentTab = local.activeTab === 'identify';
     const isProbeTab = local.activeTab === 'probe';
 
@@ -942,7 +943,7 @@
     $('fp-id-desktop-fields')?.classList.toggle('hidden', !idDesk);
     $('fp-id-fetch-models')?.classList.toggle('hidden', !idHttp);
     $('fp-id-model-picker-wrap')?.classList.toggle('hidden', !idHttp || !local.fetchedModels.identify.length);
-    $('fp-id-demo-wrap')?.classList.toggle('hidden', isLive || idDesk);
+    $('fp-id-demo-wrap')?.classList.toggle('hidden', !fixtureMode || idDesk);
     $('fp-id-actions-default')?.classList.toggle('hidden', idDesk);
     $('fp-id-actions-desktop')?.classList.toggle('hidden', !idDesk);
     $('fp-id-mode-http')?.setAttribute('aria-selected', String(idHttp));
@@ -960,10 +961,10 @@
     if (showPair && pair) {
       const oldValue = pair.value;
       const choices = (local.data?.identification?.runs || []).filter(r =>
-        r.profile==='six' && r.audit?.taskVersion && r.simulated===!isLive);
-      const optionKey = choices.map(r=>r.id).join('/') + String(isLive);
+        r.profile==='six' && r.audit?.taskVersion && r.simulated===fixtureMode);
+      const optionKey = choices.map(r=>r.id).join('/') + String(fixtureMode);
       if (pair.dataset.key !== optionKey) {
-        pair.replaceChildren(new Option(isLive?'使用新题':'使用离线样题',''));
+        pair.replaceChildren(new Option(fixtureMode?'使用离线样题':'使用新题',''));
         for (const r of choices) {
           pair.add(new Option([r.timestamp,r.claimedModel,r.protocol,r.id.slice(-5)].join(' · '),r.id));
         }
@@ -983,7 +984,7 @@
     const deskHarvBtn = $('fp-desk-harvest-btn');
     if (deskHarvBtn) {
       deskHarvBtn.disabled = local.deskBusy;
-      deskHarvBtn.textContent = local.deskBusy ? '正在回采…' : (isLive ? '从日志回采' : '模拟日志回采');
+      deskHarvBtn.textContent = local.deskBusy ? '正在回采…' : (fixtureMode ? '模拟日志回采' : '从日志回采');
     }
 
     // Degradation Probe controls
@@ -992,7 +993,7 @@
     $('fp-cli-fields')?.classList.toggle('hidden', isHttp);
     $('fp-probe-fetch-models')?.classList.toggle('hidden', !isHttp);
     $('fp-probe-model-picker-wrap')?.classList.toggle('hidden', !isHttp || !local.fetchedModels.probe.length);
-    $('fp-demo-sim-wrap')?.classList.toggle('hidden', isLive);
+    $('fp-demo-sim-wrap')?.classList.toggle('hidden', !fixtureMode);
     $('fp-mode-http')?.setAttribute('aria-selected', String(isHttp));
     $('fp-mode-cli')?.setAttribute('aria-selected', String(!isHttp));
     $('fp-suite-quick')?.setAttribute('aria-selected', String(local.probeSuite === 'quick'));
@@ -2173,7 +2174,7 @@
         ...(local.identMode === 'http' ? httpConfig() : {}),
         cliAgent: $('fp-id-cli-select')?.value || local.identCli,
         model: $('fp-id-model')?.value || '',
-        simScenario: $('fp-id-sim-select')?.value || local.identSim,
+        ...(local.data?.installed ? {} : { simScenario: $('fp-id-sim-select')?.value || local.identSim }),
       });
       if (body.run && body.run.id) local.selectedIdentId = body.run.id;
       if (body.overview) render(body.overview);
@@ -2531,7 +2532,7 @@
         cliAgent: $('fp-cli-select')?.value || local.probeCli,
         model: $('fp-model-input')?.value || '',
         runs: isCli ? 1 : Number($('fp-runs-select')?.value || local.probeRuns),
-        simulateScenario: $('fp-sim-select')?.value || local.probeSim,
+        ...(local.data?.installed ? {} : { simulateScenario: $('fp-sim-select')?.value || local.probeSim }),
       });
       if (body.run && body.run.id) local.selectedRunId = body.run.id;
       if (body.overview) render(body.overview);
@@ -2689,7 +2690,7 @@
     $('fp-id-eng-dubias')?.addEventListener('click', () => {
       local.identEngine = 'dubias';
       const simEl = $('fp-id-sim-select');
-      if (!local.data?.useLiveHost && simEl && !/^(ds1214|gpt63|gemini4)/.test(simEl.value)) {
+      if (!local.data?.useLiveHost && !local.data?.installed && simEl && !/^(ds1214|gpt63|gemini4)/.test(simEl.value)) {
         simEl.value = 'ds1214_match';
         local.identSim = 'ds1214_match';
         if ($('fp-id-model')) $('fp-id-model').value = 'deepseek-v4.1-flash-1214';
@@ -2699,7 +2700,7 @@
     $('fp-id-eng-pamela')?.addEventListener('click', () => {
       local.identEngine = 'pamela';
       const simEl = $('fp-id-sim-select');
-      if (!local.data?.useLiveHost && simEl && /^(ds1214|gpt63|gemini4)/.test(simEl.value)) {
+      if (!local.data?.useLiveHost && !local.data?.installed && simEl && /^(ds1214|gpt63|gemini4)/.test(simEl.value)) {
         simEl.value = 'swap_claude_to_qwen';
         local.identSim = 'swap_claude_to_qwen';
         if ($('fp-id-model')) $('fp-id-model').value = 'anthropic/claude-opus-4.6';

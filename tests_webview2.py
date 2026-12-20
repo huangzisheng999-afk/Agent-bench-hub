@@ -123,6 +123,57 @@ def test_webview2_backend_bootstrap_pages_refresh_and_theme_matrix():
         state.stop()
 
 
+def test_installed_mode_starts_clean_without_demo_fixtures(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGENT_BENCH_HOME', str(tmp_path / 'clean-home'))
+    state = BenchBackendState(installed=True)
+    try:
+        assert state.installed is True
+        assert state.use_live_host is False
+        assert state.is_capture is False
+        assert state.auto_weather is False and state.allow_geo_sync is False
+        assert state.fx is None
+        assert state.runs == [] and state.models == {}
+        assert not state.icons.entries
+        assert state.fingerprint_engine.list_probe_runs() == []
+        assert state.fingerprint_engine.list_probe_baselines() == []
+        assert state.model_identifier.build_payload()['runs'] == []
+        with TestClient(create_app(state), base_url='http://127.0.0.1:61234') as client:
+            boot = client.get('/api/bootstrap').json()
+            assert boot['installed'] is True
+            assert boot['useLiveHost'] is False
+            assert boot['autoWeather'] is False and boot['allowGeoSync'] is False
+            assert boot['monitor']['view'] is None
+            assert boot['monitor']['sessions'] == []
+            assert boot['monitor']['demoState'] == 'normal'
+            assert boot['agentMonitor']['rows'] == []
+            assert len(boot['models']['cards']) == 13
+            assert not any(card['installed'] or card['hasLogo'] for card in boot['models']['cards'])
+            fp = boot['fingerprint']
+            assert fp['isDemo'] is False
+            assert fp['installed'] is True
+            assert fp['probeRuns'] == [] and fp['probeBaselines'] == []
+            assert fp['summary']['identRuns'] == 0
+            assert fp['summary']['mismatchCount'] == 0
+            fp_headers = {'X-Bench-Fingerprint': '1'}
+            assert client.post('/api/fingerprint/probe', headers=fp_headers,
+                               json={'mode': 'cli'}).status_code == 422
+            assert client.post('/api/fingerprint/identify', headers=fp_headers,
+                               json={'mode': 'cli'}).status_code == 422
+            hub = client.get('/api/hub/catalog').json()
+            assert hub['ok'] is False and hub['mode'] == 'installed'
+            assert hub['providerPath'] == ''
+            assert hub['data'] is None and hub['clients'] == []
+            assert client.get('/api/hub/files?source=当前&q=').status_code == 422
+            collab = client.get('/api/collaboration', headers={'X-Bench-Collaboration': '1'})
+            assert collab.status_code == 200
+            assert collab.json()['mode'] == 'installed'
+            assert collab.json()['data'] is None
+            assert client.post('/api/demo/state', json={'state': 'toggle_codex'}).json()['view'] is None
+            assert client.post('/api/demo/state', json={'state': 'degraded'}).json()['demoState'] == 'normal'
+    finally:
+        state.stop()
+
+
 def test_live_refresh_broadcasts_agent_monitor_and_antigravity_accuracy():
     state = BenchBackendState(
         use_live_host=False,
@@ -255,8 +306,8 @@ def test_run_demo_defaults_to_live_and_supports_demo_flag():
         cwd=str(DEMO), capture_output=True, text=True, timeout=10,
     )
     assert res.returncode == 0
-    assert '--live' in res.stdout and '--demo' in res.stdout
+    assert '--live' in res.stdout and '--demo' in res.stdout and '--installed' in res.stdout
     src = (DEMO / 'run_demo.py').read_text(encoding='utf-8')
-    assert 'use_live_host = not (args.demo or args.capture or args.smoke)' in src
+    assert 'use_live_host = not (args.demo or args.capture or args.smoke or args.installed)' in src
 
 

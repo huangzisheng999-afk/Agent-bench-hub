@@ -204,6 +204,9 @@
     if (local.hub.mode === 'demo') {
       if (dot) dot.className = 'status-dot success';
       if (txt) txt.textContent = 'AgentHub 演示';
+    } else if (local.hub.mode === 'installed') {
+      if (dot) dot.className = 'status-dot warning';
+      if (txt) txt.textContent = 'AgentHub 离线';
     } else if (local.hub.ok) {
       if (dot) dot.className = 'status-dot success';
       const ts = local.hub.data?.time ? local.hub.data.time.slice(11, 16) : '';
@@ -636,6 +639,10 @@
 
   function disconnectedBannerHtml() {
     if (!local.hub || local.hub.ok || local.hub.loading) return '';
+    if (local.hub.mode === 'installed') return `
+      <div class="hub-alert-bar" role="status">
+        <span>安装版离线启动：未加载演示数据，也未读取本机 AgentHub 索引。如需本机只读索引，请显式使用 --live。</span>
+      </div>`;
     return `
       <div class="hub-alert-bar" role="status">
         <span>无法读取最新 AgentHub 索引：${esc(local.hub.error || '请检查本机依赖与索引')}</span>
@@ -716,7 +723,7 @@
           </table>
         </div>
         <div class="hub-foot-bar">
-          <span>${local.hub.mode === 'demo' ? '隔离样例数据 · 不读写生产库' : `本机只读索引 · 最近更新 ${fmtTime(d.time)}`}</span>
+          <span>${local.hub.mode === 'demo' ? '隔离样例数据 · 不读写生产库' : (local.hub.mode === 'installed' ? '安装版离线 · 未加载演示数据' : `本机只读索引 · 最近更新 ${fmtTime(d.time)}`)}</span>
           <span>不读正文 · 不执行文件 · Ctrl+F 查找文件</span>
         </div>
       </section>
@@ -1777,8 +1784,8 @@
     const d = dataOf();
     const sched = (d && d.schedule) || {};
     const daily0 = (sched.daily || [])[0];
-    const modeLabel = local.hub?.mode === 'demo' ? '离线隔离演示' : (local.hub?.ok ? '本机只读已连接' : '连接异常');
-    const modeTone = local.hub?.mode === 'demo' ? 'accent' : (local.hub?.ok ? 'ok' : 'warn');
+    const modeLabel = local.hub?.mode === 'demo' ? '离线隔离演示' : (local.hub?.mode === 'installed' ? '安装版离线' : (local.hub?.ok ? '本机只读已连接' : '连接异常'));
+    const modeTone = local.hub?.mode === 'demo' ? 'accent' : (local.hub?.mode === 'installed' ? 'warn' : (local.hub?.ok ? 'ok' : 'warn'));
 
     root.innerHTML = `
       ${disconnectedBannerHtml()}

@@ -41,14 +41,20 @@ def test_launch_default_is_offline_in_empty_tree(monkeypatch):
         calls.append(kw)
         raise Halt
     monkeypatch.setattr(backend_server, "BenchBackendState", start)
-    for args in ([], ["--demo"], ["--live"]):
+    for args in ([], ["--demo"], ["--installed"], ["--live"]):
         monkeypatch.setattr(sys, "argv", ["run_demo.py", *args])
         with pytest.raises(Halt):
             run_demo.main()
     for opts in calls[:2]:
+        assert not opts["installed"]
         assert not opts["use_live_host"] and not opts["allow_geo_sync"] and not opts["auto_weather"]
         assert (opts["initial_season"],opts["initial_weather"]) == ("winter","snowy")
-    assert calls[2]["use_live_host"]
+    installed_opts = calls[2]
+    assert installed_opts["installed"] is True
+    assert not installed_opts["use_live_host"]
+    assert not installed_opts["allow_geo_sync"] and not installed_opts["auto_weather"]
+    assert not installed_opts["is_capture"]
+    assert calls[3]["use_live_host"] and not calls[3]["installed"]
 
 
 def test_favicon_assets_and_empty_home():

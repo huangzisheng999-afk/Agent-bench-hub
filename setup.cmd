@@ -13,7 +13,7 @@ if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -I -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt || goto fail
 ".venv\Scripts\python.exe" -I -m pip check || goto fail
 ".venv\Scripts\python.exe" -B -X utf8 run_demo.py --smoke || goto fail
-echo Ready. Run start-demo.cmd
+echo Ready. Run the Agent Bench desktop shortcut (or start-demo.cmd for offline demo).
 exit /b 0
 :fail
 echo Setup failed. Check Python 3.14 x64, WebView2, network and the error above.

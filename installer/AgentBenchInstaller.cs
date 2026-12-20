@@ -1025,7 +1025,7 @@ namespace AgentBenchInstaller
 
                 finalPath = PrepareShortcutCommitPath(shortcutDir, plannedShortcut);
                 EnsurePathChainNoReparse(finalPath);
-                string arguments = "-E -s -X utf8 " + Quote(runDemo) + " --demo";
+                string arguments = "-E -s -X utf8 " + Quote(runDemo) + " --installed";
                 string iconPath = Path.Combine(installDir, "AgentBench.ico");
                 string iconBase = IsSafeRegularFileUnder(installDir, iconPath) ? iconPath : launchExe;
                 string iconLocation = iconBase + ",0";
@@ -1146,7 +1146,7 @@ namespace AgentBenchInstaller
             var info = new ProcessStartInfo
             {
                 FileName = launchExe,
-                Arguments = "-E -s -X utf8 " + Quote(runDemo) + " --demo",
+                Arguments = "-E -s -X utf8 " + Quote(runDemo) + " --installed",
                 WorkingDirectory = installDir,
                 UseShellExecute = false,
             };

@@ -87,6 +87,8 @@ def main():
                              help='Observe live local host agents (read-only; explicit opt-in)')
     source_mode.add_argument('--demo', action='store_true',
                              help='Offline: synthetic isolated demo fixtures, no weather requests or preferences')
+    source_mode.add_argument('--installed', action='store_true',
+                             help='Clean offline startup for installed app: no demo fixtures, weather or host data')
     parser.add_argument('--superagent-config', type=Path,
                         help='Read-only Superagent config for interactive live mode')
     parser.add_argument('--capture-width', type=int, default=1480)
@@ -102,7 +104,7 @@ def main():
     args = parser.parse_args()
     if args.capture and args.browser:
         parser.error('--capture requires the native WebView2 host')
-    if not args.live:
+    if not args.live and not args.installed:
         args.demo = True
         args.weather = args.weather or 'snowy'
         args.season = args.season or 'winter'
@@ -131,8 +133,8 @@ def main():
         }
         initial_weather = weather_map.get(args.weather, 'clear-day')
         initial_season = args.season or ('spring' if (args.capture or args.weather) else resolve_season())
-        use_live_host = not (args.demo or args.capture or args.smoke)
-        interactive = not (args.capture or args.demo or args.smoke or args.weather or args.season)
+        use_live_host = not (args.demo or args.capture or args.smoke or args.installed)
+        interactive = not (args.capture or args.demo or args.smoke or args.installed or args.weather or args.season)
         pref = DEMO / 'appearance.json'
         initial_season, initial_weather, auto_weather, cloud_variant, rain_intensity = read_appearance(
             pref if interactive else None, initial_season, initial_weather)
@@ -144,6 +146,7 @@ def main():
             allow_geo_sync=interactive,
             is_capture=args.capture,
             superagent_config=args.superagent_config,
+            installed=args.installed,
         )
         state.cloud_variant = cloud_variant
         state.rain_intensity = rain_intensity

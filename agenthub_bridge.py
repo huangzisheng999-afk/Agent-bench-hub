@@ -537,17 +537,19 @@ class OfflineHubFixture:
 class AgentHubBridge:
     """Thread-safe facade over live BenchLink provider or offline demo fixture."""
 
-    def __init__(self, *, use_live_host: bool = False) -> None:
+    def __init__(self, *, use_live_host: bool = False, installed: bool = False) -> None:
         self.use_live_host = bool(use_live_host)
+        self.installed = bool(installed) and not self.use_live_host
+        self._mode = "live" if self.use_live_host else ("installed" if self.installed else "demo")
         self._lock = threading.RLock()
-        self._fixture = OfflineHubFixture()
+        self._fixture = None if self.installed else OfflineHubFixture()
         self._saved_env = {
             k: v for k, v in os.environ.items() if k.upper() in SAFE_ENV_KEYS
         }
         self._catalog_cache: dict[str, Any] | None = None
         self._storage_cache: dict[str, Any] | None = None
         self._last_error: str = ""
-        self._connected: bool = not self.use_live_host
+        self._connected: bool = not self.use_live_host and not self.installed
 
     def _call_provider(self, op: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         if not PROVIDER.is_file():
@@ -579,6 +581,8 @@ class AgentHubBridge:
 
     def call(self, op: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.use_live_host:
+            if self.installed:
+                raise ValueError("安装版离线模式不加载演示数据；本机实时索引需显式选择 --live")
             return self._fixture.call(op, args)
         return self._call_provider(op, args)
 
@@ -590,9 +594,9 @@ class AgentHubBridge:
             data = self.call("catalog", {})
             wrapped = {
                 "ok": True,
-                "mode": "live" if self.use_live_host else "demo",
+                "mode": self._mode,
                 "error": "",
-                "providerPath": str(PROVIDER),
+                "providerPath": "" if self.installed else str(PROVIDER),
                 "data": data,
             }
             with self._lock:
@@ -608,9 +612,9 @@ class AgentHubBridge:
                 prev = deepcopy(self._catalog_cache["data"]) if self._catalog_cache else None
             return {
                 "ok": False,
-                "mode": "live" if self.use_live_host else "demo",
+                "mode": self._mode,
                 "error": err,
-                "providerPath": str(PROVIDER),
+                "providerPath": "" if self.installed else str(PROVIDER),
                 "data": prev,
             }
 
@@ -647,7 +651,7 @@ class AgentHubBridge:
         with self._lock:
             cached = self._catalog_cache
             return {
-                "mode": "live" if self.use_live_host else "demo",
+                "mode": self._mode,
                 "connected": self._connected,
                 "error": self._last_error,
                 "indexTime": (cached["data"].get("time") if cached and cached.get("data") else ""),

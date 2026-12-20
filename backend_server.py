@@ -40,14 +40,43 @@ def _build_theme_matrix() -> dict[str, dict[str, dict[str, Any]]]:
     return {s:{w:palette(s,w) for w in SKY} for s in HUES}
 
 
+class _EmptyLiveService:
+    """Clean offline snapshot for installed mode; no fixtures or host scanning."""
+
+    def __init__(self):
+        self._snapshot = {
+            'generated_at': time.time(),
+            'scan_seconds': 0.0,
+            'sources': [],
+            'agents': [],
+            'events': [],
+            'totals': {'sources': 0, 'running': 0, 'agents': 0, 'live_agents': 0,
+                       'tool_calls': 0, 'output_tokens': 0},
+            'error': '',
+        }
+        self._scan_seq = 0
+
+    def snapshot(self):
+        return {**self._snapshot, 'scan_seq': self._scan_seq,
+                'generated_at': self._snapshot.get('generated_at') or time.time()}
+
+    def refresh_once(self):
+        self._scan_seq += 1
+
+    def start(self):
+        return None
+
+    def stop(self):
+        return None
+
+
 class BenchBackendState:
     """Thread-safe coordinator wrapping the real Bench Python services for WebView2."""
 
     def __init__(self, *, use_live_host: bool = False, initial_season: str = 'spring',
                  initial_weather: str = 'clear-day', auto_weather: bool = True,
                  allow_geo_sync: bool = True, is_capture: bool = False,
-                 superagent_config: Path | None = None):
-        import ui_smoke as fx
+                 superagent_config: Path | None = None, installed: bool = False):
         import agent_overview as AO
         import agent_registry as AR
         import bench_core as BC
@@ -61,6 +90,11 @@ class BenchBackendState:
         import probe_runner as PB
         import runtime_monitor as RM
         from ui_weather_palette import SEASON_META, SEASON_ORDER, WEATHER_META, WEATHER_ORDER
+
+        self.installed = bool(installed) and not bool(is_capture)
+        fx = None
+        if not self.installed:
+            import ui_smoke as fx
 
         self.AO = AO
         self.AR = AR
@@ -81,13 +115,13 @@ class BenchBackendState:
         self.WEATHER_META = WEATHER_META
         self.WEATHER_ORDER = WEATHER_ORDER
 
-        self.use_live_host = bool(use_live_host) and not is_capture
+        self.use_live_host = bool(use_live_host) and not is_capture and not self.installed
         self.is_capture = bool(is_capture)
         self.superagent = SuperagentBridge(superagent_config or DEFAULT_CONFIG) if self.use_live_host else None
         self.season = GW.normalize_season(initial_season)
         self.weather = GW.normalize_weather(initial_weather)
-        self.auto_weather = bool(auto_weather) and not is_capture
-        self.allow_geo_sync = bool(allow_geo_sync) and not is_capture
+        self.auto_weather = bool(auto_weather) and not is_capture and not self.installed
+        self.allow_geo_sync = bool(allow_geo_sync) and not is_capture and not self.installed
         self.demo_state = 'normal'  # normal | zero | missing | warning
         self.monitor_source = 'auto'
         self.monitor_session_id = None
@@ -99,9 +133,14 @@ class BenchBackendState:
         self._clients: set[WebSocket] = set()
         self._theme_matrix = _build_theme_matrix()
 
-        # Isolated Store + fixture
-        fx.build_fixture()
-        self.store = BC.Store(home=fx.TEMP / 'app', read_only=False)
+        # Installed mode uses the application's own clean data directory; demo
+        # and capture modes keep the isolated smoke fixture directory.
+        if self.installed:
+            home = Path(os.environ.get('AGENT_BENCH_HOME') or BC.APP_HOME).resolve()
+            self.store = BC.Store(home=home, read_only=False)
+        else:
+            fx.build_fixture()
+            self.store = BC.Store(home=fx.TEMP / 'app', read_only=False)
         self.runs = self.store.list_snapshot()
         self.run_map = {r['id']: r for r in self.runs}
         self._summaries = {
@@ -121,10 +160,15 @@ class BenchBackendState:
             # start() already schedules a scan. Initialize all callback state first.
             self.models = {}
         else:
-            self._fake_live = fx.FakeLiveService(fx.live_fixture())
-            self._fake_live._scan_seq = 1
-            self.live_service = self._fake_live
-            self.models = fx.models_fixture()
+            if self.installed:
+                self._fake_live = _EmptyLiveService()
+                self.live_service = self._fake_live
+                self.models = {}
+            else:
+                self._fake_live = fx.FakeLiveService(fx.live_fixture())
+                self._fake_live._scan_seq = 1
+                self.live_service = self._fake_live
+                self.models = fx.models_fixture()
 
         self._icon_lock = threading.Lock()
         self.refresh_agent_icons()
@@ -156,21 +200,22 @@ class BenchBackendState:
         self._fp_progress: dict[str, Any] = {'active': False}
         self.fingerprint_engine = MF.PassiveFingerprintEngine(
             store_path=self.store.data / 'fingerprint-state.json',
-            is_demo=not self.use_live_host,
+            is_demo=not self.use_live_host and not self.installed,
         )
         self.model_identifier = MI.ModelIdentifier(
             custom_bank_path=self.store.data / 'custom-fingerprint-bank.json',
             runs_store_path=self.store.data / 'ident-runs.json',
         )
         self.desktop_harvest = DP.DesktopHarvestManager(self.model_identifier)
-        if not self.use_live_host:
+        if not self.use_live_host and not self.installed:
             demo_runs, demo_base_id = PB.build_demo_probe_runs()
             self.fingerprint_engine.seed_demo_data(demo_runs, demo_base_id)
             self.model_identifier.seed_demo_runs()
-        self.hub_bridge = AgentHubBridge(use_live_host=self.use_live_host)
+        self.hub_bridge = AgentHubBridge(use_live_host=self.use_live_host,
+                                        installed=self.installed)
         self._models_pending = self.use_live_host
         self._first_scan = self.use_live_host
-        if not self.use_live_host:
+        if not self.use_live_host and not self.installed:
             self.hub_bridge.get_catalog()
         if self.use_live_host:
             self.live_service.start()
@@ -635,6 +680,7 @@ class BenchBackendState:
         overview['cliOptions'] = cli_options
         overview['useLiveHost'] = self.use_live_host
         overview['isCapture'] = self.is_capture
+        overview['installed'] = self.installed
         overview['probeInflight'] = self._probe_inflight
         overview['identInflight'] = self._ident_inflight
         with self._lock:
@@ -719,6 +765,8 @@ class BenchBackendState:
         return {'ok': True, 'probeInflight': self._probe_inflight, 'identInflight': self._ident_inflight}
 
     def run_active_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed:
+            raise ValueError('安装版离线模式不执行演示探针；请显式使用 --live 或 --demo')
         with self._lock:
             if self._probe_inflight or self._ident_inflight:
                 raise ValueError('当前已有探针正在执行，请稍候')
@@ -814,6 +862,8 @@ class BenchBackendState:
         return {'baseline': snap, 'overview': overview}
 
     def run_model_identification(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed:
+            raise ValueError('安装版离线模式不执行演示盲测；请显式使用 --live 或 --demo')
         with self._lock:
             if self._ident_inflight or self._probe_inflight:
                 raise ValueError('当前已有模型盲测识别正在执行，请稍候')
@@ -983,6 +1033,7 @@ class BenchBackendState:
         return {
             'season': self.season,
             'weather': weather,
+            'installed': self.installed,
             'autoWeather': self.auto_weather,
             'allowGeoSync': self.allow_geo_sync,
             'geoSyncing': self.geo_syncing,
@@ -1077,6 +1128,10 @@ class BenchBackendState:
         return {'coalesced': False, 'gen': gen}
 
     def trigger_models_refresh(self, *, agent: str | None = None, initial: bool = False) -> dict[str, Any]:
+        if self.installed:
+            # Installed mode never fabricates model snapshots; real refresh
+            # belongs to the explicit live-host mode.
+            return {'coalesced': True, 'installed': True}
         with self._lock:
             self._models_pending = False
             targets = [agent] if agent else self._active_agent_keys()
@@ -1122,7 +1177,7 @@ class BenchBackendState:
         return {'coalesced': False, 'gen': gen}
 
     def toggle_demo_codex(self) -> dict[str, Any]:
-        if self.use_live_host:
+        if self.use_live_host or self.installed:
             return {'ok': False}
         snap = self._fake_live._snapshot
         now_run = False
@@ -1208,6 +1263,9 @@ def create_app(state: BenchBackendState) -> FastAPI:
         guard_collaboration(request)
         if state.superagent:
             result = state.superagent.snapshot()
+        elif state.installed:
+            result = {'mode': 'installed', 'connection': 'offline', 'data': None,
+                      'generated_at': None}
         else:
             result = demo_snapshot(sample if state.is_capture else 'normal')
         return JSONResponse(result, headers={'Cache-Control': 'no-store',
@@ -1379,6 +1437,10 @@ def create_app(state: BenchBackendState) -> FastAPI:
 
     @api.post('/api/demo/state')
     async def post_demo_state(payload: dict[str, Any]):
+        if state.installed:
+            # Demo/state switches are inert unless --demo/--capture selected
+            # the isolated fixture runtime.
+            return JSONResponse(state.build_monitor_payload())
         val = str(payload.get('state') or 'normal')
         if val == 'toggle_codex':
             return JSONResponse(state.toggle_demo_codex())

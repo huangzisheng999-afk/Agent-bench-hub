@@ -147,7 +147,8 @@ def test_desktop_shortcut_endpoint_creates_verified_shortcut(tmp_path, monkeypat
             readback = installer_support.read_shortcut(shortcut)
             assert Path(readback['target']).is_file()
             assert 'run_demo.py' in readback['arguments']
-            assert '--demo' in readback['arguments']
+            assert '--installed' in readback['arguments']
+            assert '--demo' not in readback['arguments']
             assert Path(readback['workingDirectory']).resolve() == ROOT.resolve()
             assert 'Agent Bench' in readback['description']
 
@@ -235,7 +236,8 @@ def test_desktop_shortcut_helper_rejects_unsafe_targets_and_preserves_unknown_fi
     readback = installer_support.read_shortcut(chosen)
     assert Path(readback['target']).is_file()
     assert Path(readback['workingDirectory']).resolve() == app_root.resolve()
-    assert 'run_demo.py' in readback['arguments'] and '--demo' in readback['arguments']
+    assert 'run_demo.py' in readback['arguments'] and '--installed' in readback['arguments']
+    assert '--demo' not in readback['arguments']
     status = installer_support.shortcut_status(app_root, unknown_desktop)
     assert status['path'] == str(unknown_desktop / 'Agent Bench (2).lnk')
     assert status['exists'] is True
@@ -382,6 +384,7 @@ def test_desktop_shortcut_helper_prefers_installed_venv_and_reports_fallback_sta
     spec = installer_support.launcher_command(app_root)
     assert Path(spec['target']) == scripts / 'pythonw.exe'
     assert Path(spec['icon']) == app_root / 'AgentBench.ico'
+    assert '--installed' in spec['arguments'] and '--demo' not in spec['arguments']
     canonical = desktop / 'Agent Bench.lnk'
     installer_support._create_shortcut_powershell(canonical, spec)
     status = installer_support.shortcut_status(app_root, desktop)
@@ -1467,7 +1470,8 @@ def test_installer_ignores_untrusted_path_launcher_deep_and_explicit_old_interpr
         target_exe = Path(readback['target']).resolve()
         assert target_exe.is_file()
         assert not installer_support._paths_equal_or_under(target_exe, target)
-        assert 'run_demo.py' in readback['arguments'] and '--demo' in readback['arguments']
+        assert 'run_demo.py' in readback['arguments'] and '--installed' in readback['arguments']
+        assert '--demo' not in readback['arguments']
         assert Path(readback['workingDirectory']).resolve() == install_dir.resolve()
         return install_dir
 
@@ -1568,7 +1572,8 @@ def test_installer_shortcut_protection_isolates_unknown_and_rejects_unsafe_dirs(
     assert Path(info['shortcut']).resolve() == alternate.resolve()
     readback = installer_support.read_shortcut(alternate)
     assert Path(readback['target']).is_file()
-    assert 'run_demo.py' in readback['arguments'] and '--demo' in readback['arguments']
+    assert 'run_demo.py' in readback['arguments'] and '--installed' in readback['arguments']
+    assert '--demo' not in readback['arguments']
     assert Path(readback['workingDirectory']).resolve() == target.resolve()
     target_again = tmp_path / 'installed-unknown-shortcut-again'
     run = subprocess.run(
@@ -1670,7 +1675,8 @@ def test_installer_shortcut_protection_isolates_unknown_and_rejects_unsafe_dirs(
     assert Path(info_forged['shortcut']).resolve() == forged_actual.resolve()
     readback_forged = installer_support.read_shortcut(forged_actual)
     assert Path(readback_forged['workingDirectory']).resolve() == target_forged.resolve()
-    assert 'run_demo.py' in readback_forged['arguments'] and '--demo' in readback_forged['arguments']
+    assert 'run_demo.py' in readback_forged['arguments'] and '--installed' in readback_forged['arguments']
+    assert '--demo' not in readback_forged['arguments']
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows installer test')
@@ -1826,7 +1832,8 @@ def test_build_installer_and_silent_install_with_shortcut(tmp_path, monkeypatch)
     assert shortcut.is_file()
     readback = installer_support.read_shortcut(shortcut)
     assert Path(readback['target']).is_file()
-    assert 'run_demo.py' in readback['arguments'] and '--demo' in readback['arguments']
+    assert 'run_demo.py' in readback['arguments'] and '--installed' in readback['arguments']
+    assert '--demo' not in readback['arguments']
     assert Path(readback['workingDirectory']).resolve() == install_dir.resolve()
     assert readback['iconLocation'].lower().startswith(str(install_dir / 'AgentBench.ico').lower())
 
