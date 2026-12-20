@@ -1451,6 +1451,11 @@
     const pending = (async () => {
       try {
         const res = await hubFetch(`/api/hub/storage${force ? '?force=1' : ''}`);
+        if (res?.mode === 'installed') {
+          local.storage = null;
+          local.storageError = res.error || '安装版离线模式不加载存储分析数据；请显式使用 --live';
+          return null;
+        }
         local.storage = res;
         return res;
       } catch (err) {

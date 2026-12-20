@@ -572,6 +572,7 @@
 
   function renderDesktopHarvestPanel(desk) {
     if (!desk) return;
+    const installedMode = Boolean(local.data?.installed);
     const sel = $('fp-desk-client');
     if (sel && Array.isArray(desk.clients)) {
       const sig = desk.clients.map((c) => c.key).join('|');
@@ -583,13 +584,17 @@
     }
     const badge = $('fp-desk-session-badge');
     if (badge) {
-      badge.textContent = `会话 #${desk.sessionCode || '—'} · ${desk.roundsHarvested || 0} 轮 / ${desk.totalSamples || 0} 样本`;
+      badge.textContent = installedMode
+        ? '安装版离线 · 桌面回采不可用'
+        : `会话 #${desk.sessionCode || '—'} · ${desk.roundsHarvested || 0} 轮 / ${desk.totalSamples || 0} 样本`;
     }
     const pbox = $('fp-desk-prompt-box');
     const pack = desk.promptPack || {};
     if ($('fp-desk-pack-mode')) $('fp-desk-pack-mode').value = local.deskPackMode;
     if (pbox) {
-      if (local.deskPackMode === 'dubias') {
+      if (installedMode) {
+        pbox.value = '';
+      } else if (local.deskPackMode === 'dubias') {
         pbox.value = pack.dubiasAllPrompt || pack.dubiasPrompt || '';
       } else if (local.deskPackMode === 'batch') {
         pbox.value = pack.batchPrompt || '';
@@ -917,9 +922,11 @@
   function syncFormVisibility() {
     syncProviderLock();
     const isLive = Boolean(local.data && local.data.useLiveHost);
-    const fixtureMode = !isLive && !Boolean(local.data && local.data.installed);
+    const installedMode = Boolean(local.data && local.data.installed);
+    const fixtureMode = !isLive && !installedMode;
     const isIdentTab = local.activeTab === 'identify';
     const isProbeTab = local.activeTab === 'probe';
+    if (installedMode && local.identMode === 'desktop') local.identMode = 'http';
 
     $('fp-tab-identify')?.setAttribute('aria-selected', String(isIdentTab));
     $('fp-tab-probe')?.setAttribute('aria-selected', String(isProbeTab));
@@ -949,6 +956,12 @@
     $('fp-id-mode-http')?.setAttribute('aria-selected', String(idHttp));
     $('fp-id-mode-cli')?.setAttribute('aria-selected', String(idCli));
     $('fp-id-mode-desktop')?.setAttribute('aria-selected', String(idDesk));
+    const deskModeBtn = $('fp-id-mode-desktop');
+    if (deskModeBtn) {
+      deskModeBtn.disabled = installedMode;
+      deskModeBtn.setAttribute('aria-disabled', String(installedMode));
+      deskModeBtn.title = installedMode ? '安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo' : '';
+    }
     $('fp-id-prof-quick')?.setAttribute('aria-selected', String(local.identProfile === 'quick'));
     $('fp-id-prof-standard')?.setAttribute('aria-selected', String(local.identProfile === 'standard'));
     $('fp-id-prof-deep')?.setAttribute('aria-selected', String(local.identProfile === 'deep'));
@@ -981,11 +994,21 @@
       idBtn.setAttribute('aria-busy', String(local.identRunning));
       idBtn.textContent = local.identRunning ? '采样与归因中…' : (canSix && local.six ? '开始五项联检' : '执行模型身份盲测');
     }
+    const deskHint = '安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo';
+    for (const id of ['fp-desk-client', 'fp-desk-pack-mode', 'fp-desk-prompt-box', 'fp-desk-copy-btn', 'fp-desk-reset-btn', 'fp-desk-paste-input', 'fp-desk-paste-btn']) {
+      const el = $(id);
+      if (!el) continue;
+      el.disabled = installedMode;
+      el.title = installedMode ? deskHint : '';
+    }
     const deskHarvBtn = $('fp-desk-harvest-btn');
     if (deskHarvBtn) {
-      deskHarvBtn.disabled = local.deskBusy;
-      deskHarvBtn.textContent = local.deskBusy ? '正在回采…' : (fixtureMode ? '模拟日志回采' : '从日志回采');
+      deskHarvBtn.disabled = installedMode || local.deskBusy;
+      deskHarvBtn.textContent = installedMode ? '安装版离线不可回采' : (local.deskBusy ? '正在回采…' : (fixtureMode ? '模拟日志回采' : '从日志回采'));
+      deskHarvBtn.title = installedMode ? deskHint : '';
     }
+    const deskBadge = $('fp-desk-session-badge');
+    if (deskBadge && installedMode) deskBadge.textContent = '安装版离线 · 桌面回采不可用';
 
     // Degradation Probe controls
     const isHttp = local.probeMode === 'http';
@@ -2117,7 +2140,7 @@
       local.identCli = agentKey;
       if ($('fp-cli-select')) $('fp-cli-select').value = agentKey;
       if ($('fp-id-cli-select')) $('fp-id-cli-select').value = agentKey;
-    } else if (isDeskOpt) {
+    } else if (isDeskOpt && !local.data?.installed) {
       local.identMode = 'desktop';
       local.deskClient = agentKey;
       if ($('fp-desk-client')) $('fp-desk-client').value = agentKey;
@@ -2155,6 +2178,10 @@
 
   async function executeIdentify() {
     if (local.identRunning) return;
+    if (local.data?.installed && local.identMode === 'desktop') {
+      local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
+      return;
+    }
     local.identRunning = true;
     local.enrollOpen = false;
     syncFormVisibility();
@@ -2257,6 +2284,10 @@
   }
 
   async function desktopReset() {
+    if (local.data?.installed) {
+      local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
+      return;
+    }
     try {
       const body = await apiPost('/api/fingerprint/desktop/reset', {
         client: $('fp-desk-client')?.value || local.deskClient,
@@ -2272,6 +2303,10 @@
   }
 
   async function desktopHarvestLogs() {
+    if (local.data?.installed) {
+      local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
+      return;
+    }
     if (local.deskBusy) return;
     local.deskBusy = true;
     syncFormVisibility();
@@ -2296,6 +2331,10 @@
   }
 
   async function desktopPasteAnalyze() {
+    if (local.data?.installed) {
+      local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
+      return;
+    }
     const text = ($('fp-desk-paste-input')?.value || '').trim();
     if (!text) {
       local.onToast('请先在文本框中粘贴桌面端的回复内容');
@@ -2686,7 +2725,13 @@
     // Blind Identification controls
     $('fp-id-mode-http')?.addEventListener('click', () => { local.identMode = 'http'; syncFormVisibility(); syncChannelView(); });
     $('fp-id-mode-cli')?.addEventListener('click', () => { local.identMode = 'cli'; syncFormVisibility(); syncChannelView(); });
-    $('fp-id-mode-desktop')?.addEventListener('click', () => { local.identMode = 'desktop'; syncFormVisibility(); syncChannelView(); });
+    $('fp-id-mode-desktop')?.addEventListener('click', () => {
+      if (local.data?.installed) {
+        local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
+        return;
+      }
+      local.identMode = 'desktop'; syncFormVisibility(); syncChannelView();
+    });
     $('fp-id-eng-dubias')?.addEventListener('click', () => {
       local.identEngine = 'dubias';
       const simEl = $('fp-id-sim-select');
@@ -2956,7 +3001,7 @@
         $('page-fingerprint').scrollTop = 0;
       } else if (target === 'fingerprint-desktop') {
         local.activeTab = 'identify';
-        local.identMode = 'desktop';
+        local.identMode = local.data?.installed ? 'http' : 'desktop';
         syncFormVisibility();
         $('page-fingerprint').scrollTop = 0;
       } else if (target === 'fingerprint-l0') {

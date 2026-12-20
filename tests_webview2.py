@@ -159,11 +159,36 @@ def test_installed_mode_starts_clean_without_demo_fixtures(tmp_path, monkeypatch
                                json={'mode': 'cli'}).status_code == 422
             assert client.post('/api/fingerprint/identify', headers=fp_headers,
                                json={'mode': 'cli'}).status_code == 422
+            for desktop_path, desktop_body in (
+                ('/api/fingerprint/desktop/reset', {}),
+                ('/api/fingerprint/desktop/harvest', {'client': 'antigravity'}),
+                ('/api/fingerprint/desktop/paste', {'text': 'sample paste'}),
+                ('/api/fingerprint/desktop/score', {}),
+            ):
+                r = client.post(desktop_path, headers=fp_headers, json=desktop_body)
+                assert r.status_code == 422, (desktop_path, r.text)
+                assert '安装版离线模式不执行指纹桌面回采' in r.json()['detail']
+            fp_after = client.get('/api/bootstrap').json()['fingerprint']
+            assert fp_after['probeRuns'] == [] and fp_after['probeBaselines'] == []
+            assert fp_after['summary']['identRuns'] == 0
+            assert fp_after['summary']['mismatchCount'] == 0
+            assert state.desktop_harvest.snapshot()['roundsHarvested'] == 0
             hub = client.get('/api/hub/catalog').json()
             assert hub['ok'] is False and hub['mode'] == 'installed'
             assert hub['providerPath'] == ''
             assert hub['data'] is None and hub['clients'] == []
             assert client.get('/api/hub/files?source=当前&q=').status_code == 422
+            storage = client.get('/api/hub/storage').json()
+            assert storage['ok'] is False and storage['mode'] == 'installed'
+            assert storage['providerPath'] == ''
+            assert storage['data'] is None and storage.get('disks') is None
+            assert client.get('/api/hub/storage?force=1').json()['mode'] == 'installed'
+            assert state.hub_bridge._storage_cache is None
+            fp_js = client.get('/static/fingerprint.js').text
+            assert '安装版离线不可回采' in fp_js
+            assert '安装版离线 · 桌面回采不可用' in fp_js
+            agenthub_js = client.get('/static/agenthub.js').text
+            assert "res?.mode === 'installed'" in agenthub_js
             collab = client.get('/api/collaboration', headers={'X-Bench-Collaboration': '1'})
             assert collab.status_code == 200
             assert collab.json()['mode'] == 'installed'

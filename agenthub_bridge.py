@@ -624,6 +624,14 @@ class AgentHubBridge:
             self._storage_cache = None
 
     def get_storage(self, *, force: bool = False) -> dict[str, Any]:
+        if self.installed:
+            return {
+                "ok": False,
+                "mode": self._mode,
+                "error": "安装版离线模式不加载演示数据；本机实时索引需显式选择 --live",
+                "providerPath": "",
+                "data": None,
+            }
         with self._lock:
             if not force and self._storage_cache is not None:
                 return deepcopy(self._storage_cache)

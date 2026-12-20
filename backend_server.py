@@ -902,6 +902,8 @@ class BenchBackendState:
         return {'run': result, 'overview': overview}
 
     def desktop_reset(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed:
+            raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         snap = self.desktop_harvest.reset(
             client=str(p.get('client') or 'antigravity'),
@@ -913,6 +915,8 @@ class BenchBackendState:
         return {'desktop': snap, 'overview': overview}
 
     def desktop_harvest_logs(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed:
+            raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         res = self.desktop_harvest.harvest_logs(
             live_snapshot=self._live_snapshot(),
@@ -926,6 +930,8 @@ class BenchBackendState:
         return {**res, 'overview': overview}
 
     def desktop_ingest_paste(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed:
+            raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         res = self.desktop_harvest.ingest_paste(
             text=str(p.get('text') or ''),
@@ -939,6 +945,8 @@ class BenchBackendState:
         return {**res, 'overview': overview}
 
     def desktop_score(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed:
+            raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         res = self.desktop_harvest.score_session(claimed_model=str(p.get('model') or ''))
         overview = self.build_fingerprint_payload()
@@ -1670,7 +1678,11 @@ def create_app(state: BenchBackendState) -> FastAPI:
     @api.post('/api/fingerprint/desktop/reset')
     async def post_fingerprint_desktop_reset(request: Request, payload: dict[str, Any] | None = None):
         guard_fingerprint(request)
-        return JSONResponse(state.desktop_reset(payload or {}), headers={'Cache-Control': 'no-store'})
+        try:
+            res = state.desktop_reset(payload or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
 
     @api.post('/api/fingerprint/desktop/harvest')
     async def post_fingerprint_desktop_harvest(request: Request, payload: dict[str, Any] | None = None):
