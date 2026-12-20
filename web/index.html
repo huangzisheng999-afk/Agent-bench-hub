@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Runtime Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/focus.css">
+  <link rel="stylesheet" href="/static/stone.css">
+  <link rel="stylesheet" href="/static/fingerprint.css">
+  <link rel="stylesheet" href="/static/controls.css">
+  <link rel="stylesheet" href="/static/instruments.css">
+  <link rel="stylesheet" href="/static/agent-icons.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Native Win32 Edge Resize Handles (hidden when maximized) -->
+    <div class="window-resize-edges" aria-hidden="true">
+      <div class="win-edge n" data-resize="n"></div>
+      <div class="win-edge s" data-resize="s"></div>
+      <div class="win-edge w" data-resize="w"></div>
+      <div class="win-edge e" data-resize="e"></div>
+      <div class="win-edge nw" data-resize="nw"></div>
+      <div class="win-edge ne" data-resize="ne"></div>
+      <div class="win-edge sw" data-resize="sw"></div>
+      <div class="win-edge se" data-resize="se"></div>
+    </div>
+
+    <!-- Persistent Moss & Stone Sidebar (extends seamlessly to window top edge) -->
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand-header" data-window-drag="true">
+        <div class="brand-badge"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg></div>
+        <div class="brand-copy">
+          <div class="brand-title">Agent Bench</div>
+          
+        </div>
+      </div>
+
+      <nav id="sidebar-nav" class="sidebar-nav" role="tablist" aria-orientation="vertical">
+        <div id="sidebar-pill" class="sidebar-sliding-pill" aria-hidden="true"></div>
+        <div class="nav-group-label">观测与评测</div>
+        <button class="nav-item" role="tab" data-page="monitor" aria-selected="true">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 13l4-4"/><path d="M5.6 18.4A9 9 0 1 1 18.4 18.4"/><circle cx="12" cy="13" r="1.5"/></svg>
+          <span>实时监控</span>
+        </button>
+        <button class="nav-item" role="tab" data-page="agent" aria-selected="false">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>
+          <span>Agent 监控</span>
+        </button>
+        <button class="nav-item" role="tab" data-page="models" aria-selected="false">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
+          <span>模型与 Agent</span>
+        </button>
+        <button class="nav-item" role="tab" data-page="fingerprint" aria-selected="false">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
+          <span>模型指纹</span>
+        </button>
+        <div class="nav-group-label">外观</div>
+        <button class="nav-item" role="tab" data-page="personalize" aria-selected="false">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 2.5 2.5 0 0 0 2.5-2.5c0-.7-.3-1.3-.7-1.8-.4-.5-.6-1-.6-1.7A2 2 0 0 1 15.2 13H17a4 4 0 0 0 4-4c0-3.3-4-6-9-6Z"/><circle cx="8" cy="10" r="1" fill="currentColor"/><circle cx="11.5" cy="7.5" r="1" fill="currentColor"/><circle cx="15.5" cy="8.5" r="1" fill="currentColor"/></svg>
+          <span>个性化</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-spacer"></div>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-divider"></div>
+        <div class="sidebar-status">
+          <span id="sidebar-status-dot" class="status-dot success"></span>
+          <span id="sidebar-status-text">准备就绪</span>
+        </div>
+        <div class="sidebar-footer-actions">
+          <button id="btn-installer" class="sidebar-btn subtle" type="button">下载安装包</button>
+          <a id="installer-fallback-link" class="sidebar-btn subtle installer-fallback-link hidden" href="#" target="_blank" rel="noopener">打开安装包下载页</a>
+          <button id="btn-desktop-shortcut" class="sidebar-btn subtle" type="button">创建桌面快捷方式</button>
+          <button id="btn-open-data" class="sidebar-btn subtle" type="button">打开数据目录</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Column (Unified Integrated Titlebar + 5 Keep-Alive GPU Pages) -->
+    <main class="main-shell">
+      <header class="topbar" data-window-drag="true">
+        <div class="topbar-left" data-window-drag="true">
+          <h1 id="topbar-title" class="page-title">实时监控</h1>
+          <button id="topbar-theme-chip" class="topbar-theme-chip" type="button" title="当前主题与天气 · 点击前往个性化设置">
+            <span id="topbar-weather-dot" class="topbar-weather-dot" aria-hidden="true"></span>
+            <span id="topbar-theme-text">春 · 瑞雪</span>
+          </button>
+        </div>
+        <div class="topbar-right" data-window-drag="true">
+          <button id="btn-topbar-refresh" class="action-chip" type="button">
+            <svg class="chip-spin-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span class="action-chip-label">立即刷新</span>
+          </button>
+          <span id="topbar-clock" class="clock-text">更新于 --:--:--</span>
+          <div id="topbar-run-chip" class="status-chip">
+            <span class="status-dot muted"></span>
+            <span id="topbar-run-text">空闲</span>
+          </div>
+          <div id="topbar-model-chip" class="model-chip hidden"></div>
+        </div>
+        <div class="window-controls" data-no-drag="true" aria-label="窗口控制">
+          <button id="btn-win-min" class="win-ctrl-btn" type="button" title="最小化" aria-label="最小化">
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.25"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+          </button>
+          <button id="btn-win-max" class="win-ctrl-btn" type="button" title="最大化" aria-label="最大化">
+            <svg class="icon-max" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
+            <svg class="icon-restore" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.8"/><path d="M3.8 3.5V2.2a0.8 0.8 0 0 1 0.8-0.8h5.2a0.8 0.8 0 0 1 0.8 0.8v5.2a0.8 0.8 0 0 1-0.8 0.8H8.5"/></svg>
+          </button>
+          <button id="btn-win-close" class="win-ctrl-btn close" type="button" title="关闭" aria-label="关闭">
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Keep-Alive GPU Page Stack: all 5 views remain mounted & alive simultaneously -->
+      <div class="page-stack">
+        <!-- PAGE 1: 实时监控 -->
+        <section id="page-monitor" class="page-view scroll-fade-y" data-page="monitor" data-active="true">
+          <div class="source-bar-card">
+            <div class="source-bar-label">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span>数据源</span>
+            </div>
+            <div class="source-divider"></div>
+            <div aria-label="数据源" id="monitor-source-rail" class="sliding-rail" role="tablist"></div>
+            <button id="source-toggle" type="button" aria-expanded="false" aria-controls="monitor-source-rail" class="soft-btn">全部来源</button>
+          </div>
+
+          <div id="mon-empty-state" class="card mon-empty-card hidden">
+            <div class="mon-empty-head">
+              <span id="mon-empty-title" class="mon-empty-title">当前暂无正在运行的对话</span>
+              <span id="mon-empty-pill" class="soft-pill">无运行中会话</span>
+            </div>
+                        <div class="mon-empty-actions">
+              <button id="btn-mon-goto-agent" class="soft-btn primary" type="button">前往 Agent 监控查看</button>
+            </div>
+          </div>
+
+          <div id="mon-live-content" class="mon-live-content">
+          <button id="health-alert" type="button" class="hidden" aria-live="polite"><strong></strong><span>查看详情 →</span></button>
+          <div class="card session-banner">
+            <div class="session-banner-top">
+              <div id="session-logo" aria-hidden="true"></div>
+              <div class="session-copy">
+                <div class="session-identity">
+                  <span id="mon-agent-name" class="session-agent"></span>
+                  <span id="mon-status-pill" class="soft-pill"></span>
+                  <span id="mon-model-name" class="session-model"></span>
+                </div>
+                <span id="mon-session-title" class="session-title"></span>
+              </div>
+              <div class="session-controls">
+                <button id="btn-prev-session" class="mini-round-btn" type="button" aria-label="上一会话">‹</button>
+                <label class="session-picker"><span id="mon-session-counter"></span>
+                  <select id="session-select" aria-label="按标题切换会话"></select></label>
+                <button id="btn-next-session" class="mini-round-btn" type="button" aria-label="下一会话">›</button>
+                <button id="session-detail" type="button" class="soft-btn primary">会话详情</button>
+              </div>
+            </div>
+            <div class="session-banner-meta">
+              <span>会话时长 <strong id="mon-duration" class="num">--:--</strong></span>
+              <span class="meta-sep"></span>
+              <span>最后活动 <strong id="mon-last-active" class="num">--:--</strong></span>
+              <span class="meta-sep"></span>
+              <span class="cwd">位置 <strong id="mon-cwd"></strong></span>
+              <span id="monitor-freshness" class="num"></span>
+            </div>
+          </div>
+
+          
+          <div class="dual-gauge-grid">
+            <div class="card gauge-card">
+              <div class="gauge-card-head">
+                <div class="dial-heading">
+                  <span class="card-title" id="speed-heading">模型输出速度</span>
+                  <span class="dial-caption" id="speed-caption">每秒生成的 Token 数</span>
+                </div>
+                <div class="gauge-trend-box">
+                  <div class="gauge-trend-top">
+                    <span id="mon-speed-peak" class="trend-caption">采样峰值</span>
+                    <span id="speed-badge" class="soft-pill subtle">采样</span>
+                  </div>
+                  <canvas id="spark-speed" class="mini-spark" width="112" height="22"></canvas>
+                </div>
+              </div>
+              <div class="gauge-canvas-wrap">
+                <canvas role="img" id="gauge-speed" class="dial-canvas" width="272" height="272"></canvas>
+              </div>
+              <div class="gauge-card-foot two-col">
+                <div class="foot-metric">
+                  <span class="foot-label">输出累计</span>
+                  <span id="mon-out-tokens" class="foot-value num">—</span>
+                </div>
+                <div class="foot-metric">
+                  <span class="foot-label">缓存 Token</span>
+                  <span id="mon-cache-tokens" class="foot-value num">—</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="card gauge-card">
+              <div class="gauge-card-head">
+                <div class="dial-heading">
+                  <span class="card-title">上下文占用</span>
+                  <span class="dial-caption">最近一次输入 / 上下文窗口</span>
+                </div>
+                <div class="gauge-trend-box">
+                  <div class="gauge-trend-top">
+                    <span class="trend-caption">告警线 80%</span>
+                    <span id="ctx-badge" class="soft-pill subtle">实测</span>
+                  </div>
+                  <canvas id="spark-ctx" class="mini-spark" width="112" height="22"></canvas>
+                </div>
+              </div>
+              <div class="gauge-canvas-wrap">
+                <canvas role="img" id="gauge-context" class="dial-canvas" width="272" height="272"></canvas>
+              </div>
+              <div class="gauge-card-foot three-col">
+                <div class="foot-metric">
+                  <span class="foot-label">已用 Token</span>
+                  <span id="mon-ctx-used" class="foot-value num">—</span>
+                </div>
+                <div class="foot-metric">
+                  <span class="foot-label">上下文容量</span>
+                  <span id="mon-ctx-cap" class="foot-value num">—</span>
+                </div>
+                <div class="foot-metric">
+                  <span class="foot-label">剩余</span>
+                  <span id="mon-ctx-left" class="foot-value num">—</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card kpi-strip">
+            <div class="kpi-cell"><span class="kpi-label">最近缓存</span><span id="kpi-last-cache" class="kpi-val num">—</span><span id="kpi-avg-cache" class="kpi-sub num">平均 —</span></div>
+            <div class="kpi-cell"><span class="kpi-label">工具调用</span><span id="kpi-tools" class="kpi-val num">—</span><span id="kpi-tools-sub" class="kpi-sub">—</span></div>
+            <div class="kpi-cell"><span class="kpi-label">工具失败</span><span id="kpi-failures" class="kpi-val num">—</span></div>
+            <div class="kpi-cell"><span class="kpi-label">待完成</span><span id="kpi-pending" class="kpi-val num">—</span></div>
+            <div class="kpi-cell"><span class="kpi-label">输入 Token</span><span id="kpi-input" class="kpi-val num accent">—</span></div>
+            <div class="kpi-cell"><span class="kpi-label">工具成功率</span><span id="kpi-rate" class="kpi-val num">—</span></div>
+          </div>
+
+          <div class="analysis-grid">
+            <div class="card distribution">
+              <div class="split-head"><span class="card-title">工具调用分布</span>
+                <div id="tool-mode" class="sliding-rail joined-rail" role="tablist" aria-label="工具分组"></div>
+              </div>
+              <div id="mon-tool-bars"></div>
+            </div>
+            <div class="card health-card">
+              <div class="split-head"><span class="card-title">会话健康</span><span id="health-badge" class="soft-pill"></span></div>
+              <div id="health-info" role="group" aria-label="会话健康与遥测摘要"></div>
+            </div>
+          </div>
+          </div>
+        </section>
+
+        <!-- PAGE 2: Agent 监控 -->
+        <section id="page-agent" class="page-view scroll-fade-y" data-page="agent" data-active="false">
+          <div class="agent-control-bar">
+            <div class="scope-pick">
+              <div id="agent-scope-rail" class="sliding-rail joined-rail" role="tablist" aria-label="观测类型"></div>
+              <select id="scope-select" class="soft-btn" aria-label="筛选 Agent"></select>
+            </div>
+            <div class="agent-toolbar-row">
+              <div aria-label="时间范围" id="agent-range-rail" class="sliding-rail joined-rail" role="tablist"></div>
+              <div class="agent-toolbar-right">
+                <div class="search-pill">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                  <input id="agent-search-input" type="text" placeholder="搜索标题、Agent 或 ID" aria-label="搜索标题、Agent 或 ID" autocomplete="off" />
+                  <button id="agent-search-clear" aria-label="清空搜索" class="search-clear hidden" type="button">×</button>
+                </div>
+                <div id="agent-conn-chip" class="status-chip">
+                  <span class="status-dot muted"></span>
+                  <span id="agent-conn-text">监控就绪</span>
+                </div>
+                <button id="overview-toggle" type="button" class="soft-btn" aria-expanded="true" aria-controls="agent-overview">收起概览</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="overview-grid" id="agent-overview">
+            <div class="card ov-card">
+              <div class="ov-card-head"><span class="ov-icon">⏱</span><span class="card-title">时间效率</span></div>
+              <div class="ov-sub">首次响应延迟 · 中位数</div>
+              <div id="ov-first" class="ov-big num">—</div>
+              <div id="ov-first-range" class="ov-range num">—</div>
+              <canvas id="ov-spark-first" class="ov-spark" width="240" height="32"></canvas>
+              <div class="ov-bar-row"><span>模型等待占比</span><strong id="ov-model-ratio" class="num">—</strong></div>
+              <div class="capsule-track"><div id="ov-model-bar" class="capsule-fill" style="width:0"></div></div>
+              <div class="ov-bar-row"><span>工具执行占比</span><strong id="ov-tool-ratio" class="num">—</strong></div>
+              <div class="capsule-track"><div id="ov-tool-bar" class="capsule-fill" style="width:0"></div></div>
+            </div>
+
+            <div class="card ov-card">
+              <div class="ov-card-head"><span class="ov-icon">〰</span><span class="card-title">Token 与成本速度</span></div>
+              <div class="ov-dual-nums">
+                <div>
+                  <div class="ov-sub">Token/s</div>
+                  <div id="ov-tps" class="ov-big num">—</div>
+                </div>
+                <div>
+                  <div class="ov-sub">USD/min</div>
+                  <div id="ov-usd-min" class="ov-big num">—</div>
+                </div>
+              </div>
+              <div class="ov-dual-sparks">
+                <canvas id="ov-spark-tps" class="ov-spark" width="112" height="32"></canvas>
+                <canvas id="ov-spark-cost" class="ov-spark" width="112" height="32"></canvas>
+              </div>
+              <div id="ov-cost-total" class="ov-foot-note num">—</div>
+            </div>
+
+            <div class="card ov-card">
+              <div class="ov-card-head"><span class="ov-icon">⌘</span><span class="card-title">工具调用</span></div>
+              <div class="ov-metrics-2x3">
+                <div><span class="ov-sub">调用次数</span><strong id="ov-tool-total" class="ov-mid num">—</strong></div>
+                <div><span class="ov-sub">成功率</span><strong id="ov-tool-succ" class="ov-mid num success">—</strong></div>
+                <div><span class="ov-sub">失败率</span><strong id="ov-tool-fail" class="ov-mid num error">—</strong></div>
+                <div><span class="ov-sub">重复率</span><strong id="ov-tool-rep" class="ov-mid num warning">—</strong></div>
+                <div><span class="ov-sub">无效率</span><strong id="ov-tool-noeff" class="ov-mid num warning">—</strong></div>
+                <div><span class="ov-sub">超时率</span><strong id="ov-tool-to" class="ov-mid num">—</strong></div>
+              </div>
+              <div id="ov-tool-cats" class="ov-foot-note">—</div>
+            </div>
+
+            <div class="card ov-card">
+              <div class="ov-card-head"><span class="ov-icon">🛡</span><span class="card-title">运行健康</span></div>
+              <div class="ov-metrics-2x3">
+                <div><span class="ov-sub">无进展时长</span><strong id="ov-noprog" class="ov-mid num">—</strong></div>
+                <div><span class="ov-sub">错误率</span><strong id="ov-err-rate" class="ov-mid num error">—</strong></div>
+                <div><span class="ov-sub">异常次数</span><strong id="ov-anom" class="ov-mid num error">—</strong></div>
+                <div><span class="ov-sub">停滞 / 恢复</span><strong id="ov-stalls" class="ov-mid num">—</strong></div>
+                <div><span class="ov-sub">循环嫌疑</span><strong id="ov-loop" class="ov-mid warning">—</strong></div>
+                <div><span class="ov-sub">中断次数</span><strong id="ov-inter" class="ov-mid num error">—</strong></div>
+              </div>
+              <div id="ov-anom-range" class="ov-range num">—</div>
+              <canvas id="ov-spark-health" class="ov-spark" width="240" height="28"></canvas>
+            </div>
+          </div>
+
+          <div class="card task-board-card">
+            <div class="task-board-head">
+              <div class="task-board-title-group">
+                <span class="card-title">任务列表</span>
+                <span aria-live="polite" id="agent-task-count" class="muted-label num">3 个任务</span>
+              </div>
+              <button id="btn-reset-filters" class="soft-btn hidden" type="button">重置筛选</button>
+            </div>
+            <div aria-label="状态筛选" id="agent-status-rail" class="sliding-rail" role="tablist"></div>
+            <div class="table-wrap">
+              <table class="task-table">
+                <thead>
+                  <tr>
+                    <th data-sort="task" data-label="任务 / ID" aria-sort="none">任务 / ID</th>
+                    <th data-sort="agent" data-label="Agent" aria-sort="none">Agent</th>
+                    <th data-sort="status" data-label="状态" aria-sort="none" class="center">状态</th>
+                    <th data-sort="first" data-label="首次响应" aria-sort="none" class="right">首次响应</th>
+                    <th data-sort="tps" data-label="Token/s" aria-sort="none" class="right">Token/s</th>
+                    <th data-sort="tools" data-label="工具成功率" aria-sort="none" class="right">工具成功率</th>
+                    <th data-sort="health" data-label="运行健康" aria-sort="none">运行健康</th>
+                    <th data-sort="updated" data-label="更新时间" aria-sort="descending" class="right">更新时间 ▼</th>
+                  </tr>
+                </thead>
+                <tbody id="agent-task-tbody"></tbody>
+              </table>
+            </div>
+            <div id="agent-empty-state" class="empty-state hidden">当前筛选范围内暂无任务记录</div>
+            <div id="agent-pager" class="hidden"><button type="button" id="page-prev" class="soft-btn">上一页</button>
+              <span id="page-count" class="num" aria-live="polite"></span>
+              <button type="button" id="page-next" class="soft-btn">下一页</button></div>
+          </div>
+        </section>
+
+        <!-- PAGE 3: 模型与 Agent -->
+        <section id="page-models" class="page-view scroll-fade-y" data-page="models" data-active="false">
+          <div class="models-header-row">
+            <span id="models-summary-note" class="muted-label"></span>
+            <div class="models-header-actions">
+              <button id="btn-models-refresh" class="soft-btn" type="button">重新检查 Agent</button>
+              <button id="btn-models-catalog" class="soft-btn" type="button">同步实时会话与模型</button>
+            </div>
+          </div>
+          <div class="model-filters">
+            <div aria-label="模型筛选" id="models-filter-rail" class="sliding-rail" role="tablist"></div>
+            <label class="search-pill"><input type="search" id="model-search" aria-label="查找模型或 Agent" placeholder="搜索 Agent、模型或上游" autocomplete="off"></label>
+          </div>
+          <div class="empty-state hidden" id="model-empty">未找到匹配项。<button id="model-reset" class="soft-btn">清除筛选</button></div>
+          <div id="models-card-grid" class="models-grid"></div>
+        </section>
+
+        <!-- PAGE 6: 模型指纹与运行识别 -->
+        <section id="page-fingerprint" class="page-view scroll-fade-y" data-page="fingerprint" data-active="false">
+          <div class="fp-page">
+            <div class="fp-kpi-grid" aria-label="模型指纹与运行总览">
+              <div id="fp-provider-card" class="fp-kpi-card fp-provider-card">
+                <div id="fp-provider-bar" class="fp-provider-bar">
+                  <button type="button" id="fp-provider-toggle" aria-expanded="false" aria-controls="fp-provider-drawer" aria-label="切换自定义 API 配置，当前未配置">
+                    <span class="fp-provider-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M3 7l9-4 9 4-9 4-9-4Zm0 5 9 4 9-4m-18 5 9 4 9-4"/>
+                      </svg>
+                    </span>
+                    <span class="fp-provider-meta">
+                      <strong id="fp-provider-name">未配置接口</strong>
+                      <span id="fp-provider-sub" class="fp-provider-sub">点击右侧设置添加</span>
+                    </span>
+                  </button>
+                  <button type="button" id="fp-provider-settings-btn" class="fp-provider-settings-btn" title="设置接口地址、端口与 API Key" aria-label="设置自定义接口">
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="10" cy="10" r="2.7"/>
+                      <path d="M16.2 10c0-.33-.03-.66-.08-.98l1.62-1.26-1.5-2.6-1.94.78a6.3 6.3 0 0 0-1.7-.98L12.3 2.9h-3l-.3 2.06a6.3 6.3 0 0 0-1.7.98l-1.94-.78-1.5 2.6 1.62 1.26a6.2 6.2 0 0 0 0 1.96l-1.62 1.26 1.5 2.6 1.94-.78c.52.42 1.1.75 1.7.98l.3 2.06h3l.3-2.06c.6-.23 1.18-.56 1.7-.98l1.94.78 1.5-2.6-1.62-1.26c.05-.32.08-.65.08-.98Z"/>
+                    </svg>
+                    <span>设置</span>
+                  </button>
+                  <button type="button" id="fp-provider-chevron-btn" class="fp-provider-chevron-btn" aria-label="展开自定义接口列表">
+                    <svg class="fp-provider-chevron" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 6 4.5 4.5L12.5 6"/></svg>
+                  </button>
+                </div>
+                <div id="fp-provider-drawer" role="group" aria-label="自定义 API 配置" hidden></div>
+              </div>
+              <div class="fp-kpi-card">
+                <span class="fp-kpi-label">请求与响应标识差异</span>
+                <strong id="fp-kpi-mismatch" class="fp-kpi-val num">0</strong>
+                <span class="fp-kpi-sub">模型名不同，需核对别名与路由</span>
+              </div>
+              <div class="fp-kpi-card">
+                <span class="fp-kpi-label">运行异常预警</span>
+                <strong id="fp-kpi-degraded" class="fp-kpi-val num">0 告警</strong>
+                <span class="fp-kpi-sub">工具循环 · 接口异常 · 吞吐变点</span>
+              </div>
+              <div class="fp-kpi-card">
+                <span class="fp-kpi-label">模型指纹参考库</span>
+                <strong id="fp-kpi-baselines" class="fp-kpi-val num">237 型号 · 280 分词</strong>
+                <span id="fp-kpi-bank-sub" class="fp-kpi-sub">Dubias 2026-12 (83 旗舰) + Pamela 161 + 本机自收录</span>
+              </div>
+            </div>
+
+            <section class="fp-card" aria-labelledby="fp-l1-heading">
+              <div class="fp-card-head">
+                <div class="fp-head-left">
+                  <h2 id="fp-l1-heading" class="card-title">L1 模型身份归因与主动微探针</h2>
+                  <div id="fp-group-bar" class="fp-group-bar" aria-label="分组与模型管理">
+                    <select id="fp-group-select" class="fp-select fp-group-select" aria-label="选择分组"></select>
+                    <select id="fp-group-model-select" class="fp-select fp-group-select" aria-label="选择分组下模型"></select>
+                    <button type="button" id="fp-group-add-btn" class="fp-mini-btn">+ 新增分组</button>
+                    <button type="button" id="fp-model-add-btn" class="fp-mini-btn">+ 新增模型</button>
+                    <button type="button" id="fp-group-toggle-btn" aria-controls="fp-group-drawer" aria-expanded="false" class="fp-mini-btn">分组快照</button>
+                  </div>
+                </div>
+                <div class="fp-head-controls">
+                  <div class="fp-seg-bar" role="tablist" aria-label="L1 工作台模式">
+                    <button type="button" id="fp-tab-identify" aria-controls="fp-pane-identify" class="fp-seg-btn" role="tab" aria-selected="true">模型身份盲测</button>
+                    <button type="button" id="fp-tab-probe" aria-controls="fp-pane-probe" class="fp-seg-btn" role="tab" aria-selected="false">能力探针</button>
+                  </div>
+                  <button type="button" id="fp-bank-toggle-btn" aria-controls="fp-bank-drawer" aria-expanded="false" class="soft-btn">参考库</button>
+                </div>
+              </div>
+
+              <div id="fp-group-drawer" class="fp-bank-drawer hidden" aria-label="分组、模型与信道快照管理">
+                <div class="fp-bank-drawer-head">
+                  <div class="fp-head-left">
+                    <strong>渠道分组管理</strong>
+                    <span id="fp-group-channel-badge" class="fp-badge" data-tone="accent">未配置接口</span>
+                  </div>
+                  <span class="muted-label">各渠道分组、模型与快照相互独立</span>
+                </div>
+                <div class="fp-group-create-grid">
+                  <div class="fp-paste-row">
+                    <input id="fp-new-group-input" class="fp-input" type="text" placeholder="输入新分组名称（如 D1 中转 / 官方直连）" aria-label="新分组名称" autocomplete="off">
+                    <button type="button" id="fp-new-group-submit" class="soft-btn primary">创建分组</button>
+                  </div>
+                  <div class="fp-paste-row">
+                    <input id="fp-new-model-input" class="fp-input" type="text" placeholder="在当前分组下新增模型（如 deepseek-v4.1-flash-1214）" aria-label="分组下新模型名称" autocomplete="off">
+                    <button type="button" id="fp-new-model-submit" class="soft-btn">新增模型</button>
+                  </div>
+                </div>
+                <div id="fp-group-list" class="fp-group-list"></div>
+              </div>
+
+              <div id="fp-bank-drawer" class="fp-bank-drawer hidden" aria-label="内置与本机自收录指纹参考库">
+                <div class="fp-bank-drawer-head">
+                  <div class="fp-head-left">
+                    <strong>指纹参考库目录</strong>
+                    <span id="fp-bank-drawer-meta" class="muted-label num">—</span>
+                  </div>
+                  <label class="search-pill">
+                    <input id="fp-bank-search" type="search" placeholder="搜索 237+ 型号（如 ds1214 / 6.3-astra / claude / qwen）" aria-label="搜索参考库模型" autocomplete="off">
+                  </label>
+                </div>
+                <div class="fp-bank-update-row">
+                  <span id="fp-bank-status-chip" class="muted-label num">Dubias 官方库：内置基准 (2026-12-14) · 83 旗舰</span>
+                  <div class="fp-row-actions">
+                    <button type="button" id="fp-bank-update-btn" class="fp-mini-btn" title="仅在点击时直连官方仓库校验 SHA 并更新最新旗舰指纹库">检查更新官方库</button>
+                    <button type="button" id="fp-bank-rollback-btn" class="fp-mini-btn hidden" title="一键回退到上一个 Dubias 官方指纹库版本">回退旧版</button>
+                  </div>
+                </div>
+                <div id="fp-bank-list" class="fp-bank-list"></div>
+              </div>
+
+              <!-- TAB 1: Blind Model Identification (HTTP / CLI / Desktop Harvest) -->
+              <div id="fp-pane-identify" role="tabpanel" aria-labelledby="fp-tab-identify" class="fp-workbench-grid">
+                <div class="fp-left-col">
+                <div class="fp-form">
+                  <div class="fp-field">
+                    <label>盲测通道</label>
+                    <div class="fp-seg-bar" role="tablist" aria-label="盲测通道">
+                      <button type="button" id="fp-id-mode-http" class="fp-seg-btn" role="tab" aria-selected="true">HTTP API</button>
+                      <button type="button" id="fp-id-mode-cli" class="fp-seg-btn" role="tab" aria-selected="false">本机 CLI</button>
+                      <button type="button" id="fp-id-mode-desktop" class="fp-seg-btn" role="tab" aria-selected="false">桌面端回采</button>
+                    </div>
+                  </div>
+                  <div id="fp-id-engine-field" class="fp-field">
+                    <label>识别引擎<span class="fp-label-note">（含 ds1214 / 6.3-astra / Gemini 4）</span></label>
+                    <div class="fp-seg-bar" role="tablist" aria-label="模型识别引擎">
+                      <button type="button" id="fp-id-eng-dubias" class="fp-seg-btn" role="tab" aria-selected="true">Dubias 数值指纹</button>
+                      <button type="button" id="fp-id-eng-pamela" class="fp-seg-btn" role="tab" aria-selected="false">Pamela 老/小模型</button>
+                    </div>
+                  </div>
+                  <div id="fp-check-field" class="fp-field">
+                    <label>验证范围</label>
+                    <div class="fp-seg-bar" role="tablist" aria-label="验证范围">
+                      <button type="button" class="fp-seg-btn" role="tab" aria-selected="true" id="fp-check-short">身份快检</button>
+                      <button type="button" class="fp-seg-btn" role="tab" aria-selected="false" id="fp-check-six">五项联检</button>
+                    </div>
+                  </div>
+                  <div id="fp-id-profile-field" class="fp-field hidden">
+                    <label>采样档位<span class="fp-label-note">（多语种 8-Cell 行为分布）</span></label>
+                    <div class="fp-seg-bar" role="tablist" aria-label="盲测采样档位">
+                      <button type="button" id="fp-id-prof-quick" class="fp-seg-btn" role="tab" aria-selected="false">快速 4×5</button>
+                      <button type="button" id="fp-id-prof-standard" class="fp-seg-btn" role="tab" aria-selected="true">标准 8×5</button>
+                      <button type="button" id="fp-id-prof-deep" class="fp-seg-btn" role="tab" aria-selected="false">深度 8×10</button>
+                    </div>
+                  </div>
+                  <div id="fp-id-http-fields">
+                    <div class="fp-field-row">
+                      <div class="fp-field">
+                        <label for="fp-id-protocol">接口协议</label>
+                        <select id="fp-id-protocol" class="fp-select">
+                          <option value="openai">OpenAI 兼容</option>
+                          <option value="responses">OpenAI Responses</option>
+                          <option value="anthropic">Anthropic Messages</option>
+                        </select>
+                      </div>
+                      <div class="fp-field">
+                        <label for="fp-id-tok-select">分词器复核</label>
+                        <select id="fp-id-tok-select" class="fp-select">
+                          <option value="on" selected>开启 Dubias 280 词表</option>
+                          <option value="off">关闭词表复核</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="fp-id-cli-fields" class="hidden">
+                    <div class="fp-field">
+                      <label for="fp-id-cli-select">选择本机 CLI</label>
+                      <select id="fp-id-cli-select" class="fp-select"></select>
+                    </div>
+                  </div>
+                  <div class="fp-field">
+                    <label for="fp-id-model">声明模型<span class="fp-label-note">（CLI / 桌面端可留空）</span></label>
+                    <div class="fp-paste-row">
+                      <input id="fp-id-model" class="fp-input" type="text" placeholder="如 deepseek-v4.1-flash-1214 / gpt-6.3-astra" value="deepseek-v4.1-flash-1214" autocomplete="off">
+                      <button type="button" id="fp-id-fetch-models" class="fp-mini-btn" title="调用该站 /v1/models 拉取当前 Key 可用模型">拉取模型</button>
+                    </div>
+                  </div>
+                  <div id="fp-id-model-picker-wrap" class="fp-field hidden">
+                    <label for="fp-id-model-picker">可用模型<span id="fp-id-models-count" class="fp-label-note"></span></label>
+                    <select id="fp-id-model-picker" class="fp-select"></select>
+                  </div>
+                  <div id="fp-id-desktop-fields" class="hidden">
+                    <div class="fp-field-row">
+                      <div class="fp-field">
+                        <label for="fp-desk-client">目标桌面端</label>
+                        <select id="fp-desk-client" class="fp-select"></select>
+                      </div>
+                      <div class="fp-field">
+                        <label for="fp-desk-pack-mode">探针提示词模式</label>
+                        <select id="fp-desk-pack-mode" class="fp-select">
+                          <option value="dubias" selected>Dubias 2026-12（3 题测 ds1214 / 6.3）</option>
+                          <option value="single">Pamela 单轮探针（开新对话）</option>
+                          <option value="batch">Pamela 子代理 5× 批量（JSON）</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="fp-desk-meta-row">
+                      <span id="fp-desk-session-badge" class="fp-badge" aria-live="polite">会话码 — · 0 轮 / 0 样本</span>
+                      <button type="button" id="fp-desk-reset-btn" class="fp-mini-btn">重置会话</button>
+                    </div>
+                    <div id="fp-id-actions-desktop" class="fp-form-actions hidden">
+                      <div class="fp-step">
+                        <div class="fp-desk-meta-row">
+                          <label for="fp-desk-prompt-box"><b>1</b>复制探针</label>
+                          <button type="button" id="fp-desk-copy-btn" class="fp-mini-btn">复制提示词</button>
+                        </div>
+                        <textarea id="fp-desk-prompt-box" class="fp-textarea fp-prompt-preview" readonly rows="3"></textarea>
+                      </div>
+                      <div class="fp-step">
+                        <div class="fp-desk-meta-row">
+                          <strong><b>2</b>桌面端发送后自动回采</strong>
+                          <button type="button" id="fp-desk-harvest-btn" class="soft-btn primary">从日志回采</button>
+                        </div>
+                      </div>
+                      <div class="fp-step">
+                        <label for="fp-desk-paste-input"><b>3</b>或手动粘贴回复</label>
+                        <div class="fp-paste-row">
+                          <textarea id="fp-desk-paste-input" class="fp-textarea" rows="2" placeholder="粘贴回复，支持编号、cell_id 或 JSON"></textarea>
+                          <button type="button" id="fp-desk-paste-btn" class="soft-btn">解析并归因</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="fp-id-demo-wrap" class="fp-field">
+                    <label for="fp-id-sim-select">离线演示场景<span class="fp-label-note">（使用本机参考库，不联网）</span></label>
+                    <select id="fp-id-sim-select" class="fp-select">
+                      <option value="ds1214_match" selected>ds1214 参考相容（DeepSeek V4.1 Flash 1214 · 91.5%）</option>
+                      <option value="ds1214_mixed">近邻混合 · 1 份 1214 与 2 份 1017</option>
+                      <option value="ds1214_triple">三路混合 · DeepSeek / GPT / Gemini</option>
+                      <option value="mixed_claude_qwen">Pamela 对半混采 · Claude / Qwen</option>
+                      <option value="ds1214_stale_1017">ds1214 未升级告警（标称 1214 → 实为 1017 旧批次）</option>
+                      <option value="gpt63_match">GPT-6.3 Astra 参考相容（95.9% + o200k 词表）</option>
+                      <option value="gemini4_neon_match">Gemini 4 Neon 参考相容（86.8% + gemma3 词表）</option>
+                      <option value="swap_claude_to_qwen">中转套壳样本（标称 Claude Opus 4.6 → 实为 Qwen 3.5）</option>
+                      <option value="match_claude">参考相容样本（Claude Opus 4.6 行为 + 词表未知）</option>
+                      <option value="match_gpt5">参考相容样本（GPT-5.5 行为 + OpenAI o200k 参考对照）</option>
+                      <option value="unenrolled_new">未收录新模型样本（gpt-6-luna 开集拒识 → 可一键收录）</option>
+                    </select>
+                  </div>
+                  <div id="fp-pair-wrap" class="fp-field hidden">
+                    <label for="fp-pair-ref">同题对照<span class="fp-label-note">（推理与工具，可选）</span></label>
+                    <select id="fp-pair-ref" class="fp-select"><option value="">使用新题</option></select>
+                  </div>
+                  <div id="fp-id-eta-bar" class="fp-eta-box num"></div>
+                  <div id="fp-id-progress-box" class="fp-progress-box hidden" aria-live="polite"></div>
+                  <div class="fp-security-note">
+                    同渠道快照只用于比较历史变化。未测项目不计通过，工具选择测试不执行真实操作。
+                  </div>
+                  <div id="fp-id-actions-default" class="fp-form-actions">
+                    <button type="button" id="fp-id-run-btn" class="soft-btn primary">执行模型身份盲测</button>
+                    <button type="button" id="fp-id-cancel-btn" class="soft-btn hidden">取消</button>
+                  </div>
+                </div>
+                <div id="fp-ident-samples-host" class="fp-samples-card hidden" aria-label="本轮采样探针明细"></div>
+                </div>
+                <div id="fp-ident-result" class="fp-result-panel"></div>
+              </div>
+
+              <!-- TAB 2: Degradation & Dynamic-Seed Capability Probe -->
+              <div id="fp-pane-probe" role="tabpanel" aria-labelledby="fp-tab-probe" class="fp-workbench-grid hidden">
+                <div class="fp-form">
+                  <div class="fp-field">
+                    <label>探测通道</label>
+                    <div class="fp-seg-bar" role="tablist" aria-label="探测通道">
+                      <button type="button" id="fp-mode-http" class="fp-seg-btn" role="tab" aria-selected="true">HTTP API 端点</button>
+                      <button type="button" id="fp-mode-cli" class="fp-seg-btn" role="tab" aria-selected="false">本机 CLI</button>
+                    </div>
+                  </div>
+                  <div class="fp-field">
+                    <label>探针套餐</label>
+                    <div class="fp-seg-bar" role="tablist" aria-label="探针套餐">
+                      <button type="button" id="fp-suite-quick" class="fp-seg-btn" role="tab" aria-selected="true">快速筛查</button>
+                      <button type="button" id="fp-suite-full" class="fp-seg-btn" role="tab" aria-selected="false">完整检测</button>
+                    </div>
+                  </div>
+                  <div id="fp-http-fields">
+                    <div class="fp-field-row">
+                      <div class="fp-field">
+                        <label for="fp-protocol-select">接口协议</label>
+                        <select id="fp-protocol-select" class="fp-select">
+                          <option value="openai">OpenAI Chat</option>
+                          <option value="responses">OpenAI Responses</option>
+                          <option value="anthropic">Anthropic Messages</option>
+                        </select>
+                      </div>
+                      <div class="fp-field">
+                        <label for="fp-runs-select">一致性轮次</label>
+                        <select id="fp-runs-select" class="fp-select">
+                          <option value="1" selected>1 轮（省 Token）</option>
+                          <option value="2">2 轮（查波动）</option>
+                          <option value="3">3 轮（严检）</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="fp-cli-fields" class="hidden">
+                    <div class="fp-field">
+                      <label for="fp-cli-select">选择本机 CLI</label>
+                      <select id="fp-cli-select" class="fp-select"></select>
+                    </div>
+                  </div>
+                  <div class="fp-field">
+                    <label for="fp-model-input">目标模型名</label>
+                    <div class="fp-paste-row">
+                      <input id="fp-model-input" class="fp-input" type="text" placeholder="如 deepseek-v4.1-flash-1214 / gpt-6-luna" value="gpt-6-luna" autocomplete="off">
+                      <button type="button" id="fp-probe-fetch-models" class="fp-mini-btn" title="调用该站 /v1/models 拉取当前 Key 可用模型">拉取模型</button>
+                    </div>
+                  </div>
+                  <div id="fp-probe-model-picker-wrap" class="fp-field hidden">
+                    <label for="fp-probe-model-picker">可用模型<span id="fp-probe-models-count" class="fp-label-note"></span></label>
+                    <select id="fp-probe-model-picker" class="fp-select"></select>
+                  </div>
+                  <div id="fp-demo-sim-wrap" class="fp-field">
+                    <label for="fp-sim-select">离线演示场景<span class="fp-label-note">（Demo 模式不联网）</span></label>
+                    <select id="fp-sim-select" class="fp-select">
+                      <option value="verified">正常样本 · 能力与标识一致</option>
+                      <option value="relay_swap">标识变化 · 响应模型漂移</option>
+                      <option value="degraded">同标识 · 部分题目错误</option>
+                      <option value="budget_over">完整检测 · 输出计量超限</option>
+                    </select>
+                  </div>
+                  <div id="fp-probe-eta-bar" class="fp-eta-box num"></div>
+                  <div id="fp-probe-progress-box" class="fp-progress-box hidden" aria-live="polite"></div>
+                  <div class="fp-security-note">
+                    仅点击后执行。Codex CLI 默认以 --ephemeral 隔离会话，不落盘。
+                  </div>
+                  <div class="fp-form-actions">
+                    <button type="button" id="fp-run-btn" class="soft-btn primary">执行探针</button>
+                    <button type="button" id="fp-probe-cancel-btn" class="soft-btn hidden">取消</button>
+                  </div>
+                </div>
+                <div id="fp-result-panel" class="fp-result-panel"></div>
+              </div>
+            </section>
+
+            <div id="fp-provider-modal" class="fp-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="fp-provider-modal-title">
+              <div class="fp-modal-card">
+                <div class="fp-modal-head">
+                  <h3 id="fp-provider-modal-title">自定义接口设置</h3>
+                  <button type="button" id="fp-set-close" class="fp-modal-close" aria-label="关闭设置">×</button>
+                </div>
+                <div id="fp-set-tabs" class="fp-set-tabs" role="tablist" aria-label="已保存的自定义接口"></div>
+                <div class="fp-modal-body">
+                  <div class="fp-field">
+                    <label for="fp-set-name">配置名称<span class="fp-label-note">（可选，留空自动使用地址）</span></label>
+                    <input id="fp-set-name" class="fp-input" type="text" maxlength="48" autocomplete="off" placeholder="如 我的中转 / 本地端口 8080">
+                  </div>
+                  <div class="fp-field">
+                    <label for="fp-set-endpoint">接口地址 / 端口</label>
+                    <input id="fp-set-endpoint" class="fp-input" type="text" autocomplete="off" spellcheck="false" placeholder="https://…/v1 或本机端口 8080">
+                    <span class="fp-field-hint">支持完整 URL 或直接输入端口号（如 8080 将自动补全为本机 127.0.0.1:8080/v1）</span>
+                  </div>
+                  <div class="fp-field">
+                    <div class="fp-desk-meta-row">
+                      <label for="fp-set-key">API Key</label>
+                      <button type="button" id="fp-set-clear-key" class="fp-mini-btn hidden">清除已存 Key</button>
+                    </div>
+                    <input id="fp-set-key" class="fp-input" type="password" autocomplete="new-password" placeholder="无需密钥时可留空">
+                  </div>
+                  <div id="fp-set-note" class="fp-set-note" role="status"></div>
+                </div>
+                <div class="fp-modal-foot">
+                  <button type="button" id="fp-set-delete" class="soft-btn fp-danger-btn hidden">删除配置</button>
+                  <div class="fp-modal-foot-right">
+                    <button type="button" id="fp-set-cancel" class="soft-btn">取消</button>
+                    <button type="button" id="fp-set-save" class="soft-btn primary">保存并启用</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <section class="fp-card" aria-labelledby="fp-l0-heading">
+              <div class="fp-card-head">
+                <div class="fp-head-left">
+                  <h2 id="fp-l0-heading" class="card-title">L0 会话健康与标识观测</h2>
+                  <span id="fp-l0-count" class="muted-label num">—</span>
+                </div>
+                <div class="fp-head-controls">
+                  <div id="fp-filter-bar" class="fp-seg-bar" role="tablist" aria-label="指纹筛选">
+                    <button type="button" class="fp-seg-btn" role="tab" data-fp-filter="all" aria-selected="true">全部</button>
+                    <button type="button" class="fp-seg-btn" role="tab" data-fp-filter="alerts" aria-selected="false">有预警</button>
+                    <button type="button" class="fp-seg-btn" role="tab" data-fp-filter="running" aria-selected="false">运行中</button>
+                  </div>
+                  <label class="search-pill">
+                    <input id="fp-search-input" type="search" placeholder="搜索 Agent、模型或上游" aria-label="搜索 Agent、模型或上游" autocomplete="off">
+                  </label>
+                </div>
+              </div>
+              <div class="fp-table-wrap fp-matrix-wrap">
+                <table class="fp-table" aria-label="Agent 会话健康与标识">
+                  <thead>
+                    <tr>
+                      <th>Agent</th>
+                      <th>实测 / 声明模型</th>
+                      <th>身份一致性</th>
+                      <th>缓存 / 推理档位</th>
+                      <th>吞吐与 PH 变点</th>
+                      <th>会话健康</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="fp-l0-tbody"></tbody>
+                </table>
+              </div>
+              <div id="fp-detail-panel" class="fp-detail-panel hidden"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- PAGE 5: 个性化 -->
+        <section id="page-personalize" class="page-view scroll-fade-y" data-page="personalize" data-active="false">
+          <div class="card hero-stage-card">
+            <div class="hero-stage-left">
+              <div id="pers-active-title" class="hero-theme-title">春 · 苔石新绿 / 瑞雪 · 霜蓝冬霁</div>
+              <div class="hero-controls">
+                <button id="btn-pers-pause" class="soft-pill-btn" type="button">暂停循环</button>
+                <button id="btn-pers-sample" class="soft-pill-btn hidden" type="button" aria-pressed="false"
+                        title="固定为设计稿示例：81.2 token/s、18.4%，不改变实时监控">固定读数</button>
+                <button id="btn-pers-warn" class="soft-pill-btn" type="button">告警预览 ≥80%</button>
+                <button id="btn-pers-tokens" class="soft-pill-btn" type="button">查看色值</button>
+              </div>
+              <div id="rain-intensity" class="hidden" role="group" aria-label="降水强度">
+                <div class="cloud-layout-title">降水强度</div>
+                <div class="cloud-layout-options">
+                  <button type="button" data-rain="light" aria-pressed="false">小雨</button>
+                  <button type="button" data-rain="moderate" aria-pressed="true">中雨</button>
+                  <button type="button" data-rain="heavy" aria-pressed="false">大雨</button>
+                </div>
+              </div>
+              <div id="cloud-layout" class="hidden" role="group" aria-label="多云仪表样式">
+                <div class="cloud-layout-title">云朵排列</div>
+                <div class="cloud-layout-options">
+                  <button type="button" data-cloud="a" aria-pressed="false">A · 交错穿插</button>
+                  <button type="button" data-cloud="b" aria-pressed="false">B · 沿外侧掠过</button>
+                  <button type="button" data-cloud="c" aria-pressed="true">C · 双云叠搭</button>
+                </div>
+              </div>
+              <div id="pers-token-drawer" class="token-swatch-strip hidden"></div>
+            </div>
+            <div class="hero-stage-divider"></div>
+            <div class="hero-stage-right">
+              <div class="hero-dial-card">
+                <div class="hero-dial-head"><span>模型输出速度</span><span id="pers-mode-note-1" class="muted-tiny">3s 循环</span></div>
+                <canvas role="img" aria-label="输出速度预览" id="pers-gauge-speed" class="dial-canvas small" width="196" height="196"></canvas>
+              </div>
+              <div class="hero-dial-card">
+                <div class="hero-dial-head"><span>上下文占用</span><span id="pers-mode-note-2" class="muted-tiny">3s 循环</span></div>
+                <canvas role="img" aria-label="上下文预览" id="pers-gauge-context" class="dial-canvas small" width="196" height="196"></canvas>
+              </div>
+            </div>
+          </div>
+
+          <div id="pers-geo-bar" class="card geo-auto-card">
+            <div class="geo-auto-left">
+              <div class="geo-title-row">
+                <span class="geo-pin">◎</span>
+                <span class="card-title">自动跟随本地天气</span>
+                <span id="pers-geo-badge" class="soft-pill accent">自动跟随中</span>
+              </div>
+              <div id="pers-geo-summary" class="muted-label">正在识别本机地理位置并获取实时季节与天气…</div>
+            </div>
+            <div class="geo-auto-actions">
+              <button id="btn-geo-sync" class="soft-btn" type="button">立即定位同步</button>
+              <button id="btn-geo-toggle" class="soft-btn primary" type="button">自动跟随：已开启</button>
+            </div>
+          </div>
+
+          <div class="section-heading">四季主题色</div>
+          <div id="pers-seasons-grid" class="seasons-grid"></div>
+
+          <div class="section-heading">天气装扮</div>
+          <div id="pers-weathers-grid" class="weathers-grid"></div>
+
+          <div class="section-heading">指纹五维度显示</div>
+          <div id="pers-fp-viz-grid" class="weathers-grid fp-viz-pref-grid"></div>
+        </section>
+      </div>
+
+      <footer class="app-footer">
+        <span id="footer-status" class="footer-note">连接中</span><span id="footer-help"></span>
+        <input id="focus-file" type="file" accept=".penpot" hidden>
+      </footer>
+    </main>
+
+    <!-- Qoder Reveal Task Detail Drawer -->
+    <div id="drawer-overlay" class="qoder-drawer-overlay" data-state="closed"></div>
+    <aside id="task-drawer" role="dialog" aria-modal="true" inert class="qoder-drawer-content" data-drawer-motion="slide" data-state="closed" aria-label="任务详情">
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-title">任务详情</div>
+          <div id="drawer-subtitle" class="drawer-subtitle">选择任务查看真实运行指标</div>
+        </div>
+        <button id="btn-drawer-close" class="soft-btn" type="button">关闭 ×</button>
+      </div>
+      <div id="drawer-body" class="drawer-body scroll-fade-y"></div>
+    </aside>
+
+    <!-- Startup Geolocation + Weather Loading Veil -->
+    <div id="startup-veil" class="startup-veil" data-state="intro" data-window-drag="true">
+      <div class="startup-stage">
+        <canvas id="startup-ring" width="156" height="156"></canvas>
+        <div class="startup-title">Agent Bench</div>
+        <div class="startup-pill">
+          <span id="startup-dot" class="startup-dot"></span>
+          <span id="startup-status">正在载入监控数据…</span><button id="startup-retry" type="button" class="soft-btn hidden">重试</button>
+        </div>
+        <div class="startup-progress-track">
+          <div id="startup-progress-fill" class="startup-progress-fill"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast-bar" role="status" class="toast-bar" data-open="false"></div>
+  </div>
+
+  <script src="/static/agent-icons.js"></script>
+  <script src="/static/ui-select.js"></script>
+  <script src="/static/rain.js"></script>
+  <script src="/static/snow.js"></script>
+  <script src="/static/instruments.js"></script>
+  <script src="/static/gauges.js"></script>
+  <script src="/static/fingerprint.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

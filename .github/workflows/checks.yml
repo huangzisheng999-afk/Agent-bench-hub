@@ -1,0 +1,192 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          architecture: 'x64'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Stage managed Python 3.14 x64 at standard location
+        shell: python
+        run: |
+          import os, shutil, subprocess, sys
+          from pathlib import Path
+
+          src = Path(sys.base_prefix).resolve()
+          dst = Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Python" / "Python314"
+          if src != dst:
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copytree(src, dst)
+          py = dst / "python.exe"
+
+          check = """
+          import struct, sys
+          from pathlib import Path
+          import ensurepip, fastapi, httpx, packaging, PIL, psutil, pytest, uvicorn, venv, websockets, win32api
+          assert sys.version_info[:2] == (3, 14), sys.version
+          assert struct.calcsize("P") == 8
+          assert Path(sys.executable).resolve() == Path(sys.argv[1]).resolve()
+          assert Path(sys.prefix).resolve() == Path(sys.argv[1]).resolve().parent
+          """
+          subprocess.run([str(py), "-I", "-B", "-c", check, str(py)], check=True)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"AGENT_BENCH_PYTHON={py}\n")
+          print(f"Standard-location Python ready: {py}")
+      - run: python tools/check_release.py
+      - name: Check frontend syntax
+        shell: pwsh
+        run: |
+          Get-ChildItem web/*.js, app/*.cjs | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw $_.Name }
+          }
+      - run: ./host/build.ps1
+        shell: pwsh
+      - name: Verify unified app in isolated offline profile
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 verify_offline.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run installer tests with standard-location Python
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 -m pytest -q tests_installer.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Backend smoke test
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 run_demo.py --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build self-contained installer with embedded Python
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 tools/build_installer.py --with-embedded-python --output-dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clean-e2e-installer
+          path: dist/AgentBench-Setup-*-win-x64.exe
+          retention-days: 3
+
+  clean-user-e2e:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download built installer only (no repo checkout, no setup-python)
+        uses: actions/download-artifact@v4
+        with:
+          name: clean-e2e-installer
+          path: installer-drop
+      - name: Install and launch as a zero-Python Windows user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem installer-drop/AgentBench-Setup-*-win-x64.exe | Select-Object -First 1
+          if (-not $setup) { throw 'Installer artifact missing' }
+
+          $cleanRoot = 'C:\CleanBenchE2E'
+          $installDir = Join-Path $cleanRoot 'App'
+          $desktopDir = Join-Path $cleanRoot 'Desktop'
+          $userRoot = Join-Path $cleanRoot 'User'
+          $tmpDir = Join-Path $cleanRoot 'Temp'
+          $cwdDir = Join-Path $cleanRoot 'Cwd'
+          $emptyPf = Join-Path $cleanRoot 'EmptyProgramFiles'
+          @($userRoot, (Join-Path $userRoot 'AppData\Local'), (Join-Path $userRoot 'AppData\Roaming'), $tmpDir, $cwdDir, $emptyPf) | ForEach-Object {
+            New-Item -ItemType Directory -Force -Path $_ | Out-Null
+          }
+
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = $setup.FullName
+          $psi.Arguments = "--quiet --no-launch --install-dir `"$installDir`" --shortcut-dir `"$desktopDir`""
+          $psi.WorkingDirectory = $cwdDir
+          $psi.UseShellExecute = $false
+          $psi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+          $psi.EnvironmentVariables['USERPROFILE'] = $userRoot
+          $psi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $userRoot 'AppData\Local'
+          $psi.EnvironmentVariables['APPDATA'] = Join-Path $userRoot 'AppData\Roaming'
+          $psi.EnvironmentVariables['ProgramFiles'] = $emptyPf
+          $psi.EnvironmentVariables['TEMP'] = $tmpDir
+          $psi.EnvironmentVariables['TMP'] = $tmpDir
+
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $proc.WaitForExit(180000) | Out-Null
+          if ($proc.ExitCode -ne 0) { throw "Clean install failed with exit code $($proc.ExitCode)" }
+
+          $info = Get-Content (Join-Path $installDir 'install-info.json') -Raw | ConvertFrom-Json
+          $expectedLaunch = Join-Path $installDir 'python\pythonw.exe'
+          if ($info.launchTarget -ne $expectedLaunch) { throw "Unexpected launchTarget: $($info.launchTarget)" }
+          if (Test-Path (Join-Path $installDir '.venv')) { throw 'Unexpected .venv directory created' }
+          if (-not (Test-Path (Join-Path $desktopDir 'Agent Bench.lnk'))) { throw 'Desktop shortcut missing' }
+
+          $bundledPy = Join-Path $installDir 'python\python.exe'
+          $smokePsi = New-Object System.Diagnostics.ProcessStartInfo
+          $smokePsi.FileName = $bundledPy
+          $smokePsi.Arguments = "-E -s -X utf8 `"$(Join-Path $installDir 'run_demo.py')`" --installed --smoke"
+          $smokePsi.WorkingDirectory = $installDir
+          $smokePsi.UseShellExecute = $false
+          $smokePsi.RedirectStandardOutput = $true
+          $smokePsi.RedirectStandardError = $true
+          $smokePsi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+          $smokePsi.EnvironmentVariables['USERPROFILE'] = $userRoot
+          $smokePsi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $userRoot 'AppData\Local'
+          $smokePsi.EnvironmentVariables['APPDATA'] = Join-Path $userRoot 'AppData\Roaming'
+          $smokePsi.EnvironmentVariables['TEMP'] = $tmpDir
+          $smokePsi.EnvironmentVariables['TMP'] = $tmpDir
+          $smoke = [System.Diagnostics.Process]::Start($smokePsi)
+          $out = $smoke.StandardOutput.ReadToEnd()
+          $err = $smoke.StandardError.ReadToEnd()
+          $smoke.WaitForExit(45000) | Out-Null
+          if ($smoke.ExitCode -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "Smoke failed: $out $err" }
+          Write-Host "CLEAN_USER_E2E_SMOKE: $out"
+
+          # Verify full HTTP bootstrap and clean --installed API isolation
+          $port = 54321
+          $srvPsi = New-Object System.Diagnostics.ProcessStartInfo
+          $srvPsi.FileName = $bundledPy
+          $srvPsi.Arguments = "-E -s -X utf8 `"$(Join-Path $installDir 'run_demo.py')`" --installed --browser"
+          $srvPsi.WorkingDirectory = $installDir
+          $srvPsi.UseShellExecute = $false
+          $srvPsi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+          $srvPsi.EnvironmentVariables['USERPROFILE'] = $userRoot
+          $srvPsi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $userRoot 'AppData\Local'
+          $srvPsi.EnvironmentVariables['APPDATA'] = Join-Path $userRoot 'AppData\Roaming'
+          $srvPsi.EnvironmentVariables['TEMP'] = $tmpDir
+          $srvPsi.EnvironmentVariables['TMP'] = $tmpDir
+          $srvPsi.EnvironmentVariables['AGENT_BENCH_PORT'] = "$port"
+          $srvPsi.EnvironmentVariables['AGENT_BENCH_NO_BROWSER'] = '1'
+          $srv = [System.Diagnostics.Process]::Start($srvPsi)
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 100; $i++) {
+              try {
+                $r = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/api/ready" -TimeoutSec 1
+                if ($r.StatusCode -eq 200) { $ready = $true; break }
+              } catch { Start-Sleep -Milliseconds 100 }
+            }
+            if (-not $ready) { throw 'Installed server did not start' }
+            $html = (Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/" -TimeoutSec 5).Content
+            if ($html -match 'AGENTHUB|Superagent') { throw 'Private UI leaked into HTML' }
+            $boot = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/bootstrap" -TimeoutSec 5
+            if (-not $boot.installed) { throw 'Expected installed=true' }
+            if ($null -ne $boot.monitor.view) { throw 'Expected empty monitor view in installed mode' }
+            if ($boot.PSObject.Properties.Name -contains 'hub') { throw 'Private hub payload leaked into bootstrap' }
+            Write-Host 'CLEAN_USER_E2E_HTTP_OK'
+          } finally {
+            if (-not $srv.HasExited) { $srv.Kill() }
+          }

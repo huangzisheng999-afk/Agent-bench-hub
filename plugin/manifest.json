@@ -1,0 +1,8 @@
+{
+  "name": "Bench Demo · 同步晴天粗环伴飞",
+  "description": "仅在手动点击时读取指定双仪表画板的设计属性，发送给本机隔离 Demo。",
+  "version": 5,
+  "code": "plugin.js",
+  "icon": "icon.svg",
+  "permissions": ["content:read"]
+}

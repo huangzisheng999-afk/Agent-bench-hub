@@ -1,0 +1,333 @@
+{
+  "codex": {
+    "label": "Codex",
+    "desktop": {
+      "file": "codex.png",
+      "source": "OpenAI.Codex MSIX · Square44x44Logo.targetsize-256_altform-lightunplated.png",
+      "sha256": "b45359d98553406d60c45e699cbe80de6fe733d51661a317ca37b41632b58823"
+    },
+    "commands": [
+      "codex"
+    ],
+    "aliases": [
+      "openai-codex"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "claude": {
+    "label": "Claude",
+    "desktop": {
+      "file": "claude.png",
+      "source": "Claude MSIX · Square44x44Logo.targetsize-256_altform-lightunplated.png",
+      "sha256": "28f6dfd7bc66bffe9ac40dac94dc90b7bae9b4a60b123f687c90ab2b86a63eb0"
+    },
+    "commands": [
+      "claude"
+    ],
+    "aliases": [
+      "claude-code"
+    ],
+    "cli": {
+      "file": "claude-cli.png",
+      "source": "@anthropic-ai/claude-code/bin/claude.exe · embedded Windows icon",
+      "sha256": "abec8357dc4ea8111d0ad8be3ba17041560dc139f8de1154a7639d9178a244c4"
+    }
+  },
+  "qoder": {
+    "label": "Qoder",
+    "desktop": {
+      "file": "qoder.png",
+      "source": "Qoder.exe · embedded Windows icon",
+      "sha256": "70fe6cf25cedf39f8a6a9ee47061d7da26368bfc77e95a30148a712b960316c4"
+    },
+    "commands": [
+      "qodercli"
+    ],
+    "aliases": [
+      "qoder-cli"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "antigravity": {
+    "label": "Antigravity",
+    "desktop": {
+      "file": "antigravity.png",
+      "source": "Antigravity.exe · embedded Windows icon",
+      "sha256": "c37dfe5c93e04781eecf1aef1b30d3532145dbd015b655efdec0aa8ef9c51d19"
+    },
+    "commands": [
+      "agy"
+    ],
+    "aliases": [
+      "agy"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "codebuddy": {
+    "label": "CodeBuddy",
+    "desktop": {
+      "file": "codebuddy.png",
+      "source": "https://www.codebuddy.cn/cli/ · https://download.codebuddy.cn/web/website/f5a832ec9fe8e583571b5aa71278d68237e007ac/assets/logo.svg",
+      "sha256": "8dd8fe83b58ebe8abfada5e2391c6296005b2fa3bed46dfa0d984cd1c5ae12a1"
+    },
+    "commands": [
+      "codebuddy"
+    ],
+    "aliases": [
+      "cbc",
+      "codebuddy-code"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "workbuddy": {
+    "label": "WorkBuddy",
+    "desktop": {
+      "file": "workbuddy.png",
+      "source": "WorkBuddy.exe · embedded Windows icon",
+      "sha256": "afd3dfee74a93d0834533a768cdc6144a45639f86a8daf6cf09ca13defa7dfd6"
+    },
+    "commands": [
+      "workbuddy"
+    ],
+    "aliases": [
+      "workbuddy-cn"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "workbuddy-ai": {
+    "label": "WorkBuddy AI",
+    "desktop": {
+      "file": "workbuddy-ai.png",
+      "source": "WorkBuddyAI.exe · embedded Windows icon",
+      "sha256": "afd3dfee74a93d0834533a768cdc6144a45639f86a8daf6cf09ca13defa7dfd6"
+    },
+    "commands": [
+      "workbuddy-ai"
+    ],
+    "aliases": [
+      "workbuddyai"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "pi": {
+    "label": "Pi",
+    "desktop": {
+      "file": "pi.png",
+      "source": "Pi Agent Desktop.exe · embedded Windows icon",
+      "sha256": "5824c0474425a87a8bc8628a6f0f0ecfc94b6da87d7d21d49684fa594f0ef750"
+    },
+    "commands": [
+      "pi"
+    ],
+    "aliases": [
+      "pi-coding-agent"
+    ],
+    "cli": {
+      "file": "pi-cli.png",
+      "source": "https://pi.dev/logo-auto.svg · official Pi download",
+      "sha256": "931faeb4edf1aebb57f2932d2c9e5f2e6f6f153cad27fb36c5a2df03ae7fa6b7"
+    }
+  },
+  "opencode": {
+    "label": "OpenCode",
+    "desktop": {
+      "file": "opencode.png",
+      "source": "OpenCode.exe · embedded Windows icon",
+      "sha256": "3e703c8df961ad54d59e841d76a603c6454d6f9886198a85d21988fb71e2f2df"
+    },
+    "commands": [
+      "opencode",
+      "opencode-cli"
+    ],
+    "aliases": [
+      "open-code"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "dsh": {
+    "label": "DeepSeek Harness",
+    "desktop": {
+      "file": "dsh.png",
+      "source": "deepseek-harness-desktop.exe · embedded Windows icon",
+      "sha256": "a647fc23373b280676e8eaee2aee25681de808fc4b2d82c6ad03cf2145691948"
+    },
+    "commands": [
+      "dsh",
+      "dsh-tui"
+    ],
+    "aliases": [
+      "deepseek-harness"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "zcode": {
+    "label": "ZCode",
+    "desktop": {
+      "file": "zcode.png",
+      "source": "ZCode.exe · embedded Windows icon",
+      "sha256": "4d0da6677da5bda78ec62d371b8138bf81094f8f1309fcf227ec0d4ec253cd54"
+    },
+    "commands": [
+      "zcode"
+    ],
+    "aliases": [],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "trae-cn": {
+    "label": "TRAE CN",
+    "desktop": {
+      "file": "trae-cn.png",
+      "source": "Trae CN.exe · embedded Windows icon",
+      "sha256": "87c272ddfe7bb2d1fd6431499759ccedc4b6be071516bba0d0ddeaa4f3a34712"
+    },
+    "commands": [
+      "traecli",
+      "trae-cli",
+      "trae-agent"
+    ],
+    "aliases": [
+      "trae",
+      "trae-cli"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "ollama": {
+    "label": "Ollama",
+    "desktop": {
+      "file": "ollama.png",
+      "source": "Ollama Windows · app.ico",
+      "sha256": "56685b8d5dfa0c69245ebdb785c072517380e146b9aa786bb5e726e9bbf681cd"
+    },
+    "commands": [
+      "ollama"
+    ],
+    "aliases": [],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "kimi": {
+    "label": "Kimi Code",
+    "desktop": {
+      "file": "kimi.png",
+      "source": "Kimi Code.exe · embedded Windows icon",
+      "sha256": "b3e92c4bf2f44662bdb5930f8859e0f34508771ba9d55319af3f9fb596e72bde"
+    },
+    "commands": [
+      "kimi"
+    ],
+    "aliases": [
+      "kimi-code"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "cursor": {
+    "label": "Cursor",
+    "desktop": {
+      "file": "cursor.png",
+      "source": "Cursor.exe · embedded Windows icon",
+      "sha256": "9ca3d9f980e2c7c26fc8db6bee444dca9ead69aa2f3bb7db6a41f50a1b04041b"
+    },
+    "commands": [
+      "cursor-agent"
+    ],
+    "aliases": [
+      "cursor-agent"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "step": {
+    "label": "StepCode",
+    "desktop": {
+      "file": "step.png",
+      "source": "StepCode.exe · embedded Windows icon",
+      "sha256": "7bf0b7eae000e2a730633d463e9e3f4fa82fd0a3457bd809860f8b30e5a4f567"
+    },
+    "commands": [
+      "step"
+    ],
+    "aliases": [
+      "stepcode"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "minimax": {
+    "label": "MiniMax Code",
+    "desktop": {
+      "file": "minimax.png",
+      "source": "MiniMax Code.exe · embedded Windows icon",
+      "sha256": "88f4b78d473ebd9cbeed6608ab6c1753b4e8169e548b56a4e2bca05687010c89"
+    },
+    "commands": [
+      "mcode"
+    ],
+    "aliases": [
+      "minimax-code",
+      "mcode"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "phanthy": {
+    "label": "PhanthyWork",
+    "desktop": {
+      "file": "phanthy.png",
+      "source": "PhanthyWork.exe · embedded Windows icon",
+      "sha256": "07edc8e0fd18e0b470b2b928aa0ff89fb340194baa2381611a45520b9a21ce02"
+    },
+    "commands": [
+      "phanthy-codeo"
+    ],
+    "aliases": [
+      "phanthywork",
+      "phanthy-codeo"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "gemini": {
+    "label": "Gemini",
+    "desktop": {
+      "file": "gemini.png",
+      "source": "Gemini.exe · embedded Windows icon",
+      "sha256": "a60371f1d48ea5b6203dd63514e4b3e8b1c0e3a71868589e908b6cbc799669d2"
+    },
+    "commands": [
+      "gemini"
+    ],
+    "aliases": [
+      "gemini-cli"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  }
+}

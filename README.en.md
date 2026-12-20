@@ -1,0 +1,75 @@
+# Agent Bench
+
+A local, Chinese-language dashboard for coding agents and a workbench for comparing model behavior across APIs. Monitor generation speed, context, cache and tools; replay synthetic sessions or run probes against an endpoint you choose.
+
+[中文 / Bilingual README](README.md) · [Privacy and reporting](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Discord](https://discord.gg/BXmZNY89D) · QQ Group `191095524`
+
+![Monitor with synthetic data](docs/monitor.png)
+
+## Community
+
+- **QQ Group**: `191095524`
+- **Discord**: <https://discord.gg/BXmZNY89D>
+- **Issues & PRs**: Please read [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before posting (never upload API keys, private session logs, or local databases).
+
+## Download installer
+
+- **Windows installer (Python bundled, recommended)**: download `AgentBench-Setup-<version>-win-x64.exe` from [GitHub Releases](https://github.com/huangzisheng999-afk/Agent-bench-hub/releases/latest). The same release provides a portable ZIP (`AgentBench-<version>-win-x64.zip`) and `SHA256SUMS.txt`.
+- Starting with `1.1.2`, both the Windows installer and portable ZIP bundle the official **embedded Python 3.14 x64 runtime** with all dependencies pre-installed — **no separate Python installation is required**. Double-click the installer to install per-user (default `%LOCALAPPDATA%\Programs\AgentBench`) and add an **Agent Bench** desktop shortcut.
+- Requires Windows 10/11 x64 (WebView2 Runtime for the native window; automatically falls back to the default browser otherwise). Before writing, the installer checks the destination and ancestors for symbolic links/junctions, isolates non-empty target directories to `<requested>-isolated-<timestamp>` without touching existing files, and never overwrites existing `.lnk` files.
+- Build the self-contained installer locally (outputs go to the Git-ignored `dist/` directory):
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\build_installer.py --with-embedded-python
+```
+
+This produces `dist\AgentBench-Setup-<version>-win-x64.exe`, `dist\AgentBench-<version>-win-x64.zip`, and `dist\SHA256SUMS.txt`. Silent installer options: `--quiet --install-dir <dir> --shortcut-dir <dir> --no-shortcut --no-launch --skip-deps`.
+
+## Quick start
+
+Windows 10/11 x64, Python 3.14. Run from the repository root:
+
+```powershell
+git clone https://github.com/huangzisheng999-afk/Agent-bench-hub.git
+cd Agent-bench-hub
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -X utf8 run_demo.py --browser
+```
+
+When running from source, install dependencies first. The default is a local demo using synthetic sessions and bundled reference samples. No API keys are required. Open **模型指纹 → 模型身份盲测 → 五项联检** (5-check verification) to inspect evidence. Stop the server with Ctrl+C. For a native window run `.\host\build.ps1` and then `start-demo.cmd`. The build uses the Windows .NET Framework compiler and a hash-checked WebView2 SDK from NuGet. The WebView2 runtime must be available. Pass `--smoke` to verify backend health only.
+
+## Live use
+
+Only pass `--live` on a trusted machine: this enables inspection of local agent configuration and logs. Installed local Agents are detected and attached automatically (executable, PATH CLI, or a local data directory containing real files; empty leftover directories are ignored); Agents not present on this machine are skipped from live sources, model cards, Agent scopes, and refresh targets. CLI probe options are marked available only when an executable/CLI is present:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 run_demo.py --live
+```
+
+1. Choose **模型指纹** (fingerprints), select a provider in the upper-left card (**OpenCode Go**, **D1 API**, or **自定义配置**), and edit its base URL and key in the HTTP form under **模型身份盲测** or **能力探针** (Capability Probe).
+2. OpenCode Go, its separate Messages endpoint, D1 API, and Custom each have their own isolated profile. You can also create channel-isolated **groups & models** and pin channel snapshots to compare subsequent probes directly.
+3. Review the destination before sending a request. **拉取模型** fetches the model list. Probes and 5-check verification can cost money.
+
+![Isolated API profile settings in offline mode](docs/providers.png)
+
+| Profile | Default Base URL |
+| --- | --- |
+| OpenCode Go · Chat / Responses | `https://opencode.ai/zen/go/v1` |
+| OpenCode Go · Messages | `https://opencode.ai/inference/go/anthropic/v1` |
+| D1 API | `https://d1api.xin/v1` |
+| Custom | Empty (e.g. `http://127.0.0.1:11434/v1`) |
+
+Keys are temporary unless you select **保存到本机** (Windows Credential Manager). Editing an address clears the key. **恢复默认** deletes that profile's stored configuration. See [data handling](SECURITY.md) before sharing a report.
+
+## Capabilities
+
+- **Live Monitor**: Auto-detects installed local Agents and skips uninstalled ones; switch across Codex, Claude CLI, Qoder, OpenCode, and other local sources to inspect generation speed, context usage, cache, tool calls, and anomalies.
+- **Model Fingerprints & Group Snapshots**: Behavioral identification (Dubias / Pamela), 5-check verification, capability probes, and channel-isolated group/model snapshot comparison. Verify exported reports with `python verify_report.py report.json`. Behavioral matches are evidence, not proof of a model's identity.
+- **Local Integration**: Manual CLI probes, desktop log harvesting, optional loopback proxy, and standalone MCP tools. Installed builds launch in clean offline mode (`--installed`) without demo fixtures or host scanning.
+
+## Development & License
+
+FastAPI + WebSocket backend with vanilla JS/CSS frontend (no frontend build step). See [CONTRIBUTING.md](CONTRIBUTING.md) for the code map, optional environment variables, and test commands.
+
+MIT for original code. See [THIRD_PARTY_NOTICES.md](app/data/THIRD_PARTY_NOTICES.md) for bundled PAMELA, Dubias, and KBF reference data licenses, and [Microsoft WebView2 NuGet](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3179.45) for WebView2 terms.
