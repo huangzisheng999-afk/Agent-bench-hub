@@ -1,8 +1,6 @@
 # Third-Party Reference Fingerprint Data Notices
 
-PAMELA and Dubias reference data are distributed under the original MIT notices:
-[PAMELA](PAMELA-LICENSE.txt) and [Dubias](DUBIAS-LICENSE.txt).
-KBF has separate Apache-2.0 terms (see section 5).
+This directory bundles two MIT-licensed open-source reference fingerprint banks for offline model attribution inside the isolated AgentBench Demo (`2026-12-14-model-fingerprint`).
 
 ## 1. `pamela-openrouter-8cell-v1.json`
 - **Upstream Repository**: `udtu/verifyllmapi` (`skill/verify-llm-api/references/pamela-openrouter-8cell-v1.json`)

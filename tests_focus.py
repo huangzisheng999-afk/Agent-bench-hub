@@ -8,14 +8,15 @@ from fastapi.testclient import TestClient
 from backend_server import BenchBackendState,create_app
 import bench_core as BC
 import live_agents as LA
-import offline_fixtures as fx
+import ui_smoke as fx
 
 
 @pytest.fixture()
 def fake_host(monkeypatch):
     calls=[]
     class Local:
-        def __init__(self,on_refresh):
+        def __init__(self, *, adapters, on_refresh):
+            assert adapters and callable(on_refresh)
             self.notify=on_refresh
             self.data=fx.live_fixture()
         def start(self):
@@ -28,6 +29,7 @@ def fake_host(monkeypatch):
         def stop(self):
             pass
 
+    monkeypatch.setattr('agent_registry.refresh_registry', lambda scan_host: {})
     monkeypatch.setattr(LA,'LiveAgentService',Local)
     monkeypatch.setattr(BC,'model_snapshot',lambda a,**kw: calls.append(a) or {'agent':a})
     monkeypatch.setattr('backend_server.SuperagentBridge',lambda *args: None)
@@ -96,10 +98,6 @@ def test_design_readonly_and_scope(fake_host):
         url='/api/focus/design'
         assert client.post(url).status_code==403
         assert client.post(url,headers=headers,content=b'not zip').status_code==422
-        from io import BytesIO
-        from zipfile import ZipFile
-        bad = BytesIO()
-        with ZipFile(bad, 'w') as archive:
-            archive.writestr('manifest.json', '{"version":1,"type":"penpot/export-files"}')
-        assert client.post(url,headers=headers,content=bad.getvalue()).status_code == 422
+        assert client.post(url,headers=headers,content=Path(__file__).with_name('bench-five-checks.penpot').read_bytes()).json()=={}
         assert client.post('/api/models/refresh',json={'agent':'unknown'}).status_code==422
+

@@ -91,8 +91,12 @@ def collect_payload_files(include_host: bool) -> list[tuple[Path, str]]:
     for path in sorted(ROOT.glob('*.py')):
         if not path.name.startswith('tests_'):
             add(path, path.name)
-    for name in ('requirements.txt', 'README.md', 'README.en.md', 'LICENSE',
-                 'SECURITY.md', 'CONTRIBUTING.md', 'start-demo.cmd'):
+    for name in ('requirements.txt', 'constraints.txt', 'README.md', 'README.en.md',
+                 'SNOWY_DEMO.md', 'LICENSE', 'SECURITY.md', 'CONTRIBUTING.md',
+                 'setup.cmd', 'start-demo.cmd', 'start-live.cmd',
+                 'design-tokens.json', 'instrument-design.json',
+                 'controls-baseline.json', 'collab-design-baseline.json',
+                 'focus-baseline.json'):
         add(ROOT / name, name)
 
     for folder in ('app', 'web'):

@@ -18,6 +18,7 @@ import probe_runner as PB
 
 VERSION = 'ab-five-1'
 NAMES = ('模型家族','精确版本','混合路由','推理能力','工具调用')
+SIX_CHECKS_MIN_VALID = 4
 DATA = Path(__file__).resolve().parent / 'data'
 KBF = DATA / 'kbf-brief.json'
 DOMAINS = {'math':'数学','programming':'编程史','pop_culture':'文化',
@@ -59,18 +60,31 @@ def family(mid):
     return DD.model_family_info(mid)[0]
 
 
-def number_quality(rows):
+def _row_valid(row):
+    if not (row.get('accepted', True) and row.get('shapeOk') and row.get('winner')):
+        return False
+    if 'out_of_range_exceeded' in row:
+        return not row.get('out_of_range_exceeded')
+    return not DD.out_of_range_exceeded(
+        int(row.get('raw_out_of_range_count') or 0),
+        int(row.get('raw_total_count') or row.get('parsed_numbers') or 0),
+    )
+
+
+def number_quality(rows, min_valid=None):
     digests = [x['sequenceDigest'] for x in rows if x.get('sequenceDigest')]
-    if any(not x.get('shapeOk') or not x.get('winner') or x.get('raw_out_of_range_count') for x in rows):
-        return '无效题目'
     if len(set(digests)) != len(digests):
         return '数列重复'
+    valid_count = sum(1 for x in rows if _row_valid(x))
+    required = len(rows) if min_valid is None else min_valid
+    if valid_count < required:
+        return '无效题目'
     return ''
 
 
 def review_numbers(run, rows):
     run['challengeEvidence'] = rows
-    good = [r for r in rows if r.get('shapeOk') and r.get('winner')]
+    good = [r for r in rows if _row_valid(r)]
     winners = [r['winner'] for r in good]
     top = run.get('topMatches') or []
     claim = run.get('claimedRef')
@@ -377,50 +391,64 @@ def finish(owner, run):
     state=run.get('verdict')
     poor=state in ('NOT_MODEL_OUTPUT','INCONCLUSIVE') or run.get('openSetRejected') or not top
     flag=run.get('routingFlag')
+    is_six=run.get('profile')=='six'
+    min_valid=SIX_CHECKS_MIN_VALID if is_six else 3
+    valid_count=sum(1 for x in seq if _row_valid(x)) if seq else int(run.get('samplesValid') or 0)
+    nq=number_quality(seq,min_valid=min_valid) if is_db else ''
+    degraded=bool(run.get('degradedSamples')) or (is_db and is_six and not nq and bool(seq) and valid_count<len(seq))
     if is_db:
         run['calibration']=dict(mode='closedTriplet',singleCalibrated=False,
-                                oodCalibrated=False,quality=number_quality(seq) or 'ok')
-        if number_quality(seq) or run.get('samplesValid',0)<3:
+                                oodCalibrated=False,quality=nq or ('partial' if degraded else 'ok'))
+        if nq or valid_count<min_valid:
             run['canSnapshot']=False
             poor=True
-    if run.get('samplesValid',0)<run.get('samplesRequested',0):
+    if run.get('samplesValid',0)<run.get('samplesRequested',0) or degraded:
         run['canSnapshot']=False
     if not top or state in ('NOT_MODEL_OUTPUT','INCONCLUSIVE'):
         run['canSnapshot']=False
     if not is_db and run.get('threshold') is None:
         poor=True
         run['canSnapshot']=False
+    fp_attempted=bool(seq) or int(run.get('samplesRequested') or 0)>0 or bool(run.get('observedCells'))
+    poor_level='异常' if fp_attempted else '未测'
+    poor_tone='warn' if fp_attempted else 'muted'
     if poor:
-        row('参考不足','未获得可比较的库内结果')
+        row('参考不足','有效样本不足或存在异常题' if fp_attempted else '未获得可比较的库内结果',poor_tone,poor_level)
     elif candidate.get('source')=='custom':
         row('本机对照','自收录与本机历史比对，不作独立证明','warn','历史')
     elif flag=='differentFamilies':
-        row('多家族分歧','单题首选跨家族，归属待核实','warn','线索')
+        row('多家族分歧','单题首选跨家族，归属待核实','warn','有限' if degraded else '线索')
     else:
         same=claim and family(top)==family(claim)
         row(candidate.get('vendorName') or family(top),
             ('与声明厂商相容' if same else '与声明厂商不同' if claim else '只有候选排序')+' · '+run['referenceSource'],
-            'ok' if same else 'warn' if claim else 'muted','参考')
-    if poor or not claim:
-        row('无法确认','声明未收录或样本不足')
+            'ok' if (same and not degraded) else 'warn' if claim else 'muted','有限' if degraded else '参考')
+    if poor:
+        row('无法确认','有效样本不足或存在异常题' if fp_attempted else '声明未收录或样本不足',poor_tone,poor_level)
+    elif not claim:
+        row('无法确认','声明未收录或未指定声明模型','muted','未测')
     elif run['referenceMode']=='alias':
-        row('别名映射','映射到 '+claim+'，不证明具体快照','warn','参考')
+        row('别名映射','映射到 '+claim+'，不证明具体快照','warn','有限' if degraded else '参考')
     elif state=='MATCHED_CLAIMED':
-        row('本批相容','首选与声明一致，仍需独立对照','ok','参考')
+        row('本批相容','首选与声明一致，仍需独立对照','ok' if not degraded else 'warn','有限' if degraded else '参考')
     elif state=='SUSPECTED_SWAP':
-        row('疑似替代','其他参考解释力更强，需同条件复测','alert','线索')
+        row('疑似替代','其他参考解释力更强，需同条件复测','alert','有限' if degraded else '线索')
     else:
-        row('待复核','近邻、混合或测量条件尚未排除','warn','线索')
+        row('待复核','部分样本异常，保留归因结果待复测' if degraded else '近邻、混合或测量条件尚未排除','warn','有限' if degraded else '线索')
     mix=run.get('mixScreen') or {}
     if state=='SUSPECTED_ROUTING':
         row('疑似混切','两批均有跨族分歧，尚未标定比例','alert','复现')
     elif tk.get('repeatIncomplete') or (tk.get('repeatCounts') and not tk.get('supported')):
-        row('复测不完整','未获得完整的重复计量，不能判断稳定性','muted','有限')
+        row('复测不完整','未获得完整的重复计量，不能判断稳定性','warn','异常')
     elif tk.get('repeatChanges') and not tk.get('baselineDrift'):
         row('同题计数变化','同题复测不稳定，暂不能确定来源','warn','线索')
     elif flag in ('differentFamilies','neighbors') or mix.get('state')=='review' or audit.get('batchConflict'):
         row('分布待复测','多候选校正后仍有拟合增益' if mix.get('state')=='review' else '存在单题或批间分歧，不等于混切','warn','线索')
-    elif state=='WATCH_DRIFT' or poor or mix.get('state')=='insufficient' or len(seq) in (1,2):
+    elif poor:
+        row('证据不足','有效样本不足，无法判断路由稳定性',poor_tone,poor_level)
+    elif degraded:
+        row('证据不足',f'有效 {valid_count}/{len(seq) or 6} 题，缺少完整双批对照','muted','有限')
+    elif state=='WATCH_DRIFT' or mix.get('state')=='insufficient' or len(seq) in (1,2):
         row('证据不足','无法区别稳定替代与分流','muted','有限')
     else:
         row('未见明显分歧','仅覆盖本次样本，不排除低比例分流','muted','有限')
@@ -428,8 +456,12 @@ def finish(owner, run):
         items=audit.get(field,[])
         graded=sum(x['passed'] is not None for x in items)
         passed=sum(x['passed'] is True for x in items)
-        if not graded:
-            row('缺测' if items else '未测','未返回可判分结果' if items else 'HTTP 五项联检可采集')
+        if not items:
+            row('未测','HTTP 五项联检可采集','muted','未测')
+        elif not graded:
+            row('缺测','未返回可判分结果','warn','异常')
+        elif graded<math.ceil(len(items)/2):
+            row(f'{passed}/{graded} 缺测过多',f'仅 {graded}/{len(items)} 题可判分，样本不足','warn','异常')
         else:
             row(f'{passed}/{graded} 通过',label+(f' · 缺 {len(items)-graded}' if len(items)>graded else ''),
                 'ok' if passed==len(items) else 'warn','实测' if not run['simulated'] else '模拟')
@@ -649,33 +681,44 @@ def six(owner,p,allow_network,progress,cancel):
     tools=tools_test(call,seed)
     kb=knowledge(call,model)
     check()
-    run=owner._build_dubias_result(analysis=batches[0],tok_report=tok,claimed_model=model,mode='http',
+    b0_valid=sum(1 for d in batches[0].get('diagnostics',[]) if _row_valid(d))
+    b1_valid=sum(1 for d in batches[1].get('diagnostics',[]) if _row_valid(d))
+    if batches[0].get('decision')=='scored':
+        primary_idx=0
+    elif batches[1].get('decision')=='scored':
+        primary_idx=1
+    else:
+        primary_idx=0 if b0_valid>=b1_valid else 1
+    run=owner._build_dubias_result(analysis=batches[primary_idx],tok_report=tok,claimed_model=model,mode='http',
         target=endpoint or 'https://relay-demo.invalid/v1/chat/completions',
         response_models=[x['responseModel'] for x in observations if x['responseModel']],
         elapsed_ms=1000*(time.monotonic()-started),simulated=sim,sim_scenario=scenario)
-    more=challenge_evidence(batches[1],run['claimedRef'])
-    for row in more:
+    ev0=challenge_evidence(batches[0],run['claimedRef'])
+    ev1=challenge_evidence(batches[1],run['claimedRef'])
+    for row in ev1:
         row['index']+=3
-    run['challengeEvidence'].extend(more)
+    run['challengeEvidence']=ev0+ev1
+    more=ev1
     batch_tops=[b.get('prediction','') for b in batches]
-    conflict=batch_tops[0]!=batch_tops[1]
+    conflict=bool(batch_tops[0] and batch_tops[1] and batch_tops[0]!=batch_tops[1])
     def cross(ds):
-        return len({family(x['winner']) for x in ds if x.get('shapeOk')})>=2
+        return len({family(x['winner']) for x in ds if _row_valid(x)})>=2
     rows=run['challengeEvidence']
+    valid_total=sum(1 for x in rows if _row_valid(x))
     ranked=[dict(decision=b['decision'],top=(b.get('results') or [])[:2],
                  margin=round(b['results'][0]['score']-b['results'][1]['score'],5)
                         if len(b.get('results') or [])>=2 else None) for b in batches]
-    winners=[x['winner'] for x in rows if x.get('shapeOk')]
+    winners=[x['winner'] for x in rows if _row_valid(x)]
     run['routingFlag']=('differentFamilies' if cross(rows) else
                          'neighbors' if len(set(winners))>1 else 'single')
-    run['cells'].extend(dict(id='challenge-'+str(x['index']+1),language='num',
+    run['cells']=[dict(id='challenge-'+str(x['index']+1),language='num',
            valid=x['parsed_numbers'],requested=x['minimum_numbers'],
-           mode='通过' if x['accepted'] else '不足',counts={}) for x in more)
+           mode='通过' if _row_valid(x) else '异常' if x.get('accepted') else '不足',counts={}) for x in rows]
     run.update(profile='six',profileLabel='五项联检',protocol=protocol,samplesRequested=6,
                sampling=dict(numeric=[3,3],singleAttempt=True,deadlineSec=240,includeTokenizer=include,
                              taskSeed=seed,mockTools=True,
                              source='offline-replay-and-fixtures' if sim else 'http'),
-               samplesValid=sum(b['used_outputs'] for b in batches),cellsRequested=6,
+               samplesValid=valid_total,cellsRequested=6,
                audit=dict(seed=seed,version=BT.VERSION,taskVersion=task_version(),tasks=tasks,tools=tools,
                           knowledge=kb,knowledgeDigest=ref_hash(KBF) if kb else None,
                           requests=len(observations),limit=limit,observations=public_observations(observations),
@@ -687,17 +730,30 @@ def six(owner,p,allow_network,progress,cancel):
         run['pairedComparison']=dict(referenceId=previous['id'],referenceDigest=previous['evidenceDigest'],
              sameEndpoint=previous.get('target')==run.get('target'),independentVerified=False,
              tasks=compare_trials(old['tasks'],tasks),tools=compare_trials(old['tools'],tools))
-    if any(b.get('decision')!='scored' for b in batches) or number_quality(rows):
-        watch(run,number_quality(rows) or '数值证据不足','两批未获得六条独立可用的数列。其他项目单独展示。')
+    nq=number_quality(rows,min_valid=SIX_CHECKS_MIN_VALID)
+    degraded=(not nq) and (valid_total<len(rows))
+    if nq:
+        watch(run,nq,'有效数值样本不足 4 题或存在重复数列，无法确认身份。其他项目单独展示。')
         run['canSnapshot']=False
-    elif cross(rows[:3]) and cross(rows[3:]) and (
-            len({family(x['winner']) for x in rows[:3]} & {family(x['winner']) for x in rows[3:]})>=2 and
+    elif not degraded and cross(rows[:3]) and cross(rows[3:]) and (
+            len({family(x['winner']) for x in rows[:3] if _row_valid(x)} & {family(x['winner']) for x in rows[3:] if _row_valid(x)})>=2 and
             (tok.get('repeatChanges',0)>=2 and not tok.get('baselineDrift') or
-             len({family(x['winner']) for x in rows if x['margin']>=.35})>=2)):
+             len({family(x['winner']) for x in rows if _row_valid(x) and x['margin']>=.35})>=2)):
 
         run.update(verdict='SUSPECTED_ROUTING',tone='alert',routingFlag='differentFamilies',
                    verdictLabel='疑似混合路由',summary='两批分别出现跨族单题分歧。需排除采样和环境差异，不推算比例。')
-    elif conflict or cross(rows) or any(x['margin']<.20 for x in ranked):
+    elif degraded:
+        run['canSnapshot']=False
+        run['degradedSamples']=True
+        if run.get('verdict') not in ('SUSPECTED_SWAP','SUSPECTED_ROUTING'):
+            watch(run,'部分样本异常',f'有效 {valid_total}/6 题（已达 4 题有效底线），保留归因结果但建议复测；禁止存为快照。')
+        else:
+            run['summary']=f'有效 {valid_total}/6 题（部分样本异常，禁止存快照）；'+(run.get('summary') or '')
+    elif any(x.get('raw_out_of_range_count',0) for x in rows):
+        # Parsing tolerates stray values, but an exact identity claim must not.
+        watch(run,'数值越界','存在范围外数字，保留排名供复核，不确认身份或保存快照。')
+        run['canSnapshot']=False
+    elif conflict or cross(rows) or any(x['margin'] is not None and x['margin']<.20 for x in ranked):
         watch(run,'批间结果待复核','两批数值结果有分歧。下面展示首批闭集排序，不能确认版本。')
     elif run['verdict']=='MATCHED_CLAIMED' and (sum(x.get('winner')==run.get('claimedRef') for x in more)<2
          or any(x.get('claimGap',0)<-.35 for x in more)

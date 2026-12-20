@@ -10,23 +10,27 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
 import threading
 import time
 from typing import Any
 from zipfile import BadZipFile
 from collab_design import MAX_UPLOAD, read_styles
 import provider_presets
+import instrument_design
+import agent_icons
+import installer_support
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-import installer_support
-from superagent_bridge import SuperagentBridge, demo_snapshot
+from superagent_bridge import DEFAULT_CONFIG, SuperagentBridge, demo_snapshot
+from agenthub_bridge import AgentHubBridge, BENCH_TO_HUB_AGENT, PROVIDER
 
 DEMO_DIR = Path(__file__).resolve().parent
 APP_DIR = DEMO_DIR / 'app'
 WEB_DIR = DEMO_DIR / 'web'
+if str(APP_DIR / 'tests') not in sys.path:
+    sys.path.insert(0, str(APP_DIR / 'tests'))
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
@@ -40,18 +44,17 @@ class BenchBackendState:
     """Thread-safe coordinator wrapping the real Bench Python services for WebView2."""
 
     def __init__(self, *, use_live_host: bool = False, initial_season: str = 'spring',
-                 initial_weather: str = 'snowy', auto_weather: bool = True,
-                 allow_geo_sync: bool = False, is_capture: bool = False,
+                 initial_weather: str = 'clear-day', auto_weather: bool = True,
+                 allow_geo_sync: bool = True, is_capture: bool = False,
                  superagent_config: Path | None = None):
-        import offline_fixtures as fx
+        import ui_smoke as fx
         import agent_overview as AO
+        import agent_registry as AR
         import bench_core as BC
-        import bench_fingerprint_mcp as MCP
         import desktop_probe as DP
         import geo_weather as GW
         import live_agents as LA
         import live_monitor as LM
-        import local_proxy as LP
         import model_fingerprint as MF
         import model_identifier as MI
         import presentation as PR
@@ -60,13 +63,13 @@ class BenchBackendState:
         from ui_weather_palette import SEASON_META, SEASON_ORDER, WEATHER_META, WEATHER_ORDER
 
         self.AO = AO
+        self.AR = AR
+        self.install_root = DEMO_DIR
         self.BC = BC
         self.DP = DP
         self.GW = GW
         self.LA = LA
         self.LM = LM
-        self.LP = LP
-        self.MCP = MCP
         self.MF = MF
         self.MI = MI
         self.PB = PB
@@ -80,10 +83,9 @@ class BenchBackendState:
 
         self.use_live_host = bool(use_live_host) and not is_capture
         self.is_capture = bool(is_capture)
-        self.install_root = DEMO_DIR
-        self.superagent = SuperagentBridge(superagent_config) if self.use_live_host and superagent_config else None
+        self.superagent = SuperagentBridge(superagent_config or DEFAULT_CONFIG) if self.use_live_host else None
         self.season = GW.normalize_season(initial_season)
-        self.weather = initial_weather if initial_weather in GW.VALID_WEATHERS else 'snowy'
+        self.weather = GW.normalize_weather(initial_weather)
         self.auto_weather = bool(auto_weather) and not is_capture
         self.allow_geo_sync = bool(allow_geo_sync) and not is_capture
         self.demo_state = 'normal'  # normal | zero | missing | warning
@@ -95,15 +97,11 @@ class BenchBackendState:
         self._lock = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._clients: set[WebSocket] = set()
-        self._logo_cache: dict[str, bytes] = {}
         self._theme_matrix = _build_theme_matrix()
 
         # Isolated Store + fixture
-        self._sandbox = tempfile.TemporaryDirectory(prefix='agent-bench-session-', ignore_cleanup_errors=True)
-        home = Path(self._sandbox.name)
-        if not self.use_live_host:
-            fx.build_fixture(home)
-        self.store = BC.Store(home=home, read_only=False)
+        fx.build_fixture()
+        self.store = BC.Store(home=fx.TEMP / 'app', read_only=False)
         self.runs = self.store.list_snapshot()
         self.run_map = {r['id']: r for r in self.runs}
         self._summaries = {
@@ -115,7 +113,11 @@ class BenchBackendState:
 
         # Live service (real host read-only vs isolated fixture)
         if self.use_live_host:
-            self.live_service = LA.LiveAgentService(on_refresh=self._on_live_refresh)
+            discovered = self.AR.refresh_registry(scan_host=True)
+            self.live_service = LA.LiveAgentService(
+                adapters=LA.merged_adapters(discovered),
+                on_refresh=self._on_live_refresh,
+            )
             # start() already schedules a scan. Initialize all callback state first.
             self.models = {}
         else:
@@ -123,6 +125,9 @@ class BenchBackendState:
             self._fake_live._scan_seq = 1
             self.live_service = self._fake_live
             self.models = fx.models_fixture()
+
+        self._icon_lock = threading.Lock()
+        self.refresh_agent_icons()
 
         # Refresh coordination state (Qoder single-flight + 500ms spin beat)
         self._manual_refresh_inflight = False
@@ -136,6 +141,8 @@ class BenchBackendState:
         self.geo_snapshot: dict[str, Any] | None = None
         self.geo_syncing = False
         self.preference = None
+        self.cloud_variant = 'c'
+        self.rain_intensity = 'moderate'
         self.geo_service = GW.GeoWeatherService(on_snapshot=self._on_geo_snapshot)
         if self.allow_geo_sync and self.auto_weather:
             self.geo_syncing = True
@@ -156,17 +163,20 @@ class BenchBackendState:
             runs_store_path=self.store.data / 'ident-runs.json',
         )
         self.desktop_harvest = DP.DesktopHarvestManager(self.model_identifier)
-        self.local_proxy = LP.LocalObservationProxy(allow_external=self.use_live_host)
-        self._mcp_snippets = MCP.build_mcp_integration_snippets(DEMO_DIR)
         if not self.use_live_host:
             demo_runs, demo_base_id = PB.build_demo_probe_runs()
             self.fingerprint_engine.seed_demo_data(demo_runs, demo_base_id)
             self.model_identifier.seed_demo_runs()
-            self.local_proxy.simulate_demo_traffic()
+        self.hub_bridge = AgentHubBridge(use_live_host=self.use_live_host)
         self._models_pending = self.use_live_host
         self._first_scan = self.use_live_host
+        if not self.use_live_host:
+            self.hub_bridge.get_catalog()
         if self.use_live_host:
             self.live_service.start()
+            threading.Thread(
+                target=self._preload_hub_live, daemon=True, name='agenthub-preload',
+            ).start()
 
     def attach_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
@@ -174,10 +184,6 @@ class BenchBackendState:
     def stop(self):
         self._probe_cancel.set()
         self._ident_cancel.set()
-        try:
-            self.local_proxy.stop()
-        except Exception:
-            pass
         try:
             self.geo_service.stop()
         except Exception:
@@ -226,12 +232,16 @@ class BenchBackendState:
     def remember_theme(self):
         if self.preference:
             self.preference.write_text(json.dumps(dict(season=self.season,weather=self.weather,
-                                                        auto=self.auto_weather)),encoding='utf8')
+                                                        auto=self.auto_weather,cloudVariant=self.cloud_variant,
+                                                        rainIntensity=self.rain_intensity)),encoding='utf8')
 
     def _on_geo_snapshot(self, snap: dict[str, Any]):
         with self._lock:
             self.geo_syncing = False
             self.geo_snapshot = dict(snap) if isinstance(snap, dict) else None
+            if self.geo_snapshot and self.geo_snapshot.get('weather') not in self.GW.VALID_WEATHERS:
+                self.geo_snapshot['weather'] = None
+                self.geo_snapshot['weather_label'] = ''
             changed = False
             if self.auto_weather and isinstance(snap, dict):
                 target_s = self.GW.normalize_season(snap.get('season') or self.GW.resolve_season())
@@ -260,22 +270,6 @@ class BenchBackendState:
     def _live_snapshot(self) -> dict[str, Any]:
         snap = self.live_service.snapshot()
         return snap if isinstance(snap, dict) else {'sources': [], 'agents': [], 'events': [], 'totals': {}}
-
-    def _available_agent_keys(self, live_snapshot: dict[str, Any] | None = None) -> list[str]:
-        """Agents attached on this host; uninstalled Agents are skipped.
-
-        Offline fixtures keep their synthetic roster. In live mode the live
-        service auto-detects installed local Agents and exposes only their
-        adapters as ``sources``; unknown or missing Agents never appear.
-        """
-        if not self.use_live_host:
-            return list(self.BC.AGENTS)
-        live = live_snapshot if isinstance(live_snapshot, dict) else self._live_snapshot()
-        discovered = {
-            src.get('key') for src in (live.get('sources') or [])
-            if isinstance(src, dict) and src.get('key')
-        }
-        return [agent for agent in self.BC.AGENTS if agent in discovered]
 
     def _summary_for(self, run: dict[str, Any]) -> dict[str, Any]:
         rid = run.get('id')
@@ -451,8 +445,8 @@ class BenchBackendState:
         now_t = time.time()
 
         scope_options = [{'key': 'all', 'label': '全部 Agent'}]
-        for a in self._available_agent_keys(live):
-            scope_options.append({'key': f'agent:{a}', 'label': self.PR.AGENT_NAMES.get(a, a)})
+        for a in self._active_agent_keys():
+            scope_options.append({'key': f'agent:{a}', 'label': self.PR.agent_name(a)})
         scope_options.append({'key': 'desktop:all', 'label': '本机·全部'})
         for src in live.get('sources') or []:
             if k := src.get('key'):
@@ -549,10 +543,17 @@ class BenchBackendState:
             return self.AO.build_session_detail(sess, src, view, self.live_service, now_t)
         return None
 
+    def _active_agent_keys(self) -> list[str]:
+        if self.use_live_host:
+            return list(self.BC.all_agents())
+        return list(self.BC.AGENTS)
+
     def build_models_payload(self) -> dict[str, Any]:
         live = self._live_snapshot()
         cards = []
-        for agent in self._available_agent_keys(live):
+        icons = self.icons
+        discovered = self.AR.get_discovered() if self.use_live_host else {}
+        for agent in self._active_agent_keys():
             base = self.models.get(agent) or {'agent': agent}
             merged = self.BC.resolve_agent_model_state(base, live, None)
             # Default fixture templates are not evidence of a configured model.
@@ -561,12 +562,19 @@ class BenchBackendState:
                           'provider':None,'protocol':None,'reasoning_effort':None,'context_window':None}
             has_snap = bool(self.models.get(agent))
             is_loading = self._models_pending or agent in self._loading_agents
+            spec = discovered.get(agent)
+            icon_entry = icons.entries.get(agent, {})
+            has_desktop = bool(icon_entry.get('desktop', spec.has_desktop if spec else False))
+            has_cli = bool(icon_entry.get('cli', spec.has_cli if spec else False))
+            is_installed = (agent in icons.entries) or bool(spec and spec.installed)
             cards.append({
                 'agent': agent,
                 'name': self.PR.agent_name(agent),
-                'kind': merged.get('kind') or self.BC.AGENT_KINDS.get(agent, 'CLI'),
-                'installed': (bool(merged.get('installed'))
-                              if has_snap else self.BC.cli_available(agent)),
+                'kind': merged.get('kind') or self.BC.agent_kind(agent),
+                'installed': is_installed,
+                'hasDesktop': has_desktop,
+                'hasCli': has_cli,
+                'discoverySource': spec.source if spec else 'builtin',
                 'cliVersion': merged.get('cli_version') or '未获取',
                 'activeModel': self.PR.model_name(merged.get('active_model') or merged.get('request_model')) if (merged.get('active_model') or merged.get('request_model')) else '未配置',
                 'defaultModel': self.PR.model_name(merged.get('default_model')) if merged.get('default_model') else '',
@@ -588,31 +596,24 @@ class BenchBackendState:
                 'configSource': merged.get('config_source') or '未配置',
                 'capturedAt': merged.get('captured_at') or '未获取',
                 'hasSnapshot': has_snap,
-                'hasLogo': self.get_agent_logo_png(agent) is not None,
+                'hasLogo': icons.read(agent) is not None,
                 'loading': is_loading,
                 'phase': ('refreshing' if (is_loading and has_snap) else 'loading' if is_loading else 'ready'),
             })
         installed_cnt = sum(1 for c in cards if c['installed'])
         running_cnt = sum(1 for c in cards if c['runtimeActive'])
         live_model_cnt = sum(1 for c in cards if c['modelSource'] == 'live')
-        skipped_cnt = len(self.BC.AGENTS) - len(cards)
-        if self.use_live_host and not cards:
-            summary = f'未检测到本机已安装的 Agent · 已跳过 {skipped_cnt} 个未安装项'
-        else:
-            summary = f'{len(cards)} 个 Agent · {installed_cnt} 已安装 · {running_cnt} 运行中'
-            if self.use_live_host and skipped_cnt:
-                summary += f' · 跳过 {skipped_cnt} 个未安装项'
         return {
             'cards': cards,
+            'agentIcons': icons.entries,
             'counts': {
                 'all': len(cards),
                 'running': running_cnt,
                 'stopped': len(cards) - running_cnt,
-                'cli': sum(1 for c in cards if 'cli' in c['kind'].lower()),
-                'desktop': sum(1 for c in cards if 'desktop' in c['kind'].lower()),
+                'cli': sum(c['hasCli'] for c in cards),
+                'desktop': sum(c['hasDesktop'] for c in cards),
             },
-            'summary': summary,
-            'skipped': skipped_cnt,
+            'summary': f'{len(cards)} 个 Agent · {installed_cnt} 已安装 · {running_cnt} 运行中',
             'inflight': self._models_pending or self._models_refresh_inflight,
         }
 
@@ -622,22 +623,17 @@ class BenchBackendState:
         overview = self.fingerprint_engine.build_overview(live, models)
         cli_options = []
         card_map = {c['agent']: c for c in (models.get('cards') or [])}
-        available_agents = set(self._available_agent_keys(live))
-        for key in self.PB.ALLOWED_CLI_AGENTS:
-            if key not in available_agents:
-                continue
+        cli_keys = self.PB.allowed_cli_agents() if self.use_live_host else self.PB.ALLOWED_CLI_AGENTS
+        for key in cli_keys:
             card = card_map.get(key) or {}
             cli_options.append({
                 'key': key,
                 'label': card.get('name') or self.PR.agent_name(key),
-                'installed': (bool(card.get('installed'))
-                              or bool(self.PB._resolve_cli_exe(key))
-                              or self.BC.cli_available(key)),
+                'installed': bool(card.get('hasCli')),
                 'activeModel': card.get('activeModel') if card.get('activeModel') not in (None, '未配置') else '',
             })
         overview['cliOptions'] = cli_options
         overview['useLiveHost'] = self.use_live_host
-        overview['providerDefaults'] = provider_presets.DEFAULTS
         overview['isCapture'] = self.is_capture
         overview['probeInflight'] = self._probe_inflight
         overview['identInflight'] = self._ident_inflight
@@ -645,15 +641,8 @@ class BenchBackendState:
             overview['progress'] = dict(self._fp_progress)
         ident_payload = self.model_identifier.build_payload()
         overview['identification'] = ident_payload
-        harvest = self.desktop_harvest.snapshot()
-        if self.use_live_host:
-            harvest['clients'] = [
-                client for client in (harvest.get('clients') or [])
-                if client.get('key') == 'generic' or client.get('key') in available_agents
-            ]
-        overview['desktopHarvest'] = harvest
-        overview['localProxy'] = self.local_proxy.status()
-        overview['mcp'] = self._mcp_snippets
+        overview['desktopHarvest'] = self.desktop_harvest.snapshot()
+        overview['customProviders'] = provider_presets.list_profiles(live=self.use_live_host and not self.is_capture)
         bank_info = ident_payload.get('bank') or {}
         ident_runs = ident_payload.get('runs') or []
         summary = overview.get('summary') or {}
@@ -906,34 +895,6 @@ class BenchBackendState:
         self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
         return {**res, 'overview': overview}
 
-    def proxy_start(self, payload: dict[str, Any]) -> dict[str, Any]:
-        p = payload or {}
-        st = self.local_proxy.start(
-            upstream_url=str(p.get('upstreamUrl') or ''),
-            port=int(p.get('port') or 0),
-        )
-        overview = self.build_fingerprint_payload()
-        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
-        return {'proxy': st, 'overview': overview}
-
-    def proxy_stop(self) -> dict[str, Any]:
-        st = self.local_proxy.stop()
-        overview = self.build_fingerprint_payload()
-        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
-        return {'proxy': st, 'overview': overview}
-
-    def proxy_clear(self) -> dict[str, Any]:
-        st = self.local_proxy.clear_events()
-        overview = self.build_fingerprint_payload()
-        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
-        return {'proxy': st, 'overview': overview}
-
-    def proxy_simulate(self) -> dict[str, Any]:
-        st = self.local_proxy.simulate_demo_traffic()
-        overview = self.build_fingerprint_payload()
-        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
-        return {'proxy': st, 'overview': overview}
-
     def enroll_custom_model(
         self,
         run_id: str,
@@ -960,10 +921,68 @@ class BenchBackendState:
         self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
         return {'removed': model_id, 'overview': overview}
 
+    def _preload_hub_live(self):
+        res = self.hub_bridge.get_catalog(force=True)
+        self.broadcast({
+            'type': 'hub_catalog',
+            'hub': {**res, 'clients': self.build_hub_clients_payload(res.get('data'))},
+        })
+
+    def build_hub_clients_payload(self, catalog_data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        snap = self._live_snapshot()
+        sources = snap.get('sources') or []
+        agents_map = (catalog_data or {}).get('agents') or {}
+        rows = []
+        for src in sources:
+            key = str(src.get('key') or '')
+            label = str(src.get('label') or self.PR.agent_name(key))
+            hub_agent = BENCH_TO_HUB_AGENT.get(key, label)
+            stats = agents_map.get(hub_agent)
+            if stats is None and label in agents_map:
+                hub_agent = label
+                stats = agents_map.get(label)
+            n, b, o = stats if isinstance(stats, (list, tuple)) and len(stats) == 3 else (None, None, None)
+            pids = src.get('pids') or []
+            rows.append({
+                'key': key,
+                'label': label,
+                'running': bool(src.get('running')),
+                'status': str(src.get('status') or ('idle' if src.get('running') else 'offline')),
+                'runningSessions': int(src.get('running_sessions') or 0),
+                'pidCount': len(pids) if pids else (1 if src.get('running') else 0),
+                'hubAgent': hub_agent if stats is not None else '',
+                'files': n,
+                'bytes': b,
+                'outputs': o,
+                'hasLogo': self.get_agent_logo_png(key) is not None,
+            })
+        return rows
+
+    def build_hub_bootstrap_payload(self) -> dict[str, Any]:
+        if not self.use_live_host:
+            res = self.hub_bridge.get_catalog()
+            return {**res, 'clients': self.build_hub_clients_payload(res.get('data'))}
+        summary = self.hub_bridge.status_summary()
+        with self.hub_bridge._lock:
+            cached = self.hub_bridge._catalog_cache
+        data = cached.get('data') if cached else None
+        return {
+            'ok': bool(cached.get('ok')) if cached else summary['connected'],
+            'mode': summary['mode'],
+            'error': summary['error'],
+            'providerPath': str(self.hub_bridge.use_live_host and PROVIDER or ''),
+            'loading': cached is None and not summary['error'],
+            'data': data,
+            'clients': self.build_hub_clients_payload(data),
+        }
+
     def build_bootstrap(self) -> dict[str, Any]:
+        with self._lock:
+            self.weather = self.GW.normalize_weather(self.weather)
+            weather = self.weather
         return {
             'season': self.season,
-            'weather': self.weather,
+            'weather': weather,
             'autoWeather': self.auto_weather,
             'allowGeoSync': self.allow_geo_sync,
             'geoSyncing': self.geo_syncing,
@@ -979,7 +998,7 @@ class BenchBackendState:
                     'key': k,
                     'name': self.SEASON_META[k]['name'],
                     'short': self.SEASON_META[k]['short'],
-                    'swatches': [self._theme_matrix[k][self.weather][role] for role in ('surface','sidebar','primary','accent','accentText')],
+                    'swatches': [self._theme_matrix[k][weather][role] for role in ('surface','sidebar','primary','accent','accentText')],
                     'accent': self.SEASON_META[k]['monitor']['accent'],
                 }
                 for k in self.SEASON_ORDER
@@ -995,11 +1014,16 @@ class BenchBackendState:
                 for k in self.WEATHER_ORDER
             ],
             'themes': self._theme_matrix,
-            'logoAgents': [a for a in self.BC.AGENTS if self.get_agent_logo_png(a) is not None],
+            'instruments': instrument_design.bootstrap(),
+            'cloudVariant': self.cloud_variant,
+            'rainIntensity': self.rain_intensity,
+            'logoAgents': [a for a in self._active_agent_keys() if self.get_agent_logo_png(a) is not None],
+            'agentIcons': self.icons.entries,
             'monitor': self.build_monitor_payload(),
             'agentMonitor': self.build_agent_monitor_payload(),
             'models': self.build_models_payload(),
             'fingerprint': self.build_fingerprint_payload(),
+            'hub': self.build_hub_bootstrap_payload(),
         }
 
     # ------------------------------------------------------------ Actions
@@ -1017,6 +1041,7 @@ class BenchBackendState:
             failed = False
             try:
                 if self.use_live_host:
+                    self.refresh_agent_icons()
                     self.live_service.refresh_once()
                 else:
                     self._fake_live._scan_seq += 1
@@ -1043,42 +1068,33 @@ class BenchBackendState:
                 'models': self.build_models_payload(),
                 'fingerprint': self.build_fingerprint_payload(),
             })
+            if self.use_live_host:
+                threading.Thread(
+                    target=self._preload_hub_live, daemon=True, name='agenthub-refresh',
+                ).start()
 
         threading.Thread(target=_work, daemon=True, name='webview-manual-refresh').start()
         return {'coalesced': False, 'gen': gen}
 
     def trigger_models_refresh(self, *, agent: str | None = None, initial: bool = False) -> dict[str, Any]:
-        broadcast_empty = False
         with self._lock:
             self._models_pending = False
-            available = self._available_agent_keys()
-            if agent:
-                # Single-agent refresh must also stay within the detected set.
-                if agent not in available:
-                    return {'coalesced': True}
-                targets = [agent]
-            else:
-                targets = available
-                if not targets:
-                    broadcast_empty = True
+            targets = [agent] if agent else self._active_agent_keys()
             # Single-flight per adapter: a full reload never races a card reload.
             targets = [a for a in targets if a not in self._loading_agents]
-            if not broadcast_empty:
-                if not targets or (not agent and self._models_refresh_inflight):
-                    return {'coalesced': True}
-                if not agent:
-                    self._models_refresh_gen += 1
-                    self._models_refresh_inflight = True
-                gen = self._models_refresh_gen
-                self._loading_agents.update(targets)
-        if broadcast_empty:
-            # No installed local Agents to refresh: clear the pending/loading state.
-            self.broadcast({'type': 'models', 'models': self.build_models_payload()})
-            return {'coalesced': True}
+            if not targets or (not agent and self._models_refresh_inflight):
+                return {'coalesced': True}
+            if not agent:
+                self._models_refresh_gen += 1
+                self._models_refresh_inflight = True
+            gen = self._models_refresh_gen
+            self._loading_agents.update(targets)
         self.broadcast({'type': 'models', 'models': self.build_models_payload()})
 
         def _work():
             failures = []
+            if self.use_live_host and not initial:
+                self.refresh_agent_icons()
             for idx, a in enumerate(targets, 1):
                 try:
                     if self.use_live_host:
@@ -1132,25 +1148,21 @@ class BenchBackendState:
         })
         return {'ok': True, 'running': now_run}
 
-    def get_agent_logo_png(self, agent: str) -> bytes | None:
-        if not self.use_live_host:
-            return None
-        if agent in self._logo_cache:
-            return self._logo_cache[agent]
-        try:
-            import agent_branding
-            img = agent_branding.logo_image(agent, 128)
-            if img is None:
-                self._logo_cache[agent] = None
-                return None
-            buf = io.BytesIO()
-            img.save(buf, format='PNG')
-            raw = buf.getvalue()
-            self._logo_cache[agent] = raw
-            return raw
-        except Exception:
-            self._logo_cache[agent] = None
-            return None
+    def refresh_agent_icons(self):
+        with self._icon_lock:
+            if self.use_live_host:
+                discovered = self.AR.refresh_registry(scan_host=True)
+                if hasattr(self.live_service, 'sync_adapters'):
+                    self.live_service.sync_adapters(self.LA.merged_adapters(discovered))
+                detected = agent_icons.detect(self.BC)
+                self.icons = agent_icons.InstalledIcons(detected, extra_specs=discovered)
+            else:
+                detected = agent_icons.synthetic(self.models)
+                self.icons = agent_icons.InstalledIcons(detected)
+            return self.icons.entries
+
+    def get_agent_logo_png(self, agent: str, channel: str = 'auto') -> bytes | None:
+        return self.icons.read(agent, channel)
 
 
 def create_app(state: BenchBackendState) -> FastAPI:
@@ -1162,25 +1174,7 @@ def create_app(state: BenchBackendState) -> FastAPI:
         finally:
             state._loop = None
 
-    api = FastAPI(title='Agent Bench WebView2 Backend', lifespan=lifespan,
-                  docs_url=None, redoc_url=None, openapi_url=None)
-
-    def local_origin(headers):
-        host = headers.get('host', '')
-        return (bool(re.fullmatch(r'127\.0\.0\.1:\d{1,5}|testserver', host))
-                and headers.get('origin', 'http://' + host) == 'http://' + host
-                and headers.get('sec-fetch-site', 'same-origin') in ('same-origin', 'none'))
-
-    @api.middleware('http')
-    async def restrict_browser(request, call_next):
-        if not local_origin(request.headers):
-            return Response(status_code=403)
-        response = await call_next(request)
-        response.headers['Cache-Control'] = 'no-store'
-        response.headers['X-Frame-Options'] = 'DENY'
-        response.headers['X-Content-Type-Options'] = 'nosniff'
-        response.headers['Referrer-Policy'] = 'no-referrer'
-        return response
+    api = FastAPI(title='Agent Bench WebView2 Backend', lifespan=lifespan)
 
     @api.get('/')
     async def index():
@@ -1188,6 +1182,10 @@ def create_app(state: BenchBackendState) -> FastAPI:
         initial = ';'.join('--'+k+':'+theme[k] for k in ('bg','ink','surface','muted','border'))
         html = (WEB_DIR/'index.html').read_text(encoding='utf8')
         return Response(html.replace('<html ', '<html style="'+initial+'" ',1),media_type='text/html')
+
+    @api.get('/favicon.ico', include_in_schema=False)
+    async def favicon():
+        return FileResponse(APP_DIR / 'agent-bench.ico', media_type='image/x-icon')
 
     @api.get('/api/ready')
     async def ready():
@@ -1210,8 +1208,6 @@ def create_app(state: BenchBackendState) -> FastAPI:
         guard_collaboration(request)
         if state.superagent:
             result = state.superagent.snapshot()
-        elif state.use_live_host:
-            result = demo_snapshot('offline')
         else:
             result = demo_snapshot(sample if state.is_capture else 'normal')
         return JSONResponse(result, headers={'Cache-Control': 'no-store',
@@ -1279,12 +1275,48 @@ def create_app(state: BenchBackendState) -> FastAPI:
     @api.post('/api/models/refresh')
     async def post_models_refresh(payload: dict[str, Any] | None = None):
         agent = (payload or {}).get('agent')
-        if agent is not None and (not isinstance(agent, str) or agent not in state.BC.AGENTS):
+        if agent is not None and (not isinstance(agent, str) or agent not in state._active_agent_keys()):
             raise HTTPException(status_code=422, detail='Unknown agent')
         return JSONResponse(state.trigger_models_refresh(agent=agent))
 
+    @api.get('/api/agents/discover')
+    async def get_discovered_agents():
+        return JSONResponse({
+            'agents': state.AR.export_summary() if state.use_live_host else [],
+            'activeKeys': state._active_agent_keys(),
+        })
+
+    @api.post('/api/agents/discover')
+    async def post_discovered_agents():
+        if state.use_live_host:
+            state.refresh_agent_icons()
+            state.trigger_models_refresh()
+        return JSONResponse({
+            'agents': state.AR.export_summary() if state.use_live_host else [],
+            'activeKeys': state._active_agent_keys(),
+        })
+
     @api.post('/api/theme')
     async def post_theme(payload: dict[str, Any]):
+        if 'weather' in payload and payload['weather'] not in state.GW.VALID_WEATHERS:
+            raise HTTPException(status_code=422, detail='Unknown weather')
+        if 'rainIntensity' in payload:
+            level = payload['rainIntensity']
+            if level not in state.GW.RAIN_LEVELS or len(payload) != 1:
+                raise HTTPException(status_code=422, detail='Unknown rain intensity or mixed settings')
+            with state._lock:
+                state.rain_intensity = level
+                state.remember_theme()
+            return JSONResponse({'rainIntensity': level, 'autoWeather': state.auto_weather})
+        # Choosing an arrangement is not a request to disable automatic weather.
+        if 'cloudVariant' in payload:
+            variant = payload['cloudVariant']
+            if not isinstance(variant, str) or variant not in ('a', 'b', 'c') or len(payload) != 1:
+                raise HTTPException(status_code=422, detail='Unknown cloud layout')
+            with state._lock:
+                state.cloud_variant = variant
+                state.remember_theme()
+            return JSONResponse({'cloudVariant': variant})
         season = payload.get('season')
         weather = payload.get('weather')
         auto_sync = bool(payload.get('autoSync', False))
@@ -1417,13 +1449,16 @@ def create_app(state: BenchBackendState) -> FastAPI:
         guard_fingerprint(request)
         try:
             p = provider_presets.resolve(payload, live=state.use_live_host and not state.is_capture)
-            res = await asyncio.to_thread(
-                state.PB.fetch_endpoint_models,
-                protocol=str(p.get('protocol') or 'openai'),
-                endpoint=str(p.get('endpoint') or ''),
-                api_key=str(p.get('apiKey') or ''),
-                allow_network=state.use_live_host and not state.is_capture,
-            )
+            async with asyncio.timeout(10):
+                res = await asyncio.to_thread(
+                    state.PB.fetch_endpoint_models,
+                    protocol=str(p.get('protocol') or 'openai'),
+                    endpoint=str(p.get('endpoint') or ''),
+                    api_key=str(p.get('apiKey') or ''),
+                    allow_network=state.use_live_host and not state.is_capture,
+                )
+        except TimeoutError:
+            raise HTTPException(status_code=504, detail='拉取列表超时，请检查地址后重试') from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         except RuntimeError as exc:
@@ -1602,35 +1637,196 @@ def create_app(state: BenchBackendState) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return JSONResponse(res, headers={'Cache-Control': 'no-store'})
 
-    @api.get('/api/fingerprint/proxy')
-    async def get_fingerprint_proxy():
-        return JSONResponse(state.local_proxy.status(), headers={'Cache-Control': 'no-store'})
+    def guard_hub(request: Request):
+        host = request.headers.get('host', '')
+        if (not re.fullmatch(r'(127\.0\.0\.1:\d{1,5}|testserver)', host)
+                or request.headers.get('x-bench-hub') != '1'
+                or request.headers.get('sec-fetch-site', 'same-origin') != 'same-origin'
+                or request.headers.get('origin', f'http://{host}') != f'http://{host}'):
+            raise HTTPException(status_code=403, detail='Local Bench UI only')
 
-    @api.post('/api/fingerprint/proxy/start')
-    async def post_fingerprint_proxy_start(request: Request, payload: dict[str, Any]):
-        guard_fingerprint(request)
+    @api.get('/api/hub/catalog')
+    async def get_hub_catalog(force: int = 0):
+        res = await asyncio.to_thread(state.hub_bridge.get_catalog, force=bool(force))
+        return JSONResponse(
+            {**res, 'clients': state.build_hub_clients_payload(res.get('data'))},
+            headers={'Cache-Control': 'no-store'},
+        )
+
+    @api.post('/api/hub/refresh')
+    async def post_hub_refresh(request: Request):
+        guard_hub(request)
+        state.hub_bridge.invalidate()
+        res = await asyncio.to_thread(state.hub_bridge.get_catalog, force=True)
+        payload = {**res, 'clients': state.build_hub_clients_payload(res.get('data'))}
+        state.broadcast({'type': 'hub_catalog', 'hub': payload})
+        return JSONResponse(payload, headers={'Cache-Control': 'no-store'})
+
+    @api.get('/api/hub/clients')
+    async def get_hub_clients():
+        res = state.hub_bridge.get_catalog()
+        return JSONResponse(
+            {'clients': state.build_hub_clients_payload(res.get('data')), 'ok': res.get('ok', False)},
+            headers={'Cache-Control': 'no-store'},
+        )
+
+    @api.get('/api/hub/files')
+    async def get_hub_files(
+        q: str = '', source: str = '当前', pid: str = '', agent: str = '',
+        category: str = '', unit: str = '', sort: str = '最新', page: int = 0, limit: int = 60,
+    ):
+        params = {
+            'q': q, 'source': source, 'pid': pid, 'agent': agent,
+            'category': category, 'unit': unit, 'sort': sort,
+            'page': max(0, page), 'limit': min(100, max(1, limit)),
+        }
         try:
-            res = state.proxy_start(payload or {})
+            res = await asyncio.to_thread(state.hub_bridge.query_files, params)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         except RuntimeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+            raise HTTPException(status_code=503, detail=str(exc)) from None
         return JSONResponse(res, headers={'Cache-Control': 'no-store'})
 
-    @api.post('/api/fingerprint/proxy/stop')
-    async def post_fingerprint_proxy_stop(request: Request):
-        guard_fingerprint(request)
-        return JSONResponse(state.proxy_stop(), headers={'Cache-Control': 'no-store'})
+    @api.get('/api/hub/storage')
+    async def get_hub_storage(force: int = 0):
+        try:
+            res = await asyncio.to_thread(state.hub_bridge.get_storage, force=bool(force))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
 
-    @api.post('/api/fingerprint/proxy/clear')
-    async def post_fingerprint_proxy_clear(request: Request):
-        guard_fingerprint(request)
-        return JSONResponse(state.proxy_clear(), headers={'Cache-Control': 'no-store'})
+    @api.post('/api/hub/check')
+    async def post_hub_check(request: Request, payload: dict[str, Any]):
+        guard_hub(request)
+        path = str((payload or {}).get('path') or '').strip()
+        if not path:
+            raise HTTPException(status_code=422, detail='path required')
+        try:
+            res = await asyncio.to_thread(state.hub_bridge.check_path, path)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
 
-    @api.post('/api/fingerprint/proxy/simulate')
-    async def post_fingerprint_proxy_simulate(request: Request):
-        guard_fingerprint(request)
-        return JSONResponse(state.proxy_simulate(), headers={'Cache-Control': 'no-store'})
+    @api.post('/api/hub/folder')
+    async def post_hub_folder(request: Request, payload: dict[str, Any]):
+        guard_hub(request)
+        p = payload or {}
+        try:
+            res = await asyncio.to_thread(
+                state.hub_bridge.open_folder,
+                str(p.get('path') or ''),
+                int(p.get('size') or 0),
+                str(p.get('mtime') or ''),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/hub/tasks')
+    async def post_hub_create_task(request: Request, payload: dict[str, Any]):
+        guard_hub(request)
+        p = payload or {}
+        create_args = {
+            'name': str(p.get('name') or '').strip(),
+            'pid': str(p.get('pid') or 'NEW'),
+            'scope': str(p.get('scope') or ''),
+        }
+        try:
+            created = await asyncio.to_thread(state.hub_bridge.mutate_task, 'create', create_args)
+            bind_file = p.get('bindFile')
+            if isinstance(bind_file, dict) and bind_file.get('path'):
+                await asyncio.to_thread(state.hub_bridge.mutate_task, 'bind', {
+                    'id': created['id'],
+                    'path': str(bind_file['path']),
+                    'size': int(bind_file['size']),
+                    'mtime': str(bind_file['mtime']),
+                })
+            cat = await asyncio.to_thread(state.hub_bridge.get_catalog, force=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        hub_payload = {**cat, 'clients': state.build_hub_clients_payload(cat.get('data'))}
+        state.broadcast({'type': 'hub_catalog', 'hub': hub_payload})
+        return JSONResponse({'created': created, 'hub': hub_payload}, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/hub/tasks/status')
+    async def post_hub_task_status(request: Request, payload: dict[str, Any]):
+        guard_hub(request)
+        p = payload or {}
+        try:
+            res = await asyncio.to_thread(state.hub_bridge.mutate_task, 'set', {
+                'id': str(p.get('id') or ''), 'status': str(p.get('status') or ''),
+            })
+            cat = await asyncio.to_thread(state.hub_bridge.get_catalog, force=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        hub_payload = {**cat, 'clients': state.build_hub_clients_payload(cat.get('data'))}
+        state.broadcast({'type': 'hub_catalog', 'hub': hub_payload})
+        return JSONResponse({'result': res, 'hub': hub_payload}, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/hub/tasks/tracking')
+    async def post_hub_task_tracking(request: Request, payload: dict[str, Any]):
+        guard_hub(request)
+        p = payload or {}
+        try:
+            res = await asyncio.to_thread(state.hub_bridge.mutate_task, 'tracking', {
+                'id': str(p.get('id') or ''), 'tracking': bool(p.get('tracking')),
+            })
+            cat = await asyncio.to_thread(state.hub_bridge.get_catalog, force=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        hub_payload = {**cat, 'clients': state.build_hub_clients_payload(cat.get('data'))}
+        state.broadcast({'type': 'hub_catalog', 'hub': hub_payload})
+        return JSONResponse({'result': res, 'hub': hub_payload}, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/hub/tasks/bind')
+    async def post_hub_task_bind(request: Request, payload: dict[str, Any]):
+        guard_hub(request)
+        p = payload or {}
+        try:
+            res = await asyncio.to_thread(state.hub_bridge.mutate_task, 'bind', {
+                'id': str(p.get('id') or ''),
+                'path': str(p.get('path') or ''),
+                'size': int(p.get('size') or 0),
+                'mtime': str(p.get('mtime') or ''),
+            })
+            cat = await asyncio.to_thread(state.hub_bridge.get_catalog, force=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        hub_payload = {**cat, 'clients': state.build_hub_clients_payload(cat.get('data'))}
+        state.broadcast({'type': 'hub_catalog', 'hub': hub_payload})
+        return JSONResponse({'result': res, 'hub': hub_payload}, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/hub/tasks/unbind')
+    async def post_hub_task_unbind(request: Request, payload: dict[str, Any]):
+        guard_hub(request)
+        p = payload or {}
+        try:
+            res = await asyncio.to_thread(state.hub_bridge.mutate_task, 'unbind', {
+                'id': str(p.get('id') or ''), 'path': str(p.get('path') or ''),
+            })
+            cat = await asyncio.to_thread(state.hub_bridge.get_catalog, force=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        hub_payload = {**cat, 'clients': state.build_hub_clients_payload(cat.get('data'))}
+        state.broadcast({'type': 'hub_catalog', 'hub': hub_payload})
+        return JSONResponse({'result': res, 'hub': hub_payload}, headers={'Cache-Control': 'no-store'})
 
     @api.get('/api/installer')
     async def get_installer():
@@ -1680,8 +1876,6 @@ def create_app(state: BenchBackendState) -> FastAPI:
     async def post_open_config(agent: str):
         if not state.use_live_host:
             raise HTTPException(403, 'Fixture only')
-        if agent not in state.BC.AGENTS:
-            raise HTTPException(404)
         _, home = state.BC.paths(agent)
         if not home.is_dir():
             return JSONResponse({'ok': False, 'error': f'{agent} 配置目录尚未创建：{home}'})
@@ -1692,18 +1886,19 @@ def create_app(state: BenchBackendState) -> FastAPI:
             return JSONResponse({'ok': False, 'error': str(exc)}, status_code=500)
 
     @api.get('/api/agent-logo/{agent}.png')
-    async def get_agent_logo(agent: str):
-        raw = state.get_agent_logo_png(agent)
+    async def get_agent_logo(agent: str, channel: str = 'auto'):
+        raw = state.get_agent_logo_png(agent, channel)
         if raw is None:
-            return Response(status_code=404)
+            return Response(status_code=404, headers={'Cache-Control':'no-store'})
         return Response(content=raw, media_type='image/png',
-                        headers={'Cache-Control': 'public, max-age=3600'})
+                        headers={'Cache-Control':'private, no-store'})
+
+    @api.get('/api/agent-icons')
+    def rescan_icons():
+        return JSONResponse(state.refresh_agent_icons(),headers={'Cache-Control':'no-store'})
 
     @api.websocket('/ws')
     async def ws_endpoint(websocket: WebSocket):
-        if not local_origin(websocket.headers):
-            await websocket.close(code=1008)
-            return
         await websocket.accept()
         state._clients.add(websocket)
         try:

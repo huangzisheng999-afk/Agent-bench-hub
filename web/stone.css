@@ -13,7 +13,8 @@ select,input {transition:none!important}
 select:active {background:var(--control-down);color:var(--ink)}
 button:disabled {opacity:.6}
 button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
-:is(.nav-item,.rail-tab,.theme-card,.agent-card):hover {box-shadow:none!important;transform:none!important}
+:is(.nav-item,.rail-tab,.theme-card):hover {box-shadow:none!important;transform:none!important}
+.agent-card:hover {transform:none!important}
 :is(button,select,input,[tabindex]):focus-visible {outline:2px solid var(--source-focus);outline-offset:2px}
 .keyboard *,.keyboard *::before,.keyboard *::after {animation:none!important;transition:none!important}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
@@ -27,7 +28,7 @@ button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
 #collab-refresh,#btn-models-catalog,#btn-models-refresh,#agent-conn-chip,.collab-page h2+p,
 #speed-badge,#ctx-badge,#health-badge,#pers-mode-note-2,.app-footer:not(:has([data-offline=true])) {display:none!important}
 .app-footer {position:absolute;bottom:0;background:var(--warning-wash);z-index:4}
-#topbar-clock {display:inline-block;font-size:12px}
+#topbar-clock {display:inline-block;font-size:13px}
 .page-title {font-size:19px}
 #page-monitor .card,#page-agent .card,#page-models .agent-card,.card {box-shadow:none}
  #page-monitor :where(.source-bar-card,.session-banner,.kpi-strip,.analysis-grid .card){
@@ -51,7 +52,7 @@ button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
 #page-monitor .gauge-card {border-color:var(--divider);padding:18px 22px}
 .gauge-canvas-wrap canvas {width:min(100%,clamp(218px,29vh,306px))}
 .gauge-card-head .card-title,.split-head .card-title {font-size:15px}
-.gauge-trend-top,.trend-caption {font-size:12px}
+.gauge-trend-top,.trend-caption {font-size:13px}
 .foot-value {font-size:18px}
 #page-monitor .kpi-strip {border-bottom:1px solid var(--divider);padding:10px 8px 21px}
 #page-monitor .analysis-grid .card {padding:2px 8px}
@@ -73,9 +74,6 @@ button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
 #pers-geo-bar {padding:13px 0;border:0;background:var(--bg);border-bottom:1px solid var(--divider);border-radius:0}
 .geo-title-row {margin:0}
 #pers-geo-summary:empty {display:none}
-@media(min-width:1121px) {
-  .weathers-grid {grid-template-columns:repeat(3,minmax(0,1fr))}
-}
 @media(max-width:1160px) {
   #page-monitor .gauge-card {padding:14px}
   .gauge-canvas-wrap canvas {width:min(100%,228px)}
@@ -85,7 +83,7 @@ button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
   .hero-theme-title {font-size:17px}
 }
 @media(max-width:1000px){
- .sidebar-status span#sidebar-status-text {display:block;font-size:12px}
+ .sidebar-status span#sidebar-status-text {display:block;font-size:13px}
  .sidebar-status .status-dot {display:none}
  .sidebar-status {white-space:nowrap}
  #topbar-clock {white-space:nowrap}
@@ -112,3 +110,33 @@ button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
 #page-monitor .source-bar-card .rail-tab:focus-visible {outline-offset:-2px}
 #page-monitor .gauge-card:has(#gauge-context[data-warning=true]) .foot-value {color:var(--ink)}
 .sidebar-status {font-weight:500}
+
+/* Models & Agents: rounded seasonal outer frame for running or selected cards */
+#page-models .models-grid {padding:4px}
+#page-models .agent-card {
+  border-radius:18px;
+  border:1.5px solid var(--border);
+  box-shadow:none;
+  cursor:pointer;
+  transition:border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+#page-models .agent-card[data-runtime-state="idle_process"] {
+  border-color:color-mix(in srgb, var(--accent) 36%, var(--border));
+}
+#page-models .agent-card:hover {
+  border-color:color-mix(in srgb, var(--accent) 72%, var(--border));
+  box-shadow:0 0 0 2.5px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+#page-models .agent-card[data-runtime-state="running"] {
+  border-color:var(--accent);
+  box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent),
+    inset 0 0 0 .5px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+#page-models .agent-card[data-selected="true"],
+#page-models .agent-card:focus-within {
+  border-color:var(--accent);
+  background:color-mix(in srgb, var(--accent-wash) 44%, var(--focus-model));
+  box-shadow:0 0 0 3.5px color-mix(in srgb, var(--accent) 24%, transparent),
+    inset 0 0 0 .5px color-mix(in srgb, var(--accent) 38%, transparent);
+}
+#page-models .agent-card:focus-visible {outline:none}

@@ -1687,7 +1687,7 @@ def test_last_call_cache_and_average_cache_propagation(tmp_path):
     codex_path = tmp_path / 'rollout-codex.jsonl'
     events = [
         {'timestamp': '2026-12-15T10:00:00Z', 'type': 'session_meta',
-         'payload': {'id': 's1', 'cwd': 'C:/demo', 'model_provider': 'd1api'}},
+         'payload': {'id': 's1', 'cwd': 'D:/demo', 'model_provider': 'd1api'}},
         {'timestamp': '2026-12-15T10:00:01Z', 'type': 'turn_context',
          'payload': {'model': 'gpt-6.3-astra', 'effort': 'high'}},
         # Call 1: 10000 input, 9000 cached (90%)
@@ -1925,3 +1925,5 @@ def test_groups_are_channel_independent(tmp_path, monkeypatch):
             assert migrated['channel'] == 'http:go'
     finally:
         state.stop()
+
+

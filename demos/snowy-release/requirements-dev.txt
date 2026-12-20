@@ -1,7 +1,0 @@
--c constraints.txt
--r requirements.txt
-pytest==9.2.0
-httpx==0.29.0
-httpx2==2.18.1
-websocket-client==1.9.2
-fonttools==4.69.1

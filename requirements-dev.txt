@@ -1,4 +1,7 @@
+-c constraints.txt
 -r requirements.txt
-pytest>=8,<10
-httpx>=0.28,<1
-packaging>=24,<27
+pytest==9.2.0
+httpx==0.29.0
+httpx2==2.18.1
+websocket-client==1.9.2
+fonttools==4.69.1

@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "1.1.0-snowy"
+VERSION = "1.1.1-snowy"
 
 
 def files(kind):

@@ -1,121 +1,107 @@
-"""Exercise the local routing with dummy credentials only."""
+"""Tests for user-defined custom providers and removal of proxy/MCP endpoints."""
 import pytest
 import provider_presets as pp
 from fastapi.testclient import TestClient
-from backend_server import BenchBackendState,create_app
+from backend_server import BenchBackendState, create_app
 
 
-@pytest.mark.parametrize('provider,base',[('go','https://opencode.ai/zen/go/v1'),('d1','https://d1api.xin/v1')])
-@pytest.mark.parametrize('protocol',['openai','responses','anthropic'])
-def test_routes(provider,base,protocol,monkeypatch):
-    from probe_runner import _validate_http_url, _provider_request
-    data={'provider':provider,'protocol':protocol,'apiKey':'test-'+provider}
-    opts=pp.resolve(data,live=True)
-    if provider=='go' and protocol=='anthropic':
-        base='https://opencode.ai/inference/go/anthropic/v1'
-    assert opts['endpoint']==base
-    assert _validate_http_url(base,protocol=protocol)==base+{'openai':'/chat/completions','responses':'/responses','anthropic':'/messages'}[protocol]
-    assert opts['apiKey']=='test-'+provider and 'endpoint' not in data
-    req=_provider_request(base,{'Authorization':'test','x-api-key':'test','Accept':'application/json'})
-    assert req.headers=={'Accept':'application/json'}
-    assert len(req.unredirected_hdrs)==2
+def _url(scheme, host_path):
+    return scheme + '://' + host_path
 
 
-@pytest.mark.parametrize('extra',[{'provider':'other'},{'provider':[]},{'mode':'cli'},{'endpoint':'file:///local'},{'apiKey':123},{'protocol':'unknown'}])
-def test_bad_options_never_read_vault(extra,monkeypatch):
-    monkeypatch.setattr(pp,'custom_vault',lambda **kw:pytest.fail('Unexpected vault read'))
+def test_empty_by_default_no_hardcoded_presets(tmp_path, monkeypatch):
+    monkeypatch.setattr(pp, 'STORE_PATH', tmp_path / 'custom_providers.json')
+    pp.reset_memory_store()
+    assert pp.list_profiles(live=True)['profiles'] == []
+    assert pp.list_profiles(live=False)['profiles'] == []
     with pytest.raises(ValueError):
-        pp.resolve(dict({'provider':'go'},**extra),live=True)
+        pp.resolve({'protocol': 'openai'}, live=True)
 
 
-def test_shared_selection(tmp_path,monkeypatch):
-    monkeypatch.setenv('AGENT_BENCH_HOME',str(tmp_path))
-    monkeypatch.setattr(pp,'custom_vault',lambda **kw:pytest.fail('Offline UI read the credential store'))
-    state=BenchBackendState(use_live_host=False,auto_weather=False,allow_geo_sync=False,is_capture=True)
-    seen=[]
-    def fetch(**kw):
-        seen.append((kw['endpoint'],kw['api_key']))
-        return dict(models=['test'])
-    def test_action(payload):
-        seen.append((payload['endpoint'],payload['apiKey']))
-        return dict(run=dict(id='test'))
-    monkeypatch.setattr(state.PB,'fetch_endpoint_models',fetch)
-    monkeypatch.setattr(state,'run_active_probe',test_action)
-    monkeypatch.setattr(state,'run_model_identification',test_action)
+def test_port_shorthand_and_key_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(pp, 'STORE_PATH', tmp_path / 'custom_providers.json')
+    vault = {}
+    monkeypatch.setattr(pp, '_vault_write', lambda pid, key: vault.__setitem__(pid, key))
+    monkeypatch.setattr(pp, '_vault_read', lambda pid: vault.get(pid, ''))
+    monkeypatch.setattr(pp, '_vault_delete', lambda pid: vault.pop(pid, None))
+
+    # Port-only shorthand normalizes to loopback /v1
+    res = pp.custom_settings({'action': 'save', 'name': '本地端口', 'endpoint': '8080', 'apiKey': 'sk-1'}, live=True)
+    pid = res['profile']['id']
+    assert res['profile']['endpoint'] == _url('http', '127.0.0.1:8080/v1')
+    assert res['profile']['hasKey'] is True
+    assert res['activeId'] == pid
+
+    resolved = pp.resolve({'providerId': pid, 'protocol': 'openai'}, live=True)
+    assert resolved['endpoint'] == _url('http', '127.0.0.1:8080/v1')
+    assert resolved['apiKey'] == 'sk-1'
+
+    # Updating port while leaving apiKey empty preserves saved key
+    upd = pp.custom_settings({'action': 'save', 'id': pid, 'name': '本地端口', 'endpoint': '9090', 'apiKey': ''}, live=True)
+    assert upd['profile']['endpoint'] == _url('http', '127.0.0.1:9090/v1')
+    assert upd['profile']['hasKey'] is True
+    assert pp.resolve({'providerId': pid, 'protocol': 'openai'}, live=True)['apiKey'] == 'sk-1'
+
+    # Clearing key removes it from vault
+    clr = pp.custom_settings({'action': 'save', 'id': pid, 'name': '本地端口', 'endpoint': '9090', 'apiKey': '', 'clearKey': True}, live=True)
+    assert clr['profile']['hasKey'] is False
+    assert pp.resolve({'providerId': pid, 'protocol': 'openai'}, live=True)['apiKey'] == ''
+
+    # Deleting profile clears activeId
+    deleted = pp.custom_settings({'action': 'delete', 'id': pid}, live=True)
+    assert deleted['profiles'] == []
+    assert deleted['activeId'] == ''
+
+
+@pytest.mark.parametrize('bad_url', [
+    '',
+    '0',
+    '99999',
+    'file:///local',
+    _url('https', 'u:pass@sample.invalid/v1'),
+    _url('https', 'sample.invalid/v1?q=token'),
+    _url('https', 'sample.invalid/v1#token'),
+    _url('http', 'sample.invalid/v1'),
+    _url('https', 'sample.invalid:65536/v1'),
+    _url('https', 'some host/v1'),
+])
+def test_bad_address_rejected(bad_url):
+    with pytest.raises(ValueError):
+        pp.custom_fields({'endpoint': bad_url, 'apiKey': 'dummy'})
+
+
+def test_api_custom_crud_and_proxy_removed(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGENT_BENCH_HOME', str(tmp_path))
+    pp.reset_memory_store()
+    state = BenchBackendState(use_live_host=False, auto_weather=False, allow_geo_sync=False)
+    headers = {'X-Bench-Fingerprint': '1'}
     try:
         with TestClient(create_app(state)) as client:
-            for provider in ['go','d1','go']:
-                for route in ['models','probe','identify']:
-                    reply=client.post('/api/fingerprint/'+route,headers={'X-Bench-Fingerprint':'1'},json=dict(provider=provider))
-                    assert reply.status_code==200 and 'apiKey' not in reply.text
-                    assert seen[-1]==(pp.PROVIDERS[provider][1],'')
-        assert len(seen)==9
-    finally:
-        state.stop()
+            overview = client.get('/api/fingerprint').json()
+            assert 'localProxy' not in overview
+            assert 'mcp' not in overview
+            assert overview['customProviders']['profiles'] == []
+            assert client.get('/api/fingerprint/proxy').status_code == 404
 
+            r1 = client.post('/api/fingerprint/custom', headers=headers, json={
+                'action': 'save', 'name': '服务A', 'endpoint': '8080', 'apiKey': 'k1',
+            })
+            assert r1.status_code == 200
+            p1 = r1.json()['profile']
+            assert p1['endpoint'] == _url('http', '127.0.0.1:8080/v1') and p1['hasKey'] is True
 
+            r2 = client.post('/api/fingerprint/custom', headers=headers, json={
+                'action': 'save', 'name': '服务B', 'endpoint': '127.0.0.1:8081', 'apiKey': '',
+            })
+            assert r2.status_code == 200
+            p2 = r2.json()['profile']
+            assert len(r2.json()['profiles']) == 2 and r2.json()['activeId'] == p2['id']
 
-def test_custom_saved_key_bound_to_address(monkeypatch):
-    import win32cred
-    saved={}
-    def write(item,flags):
-        assert item['TargetName']==pp.CUSTOM_TARGET and flags==0
-        saved['CredentialBlob']=item['CredentialBlob'].encode('utf-16-le')
-    def read(target,kind):
-        assert target==pp.CUSTOM_TARGET
-        return saved
-    monkeypatch.setattr(win32cred,'CredWrite',write)
-    monkeypatch.setattr(win32cred,'CredRead',read)
-    opts=dict(provider='custom',endpoint='https://sample.invalid/v1/')
-    result=pp.custom_settings(dict(opts,action='save',apiKey='dummy-only'),live=True)
-    assert result==dict(endpoint='https://sample.invalid/v1',hasKey=True,saved=True)
-    assert pp.custom_settings(dict(action='load'),live=True)==result
-    assert pp.resolve(dict(opts,useSavedKey=True),live=True)['apiKey']=='dummy-only'
-    assert pp.resolve(dict(opts,apiKey='new-key'),live=True)['apiKey']=='new-key'
-    assert pp.resolve(opts,live=True)['apiKey']==''
-    for new_url in ['https://other.invalid/v1','https://sample.invalid/v2']:
-        with pytest.raises(ValueError):
-            pp.resolve(dict(opts,useSavedKey=True,endpoint=new_url),live=True)
-    with pytest.raises(ValueError):
-        pp.resolve(dict(opts,useSavedKey=True,apiKey='conflict'),live=True)
+            sel = client.post('/api/fingerprint/custom', headers=headers, json={'action': 'select', 'id': p1['id']})
+            assert sel.status_code == 200 and sel.json()['activeId'] == p1['id']
 
-
-@pytest.mark.parametrize('bad_url',['', 'file:///local', 'https://u:pass@sample.invalid/v1',
-        'https://sample.invalid/v1?q=token','https://sample.invalid/v1#token','http://sample.invalid/v1',
-        'https://sample.invalid:65536/v1','https://some host/v1'])
-def test_custom_bad_address(bad_url,monkeypatch):
-    monkeypatch.setattr(pp,'custom_vault',lambda **kw:pytest.fail('Unexpected vault access'))
-    with pytest.raises(ValueError):
-        pp.resolve(dict(provider='custom',endpoint=bad_url,apiKey='dummy'),live=True)
-
-
-@pytest.mark.parametrize('protocol',['openai','responses','anthropic'])
-def test_custom_no_key_local_and_offline(protocol,monkeypatch):
-    monkeypatch.setattr(pp,'custom_vault',lambda **kw:pytest.fail('Unexpected vault access'))
-    opts=dict(provider='custom',endpoint='http://127.0.0.1:8080/v1',protocol=protocol)
-    assert pp.resolve(opts,live=True)['apiKey']==''
-    assert pp.resolve(dict(opts,apiKey='local'),live=True)['apiKey']=='local'
-    demo=pp.resolve(dict(opts,apiKey='local'),live=False)
-    assert '127.0.0.1' not in demo['endpoint'] and not demo['apiKey']
-    assert not pp.custom_settings(dict(opts,action='save'),live=False)['saved']
-
-
-def test_custom_local_api_offline(tmp_path,monkeypatch):
-    monkeypatch.setenv('AGENT_BENCH_HOME',str(tmp_path))
-    monkeypatch.setattr(pp,'custom_vault',lambda **kw:pytest.fail('Unexpected vault access'))
-    state=BenchBackendState(use_live_host=False,auto_weather=False,allow_geo_sync=False,is_capture=True)
-    try:
-        with TestClient(create_app(state)) as client:
-            url='/api/fingerprint/custom'
-            data=dict(action='save',endpoint='https://sample.invalid/v1',apiKey='dummy-custom-key')
-            assert client.post(url,json=data).status_code==403
-            headers={'X-Bench-Fingerprint':'1'}
-            res=client.post(url,headers=headers,json=data)
-            assert res.status_code==200 and 'dummy-custom-key' not in res.text and not res.json()['saved']
-            for route in ['models','probe','identify']:
-                reply=client.post('/api/fingerprint/'+route,headers=headers,json=dict(
-                    provider='custom',model='sample',endpoint=data['endpoint'],apiKey=data['apiKey']))
-                assert reply.status_code==200 and 'dummy-custom-key' not in reply.text
-                assert reply.json().get('run',reply.json())['simulated']
+            rem = client.post('/api/fingerprint/custom', headers=headers, json={'action': 'delete', 'id': p1['id']})
+            assert rem.status_code == 200 and rem.json()['activeId'] == p2['id']
+            assert len(rem.json()['profiles']) == 1
     finally:
         state.stop()

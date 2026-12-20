@@ -43,6 +43,18 @@ SEQUENCE_LIMITS = {
     'small_step_share': 0.05,
     'nearby_pair_share': 0.07,
 }
+MIN_UNIQUE_VALUES = 20
+MAX_OUT_OF_RANGE_COUNT = 3
+MAX_OUT_OF_RANGE_SHARE = 0.02
+
+
+def out_of_range_exceeded(out_count: int, raw_total: int) -> bool:
+    """Allow a few stray non-body integers, but reject polluted or wrong-range outputs."""
+    if out_count <= 0:
+        return False
+    if out_count > MAX_OUT_OF_RANGE_COUNT:
+        return True
+    return raw_total > 0 and (out_count / raw_total) > MAX_OUT_OF_RANGE_SHARE
 
 # Family metadata for all 83 identities inside shared_detector.bin
 _FAMILY_RULES: tuple[tuple[str, str, str], ...] = (
@@ -541,14 +553,19 @@ def _sequence_shape(numbers_list: list[list[int]]) -> dict[str, Any]:
     ac_med = _median(autocorrs)
     sm_med = _median(small_shares)
     nb_med = _median(nearby_shares)
+    min_unique = min((len(set(nums)) for nums in numbers_list), default=0)
     return {
         'autocorrelation': round(ac_med, 6),
         'small_step_share': round(sm_med, 6),
         'nearby_pair_share': round(nb_med, 6),
+        'unique_values': min_unique,
         'model_like': (
-            ac_med <= SEQUENCE_LIMITS['autocorrelation']
-            or sm_med <= SEQUENCE_LIMITS['small_step_share']
-            or nb_med <= SEQUENCE_LIMITS['nearby_pair_share']
+            min_unique >= MIN_UNIQUE_VALUES
+            and (
+                ac_med <= SEQUENCE_LIMITS['autocorrelation']
+                or sm_med <= SEQUENCE_LIMITS['small_step_share']
+                or nb_med <= SEQUENCE_LIMITS['nearby_pair_share']
+            )
         ),
     }
 
@@ -704,12 +721,16 @@ class DubiasDetector:
             exp_cnt = int(o.get('expected_count') or 0)
             minimum = max(80, math.ceil(exp_cnt * 0.55))
             raw_nums = [int(m) for m in _SIGNED_INT_RE.findall(str(o.get('text') or ''))]
+            oor_count = sum(1 for v in raw_nums if v < VALUE_MIN or v > VALUE_MAX)
+            oor_bad = out_of_range_exceeded(oor_count, len(raw_nums))
             diagnostics.append({
                 'index': idx,
                 'parsed_numbers': len(parsed[idx]),
                 'minimum_numbers': minimum,
-                'accepted': len(parsed[idx]) >= minimum,
-                'raw_out_of_range_count': sum(1 for v in raw_nums if v < VALUE_MIN or v > VALUE_MAX),
+                'raw_total_count': len(raw_nums),
+                'raw_out_of_range_count': oor_count,
+                'out_of_range_exceeded': oor_bad,
+                'accepted': len(parsed[idx]) >= minimum and not oor_bad,
             })
 
         used = sum(1 for d in diagnostics if d['accepted'])
@@ -732,7 +753,8 @@ class DubiasDetector:
             a = art["ranker"]
             x = self._transform(self._blocks(ns), a["full_params"])
             dist = [self._nearest_dist(x, i, rows) for i, rows in enumerate(a["references"])]
-            diag.update(shapeOk=shape["model_like"], winner=model_ids[first],
+            diag.update(shapeOk=shape["model_like"], uniqueValues=shape.get("unique_values", 0),
+                        winner=model_ids[first],
                         runnerUp=model_ids[second], margin=round(rank[first]-rank[second],5),
                         closest=model_ids[dist.index(min(dist))], distance=round(min(dist),6),
                         scores={m:round(rank[j],6) for j,m in enumerate(model_ids)})

@@ -224,12 +224,12 @@ def test_backend_geo_sync_updates_on_ip_change_and_manual_override_holds():
             res = client.post('/api/geo/toggle', json={'enabled': True})
             assert res.status_code == 200
             assert _wait_for(
-                lambda: state.weather == 'foggy' and state.season == 'winter'
+                lambda: state.weather == 'cloudy' and state.season == 'winter'
                 and not state.geo_syncing
             )
             assert state.auto_weather is True
             assert state.geo_snapshot['location_name'] == '广州 · 天河区'
-            assert state.geo_snapshot['weather'] == 'foggy'
+            assert state.geo_snapshot['weather'] == 'cloudy'
     finally:
         state.stop()
         if state.geo_service._thread is not None:

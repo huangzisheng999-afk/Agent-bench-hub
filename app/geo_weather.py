@@ -26,10 +26,15 @@ VALID_WEATHERS = (
     'clear-day',
     'cloudy',
     'rainy',
-    'foggy',
-    'thunderstorm',
     'snowy',
 )
+
+RAIN_LEVELS = ('light', 'moderate', 'heavy')
+
+
+def normalize_weather(value):
+    return value if value in VALID_WEATHERS else 'clear-day'
+
 
 DEFAULT_REFRESH_SECONDS = 900.0
 MIN_MANUAL_INTERVAL_SECONDS = 5.0
@@ -85,8 +90,8 @@ _WMO_MAP = {
     1: ('clear-day', '大部晴朗'),
     2: ('cloudy', '局部多云'),
     3: ('cloudy', '阴天多云'),
-    45: ('foggy', '薄雾'),
-    48: ('foggy', '冻雾'),
+    45: ('cloudy', '多云'),
+    48: ('cloudy', '阴冷多云'),
     51: ('rainy', '小毛毛雨'),
     53: ('rainy', '毛毛雨'),
     55: ('rainy', '密毛毛雨'),
@@ -106,9 +111,9 @@ _WMO_MAP = {
     82: ('rainy', '强阵雨'),
     85: ('snowy', '小阵雪'),
     86: ('snowy', '大阵雪'),
-    95: ('thunderstorm', '雷阵雨'),
-    96: ('thunderstorm', '雷暴伴小冰雹'),
-    99: ('thunderstorm', '强雷暴伴冰雹'),
+    95: ('rainy', '强降雨'),
+    96: ('rainy', '强降雨伴冰雹'),
+    99: ('rainy', '暴雨伴冰雹'),
 }
 
 
@@ -134,10 +139,10 @@ def resolve_season(when=None, latitude=None):
 
 
 def map_wmo_to_weather(code, *, is_day=True):
-    """Map a WMO weather code to one of the 6 supported Bench weather modes."""
+    """Map a WMO weather code to one of the four supported Bench weather modes."""
     try:
         code_int = int(code)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return ('cloudy', '多云')
     if code_int in _WMO_MAP:
         return _WMO_MAP[code_int]
@@ -146,9 +151,9 @@ def map_wmo_to_weather(code, *, is_day=True):
     if 70 <= code_int <= 79 or 85 <= code_int <= 89:
         return ('snowy', '降雪')
     if 90 <= code_int <= 99:
-        return ('thunderstorm', '雷阵雨')
+        return ('rainy', '强降雨')
     if 40 <= code_int <= 49:
-        return ('foggy', '薄雾')
+        return ('cloudy', '多云')
     return ('cloudy', '多云')
 
 

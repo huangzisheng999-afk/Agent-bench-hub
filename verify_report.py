@@ -29,8 +29,15 @@ def verify(envelope):
              source=r['referenceSource'],checks=[x['value'] for x in r['checks']])
     if r['engine']=='dubias':
         seq=r['challengeEvidence']
-        expect(sum(bool(x['accepted']) for x in seq)==r['samplesValid'],'数值计数不符')
-        expect(r['calibration']['quality']==(S.number_quality(seq) or 'ok'),'数列质量不符')
+        six = r['profile']=='six'
+        valid = sum(S._row_valid(x) for x in seq) if six else sum(bool(x['accepted']) for x in seq)
+        expect(valid==r['samplesValid'],'数值计数不符')
+        reason = S.number_quality(seq, min_valid=S.SIX_CHECKS_MIN_VALID if six else 3)
+        partial = six and valid < len(seq)
+        expected_quality = reason or ('partial' if partial else 'ok')
+        expect(r['calibration']['quality']==expected_quality,'数列质量不符')
+        if six and (reason or partial or any(x.get('raw_out_of_range_count',0) for x in seq)):
+            expect(r['verdict']!='MATCHED_CLAIMED' and not r.get('canSnapshot'), '异常样本不能确认身份或保存快照')
         expect(len(seq)<=r['samplesRequested'],'超出预期题数')
         if len(seq)>=3 and r.get('rankMargin') is not None:
             t=r['topMatches']
@@ -48,7 +55,7 @@ def verify(envelope):
             expect(a['batchTops'][i]==(scores[0]['model'] if scores else ''),'批次首选不符')
             if len(scores)>=2:
                 expect(round(scores[0]['score']-scores[1]['score'],5)==b['margin'],'批次分差不符')
-        expect((a['batchTops'][0]!=a['batchTops'][1])==a['batchConflict'],'批次比较不符')
+        expect(bool(all(a['batchTops']) and a['batchTops'][0]!=a['batchTops'][1])==a['batchConflict'],'批次比较不符')
         if r['verdict']=='SUSPECTED_ROUTING':
             families=[{S.family(x.get('winner')) for x in batch if x.get('shapeOk')}
                       for batch in (seq[:3],seq[3:])]
@@ -63,7 +70,10 @@ def verify(envelope):
             items=a[col]
             expect(len(items)==expected and all(type(x['passed']) in (type(None),bool) for x in items),'判分项不完整')
             graded=[x['passed'] for x in items if x['passed'] is not None]
-            summary=f'{sum(graded)}/{len(graded)} 通过' if graded else '缺测'
+            label='缺测过多' if len(graded)*2<expected else '通过'
+            summary=f'{sum(graded)}/{len(graded)} {label}' if graded else '缺测'
+            if len(graded)*2<expected:
+                expect(r['checks'][index]['level']=='异常','缺测等级不符')
             expect(summary==r['checks'][index]['value'],'通过数不符')
             out[col]=dict(passed=sum(graded),valid=len(graded),missing=expected-len(graded))
         kb=a.get('knowledge')

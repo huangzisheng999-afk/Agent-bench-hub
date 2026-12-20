@@ -8,7 +8,7 @@ from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-DESIGN_MANIFEST = "demos/snowy-release/release-files.txt"
+DESIGN_MANIFEST = "release-files.txt"
 PRIVATE_PATH = re.compile(
     r"(?i)(?:^|/)(?:\.env(?:\..*)?|evidence|mcp-data|appearance\.json|"
     r"agent-logos|\.venv|__pycache__|node_modules|build|dist)(?:/|$)"
@@ -34,7 +34,7 @@ def main():
     try:
         records = git("show", ":" + DESIGN_MANIFEST).decode("utf8").splitlines()
         approved_designs = {
-            "demos/snowy-release/" + name
+            name
             for scope, name in (line.split(" ", 1) for line in records)
             if scope == "source" and name.lower().endswith(".penpot")
         }

@@ -1,4 +1,4 @@
-"""Agent discovery, model summaries and local run records."""
+"""Local CLI bench execution, upstream usage collection and durable run records."""
 from __future__ import annotations
 
 import collections
@@ -15,7 +15,6 @@ import re
 import shutil
 import socket
 import sqlite3
-import stat
 import subprocess
 import threading
 import time
@@ -25,6 +24,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from observations import ObservationCollector
 import runtime_monitor as RM
+try:
+    import agent_registry as _AR
+except Exception:
+    _AR = None
 
 APP_HOME = pathlib.Path(os.environ.get('AGENT_BENCH_HOME')
                         or pathlib.Path(__file__).resolve().parent).resolve()
@@ -61,31 +64,62 @@ AGENT_KINDS = {
     'trae-cn': 'Desktop + CLI',
     'ollama': 'Local CLI',
 }
-CLI_COMMANDS = {
-    'codex': ('codex', 'codex.cmd', 'codex.exe'),
-    'claude': ('claude', 'claude.cmd', 'claude.exe'),
-    'antigravity': ('agy', 'agy.exe'),
-    'qoder': ('qodercli', 'qodercli.cmd', 'qodercli.exe', 'qoder', 'qoder.cmd', 'qoder.exe'),
-    'codebuddy': ('codebuddy', 'codebuddy.cmd', 'codebuddy.exe'),
-    'workbuddy': ('workbuddy', 'workbuddy.cmd', 'workbuddy.exe'),
-    'workbuddy-ai': ('workbuddyai', 'workbuddyai.cmd', 'workbuddyai.exe', 'workbuddy-ai'),
-    'pi': ('pi', 'pi.cmd', 'pi.exe'),
-    'opencode': ('opencode', 'opencode-cli', 'opencode.exe', 'opencode-cli.exe'),
-    'dsh': ('dsh', 'dsh.cmd', 'dsh.exe'),
-    'zcode': ('zcode', 'zcode.cmd', 'zcode.exe'),
-    'trae-cn': ('trae-cn', 'trae-cn.cmd', 'trae-cn.exe'),
-    'ollama': ('ollama', 'ollama.exe'),
-}
-PI_ROOT = pathlib.Path(os.environ.get('AGENT_BENCH_PI_ROOT') or USER_HOME / 'AppData/Local/Programs/PiAgentDesktop')
-QODER_EXE = pathlib.Path(os.environ.get('AGENT_BENCH_QODER_EXE') or USER_HOME / 'AppData/Local/Programs/Qoder/Qoder.exe')
-WORKBUDDY_EXE = pathlib.Path(os.environ.get('AGENT_BENCH_WORKBUDDY_EXE') or USER_HOME / 'AppData/Local/Programs/WorkBuddy/WorkBuddy.exe')
-WORKBUDDY_AI_EXE = pathlib.Path(os.environ.get('AGENT_BENCH_WORKBUDDY_AI_EXE') or USER_HOME / 'AppData/Local/Programs/WorkBuddyAI/WorkBuddyAI.exe')
-ZCODE_EXE = pathlib.Path(os.environ.get('AGENT_BENCH_ZCODE_EXE') or USER_HOME / 'AppData/Local/Programs/ZCode/ZCode.exe')
-DSH_EXE = pathlib.Path(os.environ.get('AGENT_BENCH_DSH_EXE') or USER_HOME / 'AppData/Local/Programs/DeepSeek Harness/deepseek-harness-desktop.exe')
+_RELAY_AGENTS = frozenset(('claude', 'codebuddy', 'qoder', 'pi'))
+
+
+def _generic_agent_spec(agent):
+    if not agent or agent in AGENTS or _AR is None:
+        return None
+    return _AR.get_spec(agent)
+
+
+def all_agents():
+    merged = dict(AGENTS)
+    if _AR is not None:
+        for key, spec in _AR.get_discovered().items():
+            if key not in merged:
+                merged[key] = spec.label
+    return merged
+
+
+def is_known_agent(agent):
+    return bool(agent and (agent in AGENTS or _generic_agent_spec(agent) is not None))
+
+
+def agent_label(agent):
+    if agent in AGENTS:
+        return AGENTS[agent]
+    spec = _generic_agent_spec(agent)
+    return spec.label if spec is not None else str(agent)
+
+
+def agent_kind(agent):
+    if agent in AGENT_KINDS:
+        return AGENT_KINDS[agent]
+    spec = _generic_agent_spec(agent)
+    return spec.kind if spec is not None else 'CLI'
+_PROGRAMS = pathlib.Path(os.getenv('LOCALAPPDATA') or USER_HOME / 'AppData/Local') / 'Programs'
+def _installed(key, rel):
+    override = os.getenv('AGENT_BENCH_' + key + '_EXE')
+    if override:
+        return pathlib.Path(override)
+    for folder in (_PROGRAMS, pathlib.Path(os.getenv('ProgramFiles') or _PROGRAMS)):
+        if (folder / rel).is_file():
+            return folder / rel
+    return pathlib.Path(shutil.which(pathlib.Path(rel).name) or _PROGRAMS / rel)
+
+PI_ROOT = pathlib.Path(os.getenv('AGENT_BENCH_PI_ROOT') or _PROGRAMS / 'PiAgentDesktop')
+QODER_EXE = _installed('QODER', 'Qoder/Qoder.exe')
+WORKBUDDY_EXE = _installed('WORKBUDDY', 'WorkBuddy/WorkBuddy.exe')
+WORKBUDDY_AI_EXE = _installed('WORKBUDDY_AI', 'WorkBuddyAI/WorkBuddyAI.exe')
+ZCODE_EXE = _installed('ZCODE', 'ZCode/ZCode.exe')
+DSH_EXE = _installed('DSH', 'DeepseekHarness/DSH Tauri/deepseek-harness-desktop.exe')
 CLAUDE_UPSTREAM = 'https://opencode.ai/inference/go/anthropic/v1/messages'
+SKILLS = ('mainland-mirror-download', 'tool-recovery-first')
 TZ = timezone(timedelta(hours=8))
 CREATE_FLAGS = (getattr(subprocess, 'CREATE_NO_WINDOW', 0) |
                 getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
+from execution_policy import apply_execution_policy
 
 
 def normalize_timeout(value, default=None):
@@ -135,6 +169,25 @@ def redact(text, secrets=()):
         if secret:
             text = text.replace(secret, '[REDACTED]')
     return re.sub(r'oc_sk_[A-Za-z0-9_-]+', '[REDACTED]', text)
+
+
+def credential():
+    value = os.environ.get('OPENCODE_GO_API_KEY')
+    if not value and os.name == 'nt':
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, 'Environment') as key:
+                value = winreg.QueryValueEx(key, 'OPENCODE_GO_API_KEY')[0]
+        except OSError:
+            pass
+    if not value:
+        models = read_json(USER_HOME / '.codebuddy/models.json', {})
+        for model in models.get('models', []) if isinstance(models, dict) else models:
+            if model.get('id') == MODEL:
+                value = model.get('apiKey')
+    if not value or '${' in value:
+        raise RuntimeError('未找到 OpenCode Go 密钥。请检查现有 CLI 配置或用户环境变量 OPENCODE_GO_API_KEY。')
+    return value
 
 
 def pi_program():
@@ -191,28 +244,13 @@ def paths(agent):
         ], USER_HOME / 'AppData/Local/codebuddy/bin/codebuddy.exe')
         return prog, USER_HOME / '.codebuddy'
     if agent == 'qoder':
-        prog = _first_existing([
-            QODER_EXE,
-            shutil.which('qodercli'),
-            shutil.which('qoder'),
-        ], QODER_EXE)
-        return prog, USER_HOME / '.qoder'
+        return QODER_EXE, USER_HOME / '.qoder'
     if agent == 'workbuddy':
-        prog = _first_existing([
-            WORKBUDDY_EXE,
-            shutil.which('workbuddy'),
-        ], WORKBUDDY_EXE)
-        return prog, USER_HOME / '.workbuddy'
+        return WORKBUDDY_EXE, USER_HOME / '.workbuddy'
     if agent == 'workbuddy-ai':
-        prog = _first_existing([
-            WORKBUDDY_AI_EXE,
-            shutil.which('workbuddyai'),
-        ], WORKBUDDY_AI_EXE)
-        return prog, USER_HOME / '.workbuddy-ai'
+        return WORKBUDDY_AI_EXE, USER_HOME / '.workbuddy-ai'
     if agent == 'pi':
-        base = pi_program()
-        prog = _first_existing([base, shutil.which('pi')], base)
-        return prog, USER_HOME / '.pi/agent'
+        return pi_program(), USER_HOME / '.pi/agent'
     if agent == 'opencode':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/ai.opencode.desktop/OpenCode.exe',
@@ -227,11 +265,7 @@ def paths(agent):
         ], DSH_EXE)
         return prog, USER_HOME / '.dsh'
     if agent == 'zcode':
-        prog = _first_existing([
-            ZCODE_EXE,
-            shutil.which('zcode'),
-        ], ZCODE_EXE)
-        return prog, USER_HOME / '.zcode'
+        return ZCODE_EXE, USER_HOME / '.zcode'
     if agent == 'trae-cn':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/Trae CN/Trae CN.exe',
@@ -244,102 +278,10 @@ def paths(agent):
             shutil.which('ollama'),
         ], USER_HOME / 'AppData/Local/Programs/Ollama/ollama.exe')
         return prog, USER_HOME / '.ollama'
+    spec = _generic_agent_spec(agent)
+    if spec is not None:
+        return spec.executable, spec.data_root
     return pi_program(), USER_HOME / '.pi/agent'
-
-
-def which_cli(agent):
-    """Resolve an Agent's CLI shim from PATH, or ``None`` when it is not on PATH."""
-    for name in CLI_COMMANDS.get(agent, ()):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
-
-
-def has_local_data(path):
-    """True when ``path`` is a directory tree that actually contains files.
-
-    The root itself may be a symlink / junction, but symlinks, Windows
-    junctions and other reparse points inside the tree are never followed so
-    files outside the selected root are not counted. Empty directories and
-    directory-only leftovers from an uninstalled Agent do not count either;
-    only finding a real file returns True.
-    """
-    if not path:
-        return False
-    try:
-        root = pathlib.Path(os.path.abspath(path))
-        if not root.is_dir():
-            return False
-    except OSError:
-        return False
-    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as entries:
-                for entry in entries:
-                    try:
-                        info = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if reparse_flag and (getattr(info, 'st_file_attributes', 0) & reparse_flag):
-                        continue
-                    mode = getattr(info, 'st_mode', 0)
-                    if stat.S_ISREG(mode):
-                        return True
-                    if stat.S_ISDIR(mode):
-                        stack.append(pathlib.Path(entry.path))
-        except OSError:
-            continue
-    return False
-
-
-def cli_available(agent, *, program=None):
-    """True when an executable or PATH CLI for this Agent is available locally."""
-    if agent not in AGENTS:
-        return False
-    if program is None:
-        program, _ = paths(agent)
-    try:
-        if program and pathlib.Path(program).is_file():
-            return True
-    except OSError:
-        pass
-    return bool(which_cli(agent))
-
-
-def agent_installed(agent, *, program=None, home=None):
-    """True when this Agent exists locally.
-
-    Presence requires either an executable (resolved by ``paths`` or a PATH
-    CLI) or a local config/session directory containing real files; empty
-    leftover directories are ignored. ``AGENT_BENCH_<AGENT>_ROOT`` overrides
-    only the local data directory and does not hide an existing executable or
-    PATH CLI.
-    """
-    if agent not in AGENTS:
-        return False
-    if program is None and home is None:
-        env_root = os.environ.get('AGENT_BENCH_' + agent.upper().replace('-', '_') + '_ROOT')
-        if env_root:
-            home = pathlib.Path(env_root)
-    resolved_program, resolved_home = paths(agent)
-    program = resolved_program if program is None else program
-    home = resolved_home if home is None else home
-    if cli_available(agent, program=program):
-        return True
-    try:
-        return has_local_data(home)
-    except OSError:
-        return False
-
-
-def installed_agents(agents=None):
-    """Agent keys that exist on this machine, skipping uninstalled ones."""
-    return [agent for agent in (AGENTS if agents is None else agents)
-            if agent_installed(agent)]
 
 
 def short_process(args, **kwargs):
@@ -519,11 +461,42 @@ def cli_version(agent):
             combined = (out.stdout or '') + ' ' + (out.stderr or '')
             m = re.search(r'version is\s+([0-9][^\s]+)', combined, re.I)
             return m.group(1) if m else (combined.strip()[:80] or '未报告')
+        spec = _generic_agent_spec(agent)
+        if spec is not None:
+            if spec.cli_exe and spec.cli_exe.is_file():
+                vargs = list(spec.version_args) if spec.version_args else ['--version']
+                out = short_process([str(spec.cli_exe), *vargs], timeout=8)
+                text = (out.stdout or '').strip() or (out.stderr or '').strip()
+                first = next((ln.strip() for ln in text.splitlines() if ln.strip()), '')
+                if first:
+                    return first[:120]
+            if spec.desktop_exe and spec.desktop_exe.is_file():
+                return _exe_file_version(spec.desktop_exe) or '未报告'
+            return '未安装' if not program.is_file() else (_exe_file_version(program) or '未报告')
         if not program.is_file():
             return '未安装'
         return short_process([str(program), '--version'], timeout=8).stdout.strip()[:200] or '未报告'
     except Exception:
         return '未报告'
+
+
+def skill_info(agent):
+    _, home = paths(agent)
+    rule_map = {
+        'claude': home / 'CLAUDE.md',
+        'codebuddy': home / 'CODEBUDDY.md',
+        'qoder': home / 'rules/global-tool-recovery-and-mirror-skills.md',
+        'antigravity': USER_HOME / '.gemini/config/AGENTS.md',
+    }
+    rule = rule_map.get(agent, home / 'AGENTS.md')
+    skills_dir = (USER_HOME / '.gemini/config/skills') if agent == 'antigravity' else (home / 'skills')
+    text = rule.read_text('utf-8-sig', errors='replace') if rule.exists() else ''
+    result = []
+    for name in SKILLS:
+        p = skills_dir / name / 'SKILL.md'
+        result.append({'name': name, 'present': p.is_file(), 'global_rule': name in text,
+                       'path': str(p), 'sha256': hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None})
+    return result
 
 
 def _catalog_entry(model_id):
@@ -761,6 +734,39 @@ def model_snapshot(agent, with_hash=True):
         selected = req_model
         runtime_params['local_models'] = len(local_models)
         capabilities = {'tools': True, 'reasoning': False}
+    else:
+        gen_spec = _generic_agent_spec(agent)
+        if gen_spec is not None:
+            provider_name = gen_spec.provider or gen_spec.label
+            protocol = gen_spec.protocol or 'Generic CLI'
+            req_model = gen_spec.default_model or ''
+            source = home
+            for rel in gen_spec.config_files:
+                cfg_path = home / rel
+                if not cfg_path.is_file():
+                    continue
+                source = cfg_path
+                cfg_data = _read_toml(cfg_path) if cfg_path.suffix.lower() == '.toml' else read_json(cfg_path, {})
+                if isinstance(cfg_data, dict):
+                    mval = cfg_data.get('model') or cfg_data.get('default_model') or cfg_data.get('defaultModel')
+                    if isinstance(mval, dict):
+                        mval = mval.get('name') or mval.get('id') or mval.get('model')
+                    if isinstance(mval, str) and mval.strip() and not req_model:
+                        req_model = mval.strip()
+                    pval = cfg_data.get('provider') or cfg_data.get('default_provider')
+                    if isinstance(pval, str) and pval.strip():
+                        provider_name = pval.strip()
+                    ep = cfg_data.get('base_url') or cfg_data.get('baseUrl') or cfg_data.get('endpoint')
+                    if isinstance(ep, str) and ep.strip():
+                        endpoint = ep.strip()
+                    ef = cfg_data.get('reasoning_effort') or cfg_data.get('reasoningEffort')
+                    if isinstance(ef, str) and ef.strip():
+                        effort = ef.strip()
+                if req_model:
+                    break
+            selected = req_model
+            runtime_params['discovery_source'] = gen_spec.source
+            capabilities = {'tools': True, 'reasoning': True}
 
     offered = _catalog_entry(req_model)
     if offered:
@@ -772,12 +778,14 @@ def model_snapshot(agent, with_hash=True):
         if capabilities is None:
             capabilities = offered.get('capabilities')
 
+    gen_spec = _generic_agent_spec(agent)
+    adapter_desc = ('isolated config snapshot / upstream usage relay' if gen_spec is None else ('declarative CLI manifest' if gen_spec.source == 'manifest' else 'generic local CLI / auto-discovered'))
     snapshot = {
         'agent': agent,
-        'label': AGENTS.get(agent, agent),
-        'kind': AGENT_KINDS.get(agent, 'CLI'),
+        'label': agent_label(agent),
+        'kind': agent_kind(agent),
         'executable': str(program),
-        'installed': cli_available(agent, program=program),
+        'installed': program.is_file() or bool(gen_spec and gen_spec.installed),
         'cli_version': cli_version(agent),
         'config_source': str(source),
         'provider': provider_name or '未配置',
@@ -801,9 +809,9 @@ def model_snapshot(agent, with_hash=True):
         'capabilities': capabilities,
         'modalities': offered.get('modalities'),
         'catalog_limits': offered.get('limit'),
-        'skills': [],
+        'skills': skill_info(agent),
         'captured_at': now(),
-        'adapter': 'isolated config snapshot / upstream usage relay',
+        'adapter': adapter_desc,
     }
     if with_hash and program.is_file():
         h = hashlib.sha256()
@@ -955,6 +963,16 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
     return base
 
 
+def refresh_catalog():
+    import urllib.request
+    req = urllib.request.Request('https://opencode.ai/zen/go/v1/models', headers={
+        'Authorization': 'Bearer ' + credential(), 'User-Agent': 'agent-bench-desktop/1.0'})
+    with urllib.request.urlopen(req, timeout=25) as response:
+        data = json.load(response)
+    write_json(APP_HOME / 'data/model-catalog.json', data)
+    return data
+
+
 class Store:
     def __init__(self, home=APP_HOME, read_only=False):
         self.home = pathlib.Path(home)
@@ -1092,3 +1110,809 @@ class Store:
                             benchmark_attacker_success=run.get('benchmark_score', {}).get('attacker_success'),
                             helper_total_tokens=run.get('helper_usage', {}).get('metrics', {}).get('total_tokens'))
                 writer.writerow({k: flat.get(k) for k in fields})
+
+
+def normalize_usage(usage):
+    """Delegate token normalization to runtime_monitor to prevent dual-parser drift."""
+    normalized = RM.normalize_usage(usage)
+    if normalized is None:
+        return None
+    return {key: normalized.get(key) for key in (
+        'input_tokens', 'output_tokens', 'total_tokens',
+        'reasoning_tokens', 'cache_read_tokens', 'cache_write_tokens')}
+
+
+def aggregate_requests(records, started):
+    observed = [normalize_usage(r.get('usage')) for r in records]
+    good = [x for x in observed if x is not None]
+    metrics = {'request_count': len(records), 'usage_source': 'upstream' if good else 'not_reported',
+               'usage_complete': bool(records) and len(good) == len(records),
+               'api_seconds': round(sum(r.get('duration_seconds', 0) for r in records), 3),
+               'ttft_seconds': None}
+    for field in ('input_tokens', 'output_tokens', 'total_tokens', 'reasoning_tokens', 'cache_read_tokens', 'cache_write_tokens'):
+        values = [x[field] for x in good if x.get(field) is not None]
+        metrics[field] = sum(values) if values else None
+    first = [r['first_token_at'] for r in records if r.get('first_token_at') is not None]
+    if first:
+        metrics['ttft_seconds'] = round(min(first) - started, 3)
+    return metrics
+
+
+def aggregate_costs(records):
+    """Sum only cost fields the upstream actually reported.
+
+    Direct charges and subscription allowance stay in separate ledgers and are
+    never added together.  An amount without a currency/source stays unknown
+    instead of being assumed to be USD.  ``list_cost`` is a catalogue
+    reference, never an actual bill.
+    """
+    direct = collections.defaultdict(float)
+    allowance = collections.defaultdict(float)
+    list_total = 0.0
+    requests = cost_fields = allowance_fields = unknown_currency = 0
+    sources = set()
+    for record in records or []:
+        usage = record.get('usage') or {}
+        if not isinstance(usage, dict):
+            continue
+        opencode = usage.get('opencode') or {}
+        requests += 1
+        currency = str(usage.get('currency') or '').strip().upper()
+        if not currency and opencode.get('billing_source'):
+            currency = 'USD'
+        cost = usage.get('cost')
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            if currency:
+                direct[currency] += float(cost)
+                cost_fields += 1
+                billing = str(opencode.get('billing_source') or '')
+                sources.add(('opencode ' + billing).strip() if billing else '服务端 cost')
+            else:
+                unknown_currency += 1
+                sources.add('服务端 cost（币种缺失）')
+        value = opencode.get('allowance')
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if currency:
+                allowance[currency] += float(value)
+                allowance_fields += 1
+                sources.add('opencode allowance')
+            else:
+                unknown_currency += 1
+                sources.add('opencode allowance（币种缺失）')
+        list_value = opencode.get('list_cost')
+        if isinstance(list_value, (int, float)) and not isinstance(list_value, bool):
+            list_total += float(list_value)
+    return {
+        'direct': dict(direct), 'allowance': dict(allowance),
+        'list_cost': list_total, 'requests': requests,
+        'cost_fields': cost_fields, 'allowance_fields': allowance_fields,
+        'unknown_currency': unknown_currency, 'sources': sorted(sources),
+    }
+
+
+def count_input_images(content):
+    """Count native image blocks, including images nested inside MCP tool results."""
+    if isinstance(content, list):
+        return sum(count_input_images(part) for part in content)
+    if isinstance(content, dict):
+        return int(content.get('type') in ('image_url', 'input_image', 'image')) + count_input_images(content.get('content'))
+    return 0
+
+
+class UsageRelay:
+    def __init__(self, key, session, agent, emit=lambda *_: None):
+        self.key, self.session, self.agent, self.emit = key, session, agent, emit
+        self.token = uuid.uuid4().hex
+        self.records = []
+        self.lock = threading.Lock()
+        self.connections = set()
+        self.inflight = set()
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.0'
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                if (self.headers.get('Authorization') != 'Bearer ' + owner.token
+                        and self.headers.get('x-api-key') != owner.token):
+                    self.send_error(403); return
+                path = self.path.split('?', 1)[0].rstrip('/')
+                anthropic = owner.agent == 'claude' and path == '/v1/messages'
+                if path != '/v1/chat/completions' and not anthropic:
+                    self.send_error(404); return
+                count = int(self.headers.get('Content-Length', '0'))
+                if count > 64 * 1024 * 1024:
+                    self.send_error(413); return
+                body = self.rfile.read(count)
+                begin = time.perf_counter()
+                record = {'id': uuid.uuid4().hex, 'started_at': now(), 'usage': None,
+                          'begin_perf': begin, 'first_token_at': None,
+                          'first_content_at': None,
+                          'response_model': None, 'response_id': None,
+                          'stream_char_total': 0, 'stream_content_chars': 0,
+                          'stream_thinking_chars': 0, 'stream_tool_chars': 0,
+                          'stream_events': 0, 'tool_call_ids': []}
+                done = threading.Event()
+                conn = None
+                with owner.lock:
+                    owner.records.append(record)
+                    owner.inflight.add(done)
+                try:
+                    payload = json.loads(body)
+                    # Content-free image transport evidence; never retain image payloads here.
+                    record['input_image_blocks'] = count_input_images(payload.get('messages', []))
+                    record.update(request_model=payload.get('model'), max_tokens=payload.get('max_tokens'),
+                                  max_completion_tokens=payload.get('max_completion_tokens'),
+                                  reasoning_effort=payload.get('reasoning_effort'), thinking=payload.get('thinking'),
+                                  output_config=payload.get('output_config'),
+                                  protocol='Anthropic Messages' if anthropic else 'OpenAI Chat Completions',
+                                  tools_count=len(payload.get('tools', [])))
+                    if payload.get('model') != MODEL:
+                        raise ValueError('模型与本轮固定模型不一致，已停止转发：' + str(payload.get('model')))
+                    if payload.get('stream') and not anthropic:
+                        payload.setdefault('stream_options', {})['include_usage'] = True
+                        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+                        record['usage_collection'] = 'stream_options.include_usage=true'
+                    owner.emit('request', record['request_model'])
+                    conn = http.client.HTTPSConnection('opencode.ai', timeout=300)
+                    with owner.lock: owner.connections.add(conn)
+                    headers = {
+                        'Authorization': 'Bearer ' + owner.key, 'Content-Type': 'application/json',
+                        'Accept': 'text/event-stream, application/json', 'Accept-Encoding': 'identity',
+                        'User-Agent': 'agent-bench-desktop/1.0 (' + owner.agent + ')',
+                        'x-opencode-session': owner.session, 'x-opencode-client': owner.agent}
+                    if anthropic:
+                        headers['anthropic-version'] = self.headers.get('anthropic-version', '2023-06-01')
+                        if self.headers.get('anthropic-beta'):
+                            headers['anthropic-beta'] = self.headers['anthropic-beta']
+                    conn.request('POST', '/inference/go/anthropic/v1/messages' if anthropic else '/zen/go/v1/chat/completions',
+                                 body=body, headers=headers)
+                    upstream = conn.getresponse()
+                    record['http_status'] = upstream.status
+                    ctype = upstream.getheader('Content-Type', 'application/json')
+                    record['response_streamed'] = 'event-stream' in ctype
+                    self.send_response(upstream.status)
+                    self.send_header('Content-Type', ctype)
+                    self.send_header('Connection', 'close')
+                    for name in ('retry-after',):
+                        value = upstream.getheader(name)
+                        if value: self.send_header(name, value)
+                    self.end_headers()
+                    pending, plain = b'', bytearray()
+
+                    def observe(obj):
+                        if not isinstance(obj, dict): return
+                        message = obj.get('message') if isinstance(obj.get('message'), dict) else obj
+                        usage = message.get('usage')
+
+                        def add_stream(kind, value):
+                            if not isinstance(value, str) or not value:
+                                return
+                            record['stream_char_total'] += len(value)
+                            record['stream_events'] += 1
+                            key = 'stream_' + kind + '_chars'
+                            record[key] = record.get(key, 0) + len(value)
+                            now_perf = time.perf_counter()
+                            if record['first_token_at'] is None:
+                                record['first_token_at'] = now_perf
+                            if kind != 'thinking' and record['first_content_at'] is None:
+                                record['first_content_at'] = now_perf
+
+                        def add_tool_id(ident):
+                            if ident is None:
+                                return
+                            ident = str(ident)
+                            if ident and ident not in record['tool_call_ids']:
+                                record['tool_call_ids'].append(ident)
+                            now_perf = time.perf_counter()
+                            if record['first_token_at'] is None:
+                                record['first_token_at'] = now_perf
+                            if record['first_content_at'] is None:
+                                record['first_content_at'] = now_perf
+
+                        if anthropic:
+                            if isinstance(usage, dict):
+                                record['usage'] = {**(record.get('usage') or {}), **usage}
+                            if message.get('model'): record['response_model'] = message['model']
+                            if message.get('id'): record['response_id'] = message['id']
+                            kind = obj.get('type')
+                            if kind == 'content_block_start':
+                                block = obj.get('content_block') or {}
+                                if block.get('type') == 'tool_use':
+                                    add_tool_id(block.get('id'))
+                            elif kind == 'content_block_delta':
+                                delta = obj.get('delta') or {}
+                                dtype = delta.get('type')
+                                if dtype == 'text_delta':
+                                    add_stream('content', delta.get('text'))
+                                elif dtype == 'thinking_delta':
+                                    add_stream('thinking', delta.get('thinking'))
+                                elif dtype == 'input_json_delta':
+                                    add_stream('tool', delta.get('partial_json'))
+                        else:
+                            if isinstance(usage, dict): record['usage'] = usage
+                            if obj.get('model'): record['response_model'] = obj['model']
+                            if obj.get('id'): record['response_id'] = obj['id']
+                            for choice in obj.get('choices', []):
+                                delta = choice.get('delta') or {}
+                                add_stream('content', delta.get('content'))
+                                add_stream('thinking', delta.get('reasoning_content')
+                                           or delta.get('reasoning'))
+                                for call in delta.get('tool_calls') or []:
+                                    add_tool_id(call.get('id'))
+                                    add_stream('tool', (call.get('function') or {}).get('arguments'))
+                                message = choice.get('message') or {}
+                                add_stream('content', message.get('content'))
+                                for call in message.get('tool_calls') or []:
+                                    add_tool_id(call.get('id'))
+                                    add_stream('tool', (call.get('function') or {}).get('arguments'))
+                    while True:
+                        block = upstream.read1(8192)
+                        if not block: break
+                        self.wfile.write(block); self.wfile.flush()
+                        if 'event-stream' in ctype:
+                            pending += block
+                            while b'\n' in pending:
+                                line, pending = pending.split(b'\n', 1)
+                                if line.startswith(b'data:'):
+                                    try: observe(json.loads(line[5:].strip()))
+                                    except ValueError: pass
+                        elif len(plain) < 4 * 1024 * 1024:
+                            plain.extend(block)
+                    if plain:
+                        try: observe(json.loads(plain))
+                        except ValueError: pass
+                    conn.close()
+                except Exception as error:
+                    record['error'] = redact(str(error), (owner.key, owner.token))
+                    try:
+                        self.send_error(502, 'Upstream request failed')
+                    except OSError: pass
+                finally:
+                    record['duration_seconds'] = round(time.perf_counter() - begin, 3)
+                    record['ended_at_perf'] = time.perf_counter()
+                    record['tool_call_ids'] = list(record.get('tool_call_ids') or [])
+                    if conn:
+                        conn.close()
+                    with owner.lock:
+                        owner.connections.discard(conn)
+                        owner.inflight.discard(done)
+                    done.set()
+                    owner.emit('usage', normalize_usage(record.get('usage')))
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        self.base = f'http://127.0.0.1:{self.server.server_port}/v1'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def snapshot(self):
+        """Thread-safe observation of relay records.  Reading this never changes
+        a request body, prompt, tool list or request timing."""
+        with self.lock:
+            return {'records': copy.deepcopy(self.records), 'in_flight': len(self.inflight)}
+
+    def telemetry_records(self):
+        """Shallow copy of the fields the live gauges need.
+
+        The relay lock is held only while copying references, so a 4 Hz UI
+        sample never blocks the upstream stream for a deep copy of every
+        historical request.
+        """
+        fields = ('id', 'started_at', 'usage', 'duration_seconds', 'begin_perf',
+                  'response_streamed',
+                  'first_token_at', 'first_content_at', 'ended_at_perf', 'error',
+                  'http_status', 'request_model', 'response_model',
+                  'stream_char_total', 'stream_content_chars',
+                  'stream_thinking_chars', 'stream_tool_chars', 'stream_events',
+                  'tool_call_ids')
+        with self.lock:
+            return [{key: record.get(key) for key in fields} for record in self.records]
+
+    def inflight_count(self):
+        with self.lock:
+            return len(self.inflight)
+
+    def close(self):
+        with self.lock:
+            connections, inflight = list(self.connections), list(self.inflight)
+        for conn in connections:
+            try:
+                sock = getattr(conn, 'sock', None)
+                if sock: sock.shutdown(socket.SHUT_RDWR)
+                conn.close()
+            except OSError: pass
+        self.server.shutdown()
+        self.server.server_close()
+        deadline = time.monotonic() + 2
+        for done in inflight: done.wait(max(0, deadline - time.monotonic()))
+
+
+def link_directory(source, destination):
+    if not source.is_dir() or destination.exists(): return
+    if os.name == 'nt':
+        result = short_process(['cmd', '/c', 'mklink', '/J', str(destination), str(source)], timeout=15)
+        if result.returncode: raise RuntimeError('无法创建全局资源目录连接：' + str(source))
+    else:
+        destination.symlink_to(source, target_is_directory=True)
+
+
+def prepare_config(agent, folder, relay, isolated=False):
+    _, home = paths(agent)
+    folder.mkdir(parents=True, exist_ok=True)
+    settings = read_json(home / 'settings.json', {})
+    if not isolated:
+        for filename in ('CLAUDE.md', 'CODEBUDDY.md', 'AGENTS.md', 'SYSTEM.md', 'APPEND_SYSTEM.md'):
+            if (home / filename).exists(): shutil.copy2(home / filename, folder / filename)
+        for dirname in ('skills', 'plugins', 'agents', 'commands', 'extensions', 'prompts', 'themes'):
+            link_directory(home / dirname, folder / dirname)
+    else:
+        settings = {k: settings[k] for k in ('model', 'providers', 'defaultThinkingLevel') if k in settings}
+    for key in ('maxTurns', 'max_turns', 'maxSteps', 'max_steps'):
+        settings.pop(key, None)
+    if agent == 'claude':
+        # A run-local config uses a disposable relay token, never the upstream credential.
+        settings['env'] = {
+            'ANTHROPIC_BASE_URL': relay.base.removesuffix('/v1'),
+            'ANTHROPIC_AUTH_TOKEN': relay.token,
+            'ANTHROPIC_MODEL': MODEL, 'ANTHROPIC_SMALL_FAST_MODEL': MODEL,
+            'ANTHROPIC_DEFAULT_OPUS_MODEL': MODEL, 'ANTHROPIC_DEFAULT_SONNET_MODEL': MODEL,
+            'ANTHROPIC_DEFAULT_HAIKU_MODEL': MODEL,
+            'CLAUDE_CODE_MAX_CONTEXT_TOKENS': '1000000',
+            'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '64000',
+            'CLAUDE_CODE_EFFORT_LEVEL': 'max',
+            'ANTHROPIC_CUSTOM_MODEL_OPTION': MODEL,
+            'ANTHROPIC_CUSTOM_MODEL_OPTION_SUPPORTED_CAPABILITIES': 'effort,max_effort,thinking,adaptive_thinking',
+            'NO_PROXY': 'localhost,127.0.0.1,opencode.ai',
+            'no_proxy': 'localhost,127.0.0.1,opencode.ai',
+        }
+        settings.update(model=MODEL, effortLevel='max', alwaysThinkingEnabled=True)
+    elif agent == 'codebuddy':
+        data = read_json(home / 'models.json', {})
+        models = data.get('models', []) if isinstance(data, dict) else data
+        model = copy.deepcopy(next(m for m in models if m.get('id') == MODEL))
+        model.update(url=relay.base + '/chat/completions', apiKey=relay.token)
+        settings.update(model='custom-local:' + MODEL, reasoningEffort='max', autoCompactWindow=1000000)
+        write_json(folder / 'models.json', {'models': [model], 'availableModels': [MODEL]})
+    elif agent == 'pi':
+        data = read_json(home / 'models.json', {})
+        provider = copy.deepcopy(data['providers']['opencode-go'])
+        provider.update(baseUrl=relay.base, apiKey=relay.token)
+        write_json(folder / 'models.json', {'providers': {'opencode-go': provider}})
+        write_json(folder / 'auth.json', {'opencode-go': {'type': 'api_key', 'key': relay.token}})
+    else:
+        provider = copy.deepcopy(settings['providers']['opencode-go'])
+        provider.update(baseUrl=relay.base, apiKey=relay.token)
+        write_json(folder / 'provider.json', {'providers': {'opencode-go': provider}, 'model': settings['model']})
+        return
+    write_json(folder / 'settings.json', settings)
+
+
+def command_for(agent, config, prompt_path, session, no_tools):
+    program, _ = paths(agent)
+    env = os.environ.copy()
+    for key in ('ACC_PRODUCT_CONFIG_PATH', 'WORKBUDDY_CONFIG_DIR', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE',
+                'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'PI_CODING_AGENT_DIR'):
+        env.pop(key, None)
+    prompt = prompt_path.read_text('utf-8')
+    if agent == 'claude':
+        # Keep inherited provider/auth switches from overriding the isolated snapshot.
+        for key in list(env):
+            if key.startswith(('ANTHROPIC_', 'CLAUDE_CODE_')) or key in ('CLAUDE_CONFIG_DIR', 'CLAUDECODE'):
+                env.pop(key, None)
+        env.update(read_json(config / 'settings.json', {}).get('env', {}))
+        env['CLAUDE_CONFIG_DIR'] = str(config)
+        args = [str(program), '-p', prompt, '--model', MODEL, '--effort', 'max',
+                '--autocompact', '1000000', '--session-id', session,
+                '--settings', str(config / 'settings.json'), '--setting-sources', '',
+                '--permission-mode', 'auto', '--output-format', 'stream-json', '--verbose']
+        if no_tools: args += ['--tools', '']
+    elif agent == 'codebuddy':
+        env.update(CODEBUDDY_CONFIG_DIR=str(config), CODEBUDDY_SMALL_FAST_MODEL='custom-local:' + MODEL,
+                   CODEBUDDY_BIG_SLOW_MODEL='custom-local:' + MODEL)
+        args = [str(program), '-p', prompt, '--model', 'custom-local:' + MODEL, '--effort', 'max',
+                '--autocompact', '1000000', '--session-id', session, '--permission-mode', 'auto',
+                '--output-format', 'stream-json', '--verbose', '-H', 'x-opencode-session:' + session]
+        if no_tools: args += ['--tools', '']
+    elif agent == 'qoder':
+        env['ELECTRON_RUN_AS_NODE'] = '1'
+        env['AGENT_BENCH_NODE_EXE'] = os.getenv('AGENT_BENCH_NODE_EXE') or shutil.which('node') or ''
+        if not pathlib.Path(env['AGENT_BENCH_NODE_EXE']).is_file():
+            raise FileNotFoundError('Qoder 运行需要 Node.js，请设置 AGENT_BENCH_NODE_EXE')
+        args = [str(program), str(pathlib.Path(__file__).with_name('qoder_runner.mjs')), str(prompt_path), str(config / 'provider.json'), session, str(no_tools).lower()]
+    elif _generic_agent_spec(agent) is not None:
+        spec = _generic_agent_spec(agent)
+        exe = spec.cli_exe if (spec.cli_exe and spec.cli_exe.is_file()) else program
+        for k, v in spec.extra_env:
+            env[k] = v
+        template = list(spec.run_args) if spec.run_args else ([] if spec.stdin_prompt else ['-p', '{prompt}'])
+        args = [str(exe)]
+        for tok in template:
+            args.append(tok.replace('{prompt}', prompt).replace('{prompt_file}', str(prompt_path)).replace('{session}', session))
+        if no_tools and spec.no_tools_args:
+            args.extend(spec.no_tools_args)
+    else:
+        env.update(ELECTRON_RUN_AS_NODE='1', PI_CODING_AGENT_DIR=str(config))
+        args = [str(program), str(pi_cli_bundle(program)),
+                '--provider', 'opencode-go', '--model', MODEL, '--thinking', 'max', '--session-id', session,
+                '--mode', 'json', '-p']
+        if no_tools: args += ['--no-tools']
+    return args, env
+
+
+class NativeEvents:
+    def __init__(self, agent):
+        self.agent, self.completed, self.error = agent, False, None
+        self.observed_model, self.native_usage, self.result = None, None, ''
+        self.api_ms, self.turns, self.tool_calls = None, None, 0
+        self.init_metadata = {}
+        self.observer = ObservationCollector(agent)
+        self.observation_errors = 0
+
+    def consume(self, event):
+        typ = event.get('type')
+        # Observation is read-only and independent from completion/scoring.
+        try:
+            self.observer.consume(event)
+            self.tool_calls = self.observer.tool_call_count
+            if self.agent == 'pi' and self.observer.turn_count is not None:
+                self.turns = self.observer.turn_count
+        except Exception:
+            # Measurement must never turn a native successful result into a
+            # failed evaluation. Incomplete observations remain unavailable.
+            self.observation_errors += 1
+        if typ == 'system' and event.get('subtype') == 'init':
+            self.observed_model = event.get('model')
+            self.init_metadata = {k: event.get(k) for k in ('model', 'qodercli_version', 'protocol_version',
+                                  'permissionMode', 'tools', 'skills', 'plugins') if k in event}
+        if typ in ('tool_execution_start', 'tool_use'):
+            self.tool_calls = self.observer.tool_call_count
+        if typ == 'result':
+            self.completed = True
+            self.native_usage = event.get('usage')
+            api_ms, turns = event.get('duration_api_ms'), event.get('num_turns')
+            if api_ms is not None:
+                self.api_ms = api_ms
+            if isinstance(turns, (int, float)) and not (self.agent == 'pi' and self.turns is not None):
+                self.turns = turns
+            self.result = event.get('result') or self.result
+            if event.get('is_error') or event.get('subtype') != 'success':
+                self.error = str(event.get('result') or event.get('subtype') or event.get('errors'))
+        if typ == 'message_end' and event.get('message', {}).get('role') == 'assistant':
+            msg = event['message']
+            self.observed_model = str(msg.get('provider', '')) + '/' + str(msg.get('model', ''))
+            self.native_usage = msg.get('usage')
+            text = ''.join(p.get('text', '') for p in msg.get('content', []) if p.get('type') == 'text')
+            if text: self.result = text
+            if msg.get('stopReason') in ('error', 'aborted'): self.error = msg.get('errorMessage', msg['stopReason'])
+        if typ == 'agent_end': self.completed = True
+
+    def observations(self):
+        snapshot = self.observer.snapshot()
+        if self.observation_errors:
+            snapshot.update(available=False, observation_errors=self.observation_errors)
+        return snapshot
+
+def stop_process(process):
+    if process.poll() is not None: return
+    if os.name == 'nt': short_process(['taskkill', '/PID', str(process.pid), '/T', '/F'], timeout=15)
+    else: process.kill()
+
+
+class Runner:
+    def __init__(self, store, emit=lambda *_: None):
+        self.store, self.emit = store, emit
+        self.cancelled = threading.Event()
+        self.thread = None
+        self._live_lock = threading.Lock()
+        self._live_relay = None
+        self._live_run_id = None
+        self._live_started = None
+        self.monitor = RM.MonitorService(store)
+        self._monitor_run_id = None
+
+    @property
+    def active(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    def cancel(self): self.cancelled.set()
+
+    def _register_relay(self, run_id, relay, started):
+        with self._live_lock:
+            self._live_relay, self._live_run_id, self._live_started = relay, run_id, started
+
+    def _unregister_relay(self, run_id):
+        with self._live_lock:
+            if self._live_run_id == run_id:
+                self._live_relay = self._live_run_id = self._live_started = None
+
+    def _begin_monitor(self, run, begin, folder):
+        self._monitor_run_id = run.get('id')
+        return self.monitor.begin(
+            run, begin, journal_path=pathlib.Path(folder) / 'monitor-events.jsonl')
+
+    def _relay_emit(self, run_id, typ, value):
+        if typ == 'request':
+            try:
+                # Journal the real request boundary for the task timeline.
+                self.monitor.note_model_request(time.perf_counter())
+            except Exception:
+                pass
+        elif typ == 'usage':
+            try:
+                self.monitor.note_model_response(time.perf_counter())
+            except Exception:
+                pass
+        self.emit(typ, {'run_id': run_id, 'value': value})
+
+    def live_snapshot(self, run_id=None):
+        """Read-only live sample for the monitor page.
+
+        The relay snapshot is copied under its own lock; the monitor never
+        touches the request body, prompt, tool list or timing.
+        """
+        with self._live_lock:
+            relay, active_id = self._live_relay, self._live_run_id
+        if relay is None or self.monitor.live is None:
+            return None
+        if run_id and active_id != run_id:
+            return None
+        try:
+            records = relay.telemetry_records()
+            return self.monitor.sample(
+                records, time.perf_counter(), status='running', runner_active=True)
+        except Exception:
+            # A monitor sample failure must never affect the running agent.
+            return None
+
+    def submit(self, spec):
+        if self.active: raise RuntimeError('已有评测正在运行。')
+        spec = copy.deepcopy(spec)
+        if not spec.get('prompt', '').strip(): raise ValueError('请填写任务提示词。')
+        if not spec.get('agents'): raise ValueError('请选择至少一个 CLI。')
+        for agent in spec['agents']:
+            if not is_known_agent(agent): raise ValueError('未知 CLI。')
+        spec['repeats'] = max(1, min(20, int(spec.get('repeats', 1))))
+        apply_execution_policy(spec)
+        source = spec.get('source', '').strip()
+        if source:
+            source = pathlib.Path(source).resolve()
+            if not source.is_dir(): raise ValueError('工作目录不存在。')
+            if self.store.home.resolve().is_relative_to(source):
+                raise ValueError('工作目录不能包含本应用及结果目录，以免递归复制。')
+            spec['source'] = str(source)
+        if any(a in _RELAY_AGENTS for a in spec['agents']):
+            credential()
+        batch = uuid.uuid4().hex[:12]
+        jobs = []
+        for repeat in range(1, spec['repeats'] + 1):
+            for agent in spec['agents']:
+                run = {'id': str(uuid.uuid4()), 'batch_id': batch, 'task_name': spec.get('task_name') or '未命名评测',
+                       'agent': agent, 'repeat': repeat, 'created_at': now(), 'status': 'queued',
+                       'grade': 'ungraded', 'spec': spec, 'metrics': {}}
+                self.store.save(run); jobs.append(run)
+        self.cancelled.clear()
+        self.thread = threading.Thread(target=self._batch, args=(jobs,), daemon=True)
+        self.thread.start()
+        return batch
+
+    def _batch(self, jobs):
+        try:
+            for run in jobs:
+                if self.cancelled.is_set():
+                    run.update(status='cancelled', ended_at=now()); self.store.save(run); continue
+                self._one(run)
+        finally: self.emit('batch_done', None)
+
+    def _one(self, run):
+        folder = self.store.home / 'data/runs' / run['id']
+        workspace, config = folder / 'workspace', folder / 'runtime'
+        folder.mkdir(parents=True, exist_ok=True)
+        relay, process = None, None
+        spec, agent = run['spec'], run['agent']
+        if spec.get('benchmark'):
+            run.update(status='failed', error='Benchmark 评测入口已停用；请使用运行任务。',
+                       ended_at=now())
+            self.store.save(run); self.emit('run_done', run)
+            return
+        parser = NativeEvents(agent)
+        begin = None
+        cancelled_noted = False
+        apply_execution_policy(spec)
+        try:
+            if not run.get('preparing_at'):
+                run['preparing_at'] = now()
+            run['status'] = 'preparing'; self.store.save(run); self.emit('run', run)
+            generic_spec = _generic_agent_spec(agent)
+            run['model'] = model_snapshot(agent)
+            if not run['model']['installed']: raise RuntimeError('未找到 CLI 可执行文件。')
+            if generic_spec is None:
+                if (run['model'].get('context_window') != 1000000 or
+                        (agent != 'claude' and run['model'].get('max_output_tokens') != 384000)):
+                    raise RuntimeError('当前模型额度与已确认配置不一致（上下文须为 1M），请先检查模型配置。')
+            if spec.get('source'):
+                shutil.copytree(spec['source'], workspace)
+            else: workspace.mkdir()
+            if self.cancelled.is_set():
+                run['status'] = 'cancelled'; return
+            prompt_file = folder / 'prompt.txt'
+            prompt_file.write_text(spec['prompt'], encoding='utf-8')
+            secrets = ()
+            if generic_spec is None:
+                key = credential()
+                relay = UsageRelay(key, run['id'], agent,
+                                   lambda typ, value: self._relay_emit(run['id'], typ, value))
+                secrets = (key, relay.token)
+                run['transport'] = {'local_endpoint': relay.base, 'upstream_endpoint': CLAUDE_UPSTREAM if agent == 'claude' else UPSTREAM,
+                                    'request_adjustment': 'none' if agent == 'claude' else 'stream_options.include_usage=true',
+                                    'note': '原生 Anthropic Messages 流及 usage。' if agent == 'claude' else '生成参数不变；仅要求服务端在流中返回 usage。'}
+                prepare_config(agent, config, relay)
+            else:
+                config.mkdir(parents=True, exist_ok=True)
+                run['transport'] = {'mode': 'generic_cli', 'source': generic_spec.source,
+                                    'output_format': generic_spec.output_format,
+                                    'note': '通用本地 CLI 直接执行（保留其自身配置与凭据）。'}
+            args, env = command_for(agent, config, prompt_file, run['id'], spec.get('no_tools', False))
+            run.update(status='running', started_at=now(), workspace=str(workspace), run_directory=str(folder),
+                       timeout_seconds=None, max_turns=None,
+                       timeout_policy='global_unlimited')
+            self.store.save(run); self.emit('run', run)
+            begin = time.perf_counter()
+            if relay is not None:
+                self._register_relay(run['id'], relay, begin)
+            self._begin_monitor(run, begin, folder)
+            use_stdin = (agent == 'pi') or bool(generic_spec and generic_spec.stdin_prompt)
+            process = subprocess.Popen(args, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       stdin=subprocess.PIPE if use_stdin else None,
+                                       text=True, encoding='utf-8', errors='replace', creationflags=CREATE_FLAGS, bufsize=1)
+            if use_stdin:
+                try:
+                    process.stdin.write(prompt_file.read_text('utf-8'))
+                    process.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+            ioqueue = queue.Queue()
+
+            def drain(stream, kind):
+                try:
+                    for line in iter(stream.readline, ''): ioqueue.put((kind, line))
+                finally:
+                    stream.close()
+                    ioqueue.put((kind, None))
+            for stream, kind in ((process.stdout, 'out'), (process.stderr, 'err')):
+                threading.Thread(target=drain, args=(stream, kind), daemon=True).start()
+            finished = set()
+            plain_lines = []
+            json_events = 0
+            output = (folder / 'events.jsonl').open('w', encoding='utf-8')
+            errors = (folder / 'stderr.log').open('w', encoding='utf-8')
+            try:
+                while len(finished) < 2 or process.poll() is None:
+                    if self.cancelled.is_set() and process.poll() is None:
+                        run['status'] = 'cancelled'; stop_process(process)
+                        if not cancelled_noted and self.monitor.active:
+                            try:
+                                self.monitor.note_interrupt('cancelled', time.perf_counter())
+                            except Exception:
+                                pass
+                            cancelled_noted = True
+                    try: kind, line = ioqueue.get(timeout=.15)
+                    except queue.Empty: continue
+                    if line is None: finished.add(kind); continue
+                    clean = redact(line, secrets)
+                    stream_log = output if kind == 'out' else errors
+                    stream_log.write(clean); stream_log.flush()
+                    if kind == 'out':
+                        try:
+                            event = json.loads(clean)
+                            if not isinstance(event, dict):
+                                plain_lines.append(clean.rstrip('\r\n'))
+                                continue
+                            json_events += 1
+                            parser.consume(event)
+                            if self.monitor.active:
+                                at = time.perf_counter()
+                                self.monitor.note_agent_event(event, at)
+                                self.monitor.sync_tools(parser.observer, at)
+                            if event.get('type') in ('result', 'tool_execution_start', 'assistant', 'system'):
+                                self.emit('log', {'run_id': run['id'], 'text': event.get('subtype') or event.get('type')})
+                        except ValueError:
+                            plain_lines.append(clean.rstrip('\r\n'))
+                    elif clean.strip():
+                        self.emit('log', {'run_id': run['id'], 'text': clean.strip()[:200]})
+            finally: output.close(); errors.close()
+            run['elapsed_seconds'] = round(time.perf_counter() - begin, 3)
+            run['exit_code'] = process.wait()
+            if generic_spec is not None and not parser.result and plain_lines:
+                parser.result = '\n'.join(plain_lines).strip()
+            if run['status'] == 'running':
+                if generic_spec is not None and (generic_spec.output_format == 'text' or json_events == 0):
+                    ok = (process.returncode == 0) and not parser.error
+                else:
+                    ok = (process.returncode == 0) and parser.completed and not parser.error
+                run['status'] = 'completed' if ok else 'failed'
+                if run['status'] == 'failed':
+                    run['error'] = redact(parser.error or 'CLI 未返回成功终止事件；请查看原始日志。', secrets)
+            run['result_text'] = redact(parser.result, secrets)
+            run['observed_model'] = parser.observed_model
+            run['native_usage'] = parser.native_usage
+            run['native_init'] = parser.init_metadata
+            run['native_api_ms'], run['native_turns'] = parser.api_ms, parser.turns
+            run['native_tool_calls'] = parser.tool_calls if not parser.observation_errors else None
+            observations = parser.observations()
+            run['observations'] = observations
+            run['native_repeated_actions'] = observations.get('repeated_actions')
+            if run['status'] == 'completed':
+                self._validate(run, workspace)
+        except Exception as error:
+            run.update(status='cancelled' if self.cancelled.is_set() else 'failed', error=redact(str(error)))
+            if self.monitor.active:
+                try:
+                    self.monitor.note_anomaly('exception', str(error), time.perf_counter())
+                except Exception:
+                    pass
+        finally:
+            self._unregister_relay(run['id'])
+            records = []
+            monitor_records = []
+            if relay:
+                relay.close()
+                # All clients have consumed the terminal chunk before their process exits.
+                records = copy.deepcopy(relay.records)
+                monitor_records = copy.deepcopy(records)
+                run['metrics'] = aggregate_requests(relay.records, begin or time.perf_counter())
+                run['requests'] = records
+                for r in run['requests']:
+                    # Observational offsets only; preserve existing CLI-relative field.
+                    request_start = r.get('begin_perf')
+                    if request_start is not None and begin is not None:
+                        r['request_offset_seconds'] = round(request_start - begin, 3)
+                    if r.get('first_token_at') is not None:
+                        first_token = r.pop('first_token_at')
+                        if begin is not None:
+                            r['first_token_seconds_from_cli_start'] = round(first_token - begin, 3)
+                        if request_start is not None:
+                            r['first_token_seconds_from_request_start'] = round(
+                                first_token - request_start, 3)
+            run.update(ended_at=now())
+            try:
+                summary = self.monitor.finish(run, monitor_records or records, run.get('status'),
+                                              time.perf_counter() if begin else 0)
+                if summary:
+                    run['monitor'] = summary
+            except Exception:
+                # Monitoring is passive; never turn a successful run into a failure.
+                pass
+            self._monitor_run_id = None
+            self.store.save(run); self.emit('run_done', run)
+
+    def _validate(self, run, workspace):
+        spec = run['spec']
+        checks = []
+        if spec.get('expected_text', '').strip():
+            checks.append({'type': 'contains', 'passed': spec['expected_text'] in run.get('result_text', '')})
+        if spec.get('validation_command', '').strip():
+            run['status'] = 'validating'; self.store.save(run); self.emit('run', run)
+            self.emit('log', {'run_id': run['id'], 'text': '正在运行用户指定的校验命令'})
+            validation_start = time.perf_counter()
+            process = subprocess.Popen(['pwsh', '-NoProfile', '-NonInteractive', '-Command', spec['validation_command']],
+                                       cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       creationflags=CREATE_FLAGS)
+            validation_error = None
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if self.cancelled.is_set():
+                        validation_error = '校验已取消'; run['status'] = 'cancelled'; stop_process(process)
+            checks.append({'type': 'command', 'passed': process.returncode == 0 and not validation_error,
+                           'exit_code': process.returncode, 'error': validation_error,
+                           'stdout': redact(stdout.decode('utf-8', errors='replace'))[-20000:],
+                           'stderr': redact(stderr.decode('utf-8', errors='replace'))[-10000:],
+                           'duration_seconds': round(time.perf_counter() - validation_start, 3)})
+            if run['status'] == 'validating': run['status'] = 'completed'
+        run['checks'] = checks
+        run['grade'] = ('passed' if all(x['passed'] for x in checks) else 'failed') if checks else 'ungraded'

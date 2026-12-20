@@ -1,4 +1,4 @@
-name: Release Agent Bench 1.1.0
+name: Release Agent Bench 1.1.1
 on:
   workflow_dispatch:
   push:
@@ -54,38 +54,16 @@ jobs:
           print(f"Standard-location Python ready: {py}")
       - name: Check release allowlist and sensitive data
         run: python tools/check_release.py
-      - name: Run main repository tests
+      - name: Check frontend syntax
         shell: pwsh
         run: |
-          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 -m pytest -q
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Backend smoke test
-        shell: pwsh
-        run: |
-          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 run_demo.py --smoke
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem web/*.js, app/*.cjs | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw $_.Name }
+          }
       - name: Build secure native WebView2 host
         run: ./host/build.ps1
         shell: pwsh
-      - name: Prepare host for the isolated snowy demo
-        shell: pwsh
-        run: |
-          $source = Join-Path $env:GITHUB_WORKSPACE 'host'
-          $target = Join-Path $env:GITHUB_WORKSPACE 'demos/snowy-release/host'
-          New-Item -ItemType Directory -Path $target -Force | Out-Null
-          foreach ($name in @('BenchWebViewHost.exe','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
-            Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $target $name) -Force
-          }
-      - name: Install pinned snowy-demo dependencies in isolated venv
-        shell: pwsh
-        run: |
-          $venv = Join-Path $env:RUNNER_TEMP 'snowy-venv'
-          & "$env:AGENT_BENCH_PYTHON" -m venv $venv
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $snowyPy = Join-Path $venv 'Scripts\python.exe'
-          & $snowyPy -m pip install --no-cache-dir -r demos/snowy-release/requirements-dev.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "SNOWY_PYTHON=$snowyPy" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
       - name: Set runner display resolution for desktop UI capture
         shell: powershell
         run: |
@@ -96,42 +74,52 @@ jobs:
           if ($scr.WorkingArea.Width -lt 1520 -or $scr.WorkingArea.Height -lt 990) {
             throw "Runner working area too small for 1480x950 capture: $($scr.WorkingArea.Width)x$($scr.WorkingArea.Height)"
           }
-      - name: Run complete offline snowy-demo acceptance suite
+      - name: Verify unified app in isolated offline profile
         shell: pwsh
         run: |
-          & "$env:SNOWY_PYTHON" -B -X utf8 demos/snowy-release/verify_offline.py
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 verify_offline.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build main Windows installer and portable ZIP
+      - name: Run installer tests with standard-location Python
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 -m pytest -q tests_installer.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Backend smoke test
+        shell: pwsh
+        run: |
+          & "$env:AGENT_BENCH_PYTHON" -B -X utf8 run_demo.py --smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build unified Windows installer and portable ZIP
         run: python tools/build_installer.py --with-wheels
-      - name: Build standalone snowy runtime and source ZIPs
-        run: python demos/snowy-release/build_release.py --output demos/snowy-release/dist
+      - name: Build allow-listed snowy runtime and source ZIPs
+        run: python build_release.py --output dist/snowy
       - name: Collect snowy assets and combine checksums
         shell: pwsh
         run: |
           $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
-          $snow = Join-Path $env:GITHUB_WORKSPACE 'demos/snowy-release/dist'
-          Copy-Item -LiteralPath (Join-Path $snow 'AgentBench-1.1.0-snowy-runtime.zip') -Destination $dist
-          Copy-Item -LiteralPath (Join-Path $snow 'AgentBench-1.1.0-snowy-source.zip') -Destination $dist
+          $snow = Join-Path $dist 'snowy'
+          Copy-Item -LiteralPath (Join-Path $snow 'AgentBench-1.1.1-snowy-runtime.zip') -Destination $dist
+          Copy-Item -LiteralPath (Join-Path $snow 'AgentBench-1.1.1-snowy-source.zip') -Destination $dist
           Get-Content -LiteralPath (Join-Path $snow 'SHA256SUMS.txt') | Add-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentBench-1.1.0-release-assets
+          name: AgentBench-1.1.1-release-assets
           path: |
-            dist/AgentBench-Setup-1.1.0-win-x64.exe
-            dist/AgentBench-1.1.0-win-x64.zip
-            dist/AgentBench-1.1.0-snowy-runtime.zip
-            dist/AgentBench-1.1.0-snowy-source.zip
+            dist/AgentBench-Setup-1.1.1-win-x64.exe
+            dist/AgentBench-1.1.1-win-x64.zip
+            dist/AgentBench-1.1.1-snowy-runtime.zip
+            dist/AgentBench-1.1.1-snowy-source.zip
             dist/SHA256SUMS.txt
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: Agent Bench 1.1.0
-          body_path: RELEASE_NOTES_1.1.0.md
+          name: Agent Bench 1.1.1
+          body_path: RELEASE_NOTES_1.1.1.md
           files: |
-            dist/AgentBench-Setup-1.1.0-win-x64.exe
-            dist/AgentBench-1.1.0-win-x64.zip
-            dist/AgentBench-1.1.0-snowy-runtime.zip
-            dist/AgentBench-1.1.0-snowy-source.zip
+            dist/AgentBench-Setup-1.1.1-win-x64.exe
+            dist/AgentBench-1.1.1-win-x64.zip
+            dist/AgentBench-1.1.1-snowy-runtime.zip
+            dist/AgentBench-1.1.1-snowy-source.zip
             dist/SHA256SUMS.txt
           generate_release_notes: false

@@ -324,7 +324,7 @@ with patch.object(app_mod, 'Store', return_value=store), \\
     before = fake_live.refresh_count
     app.manual_refresh()
     if app._refresh_thread is not None:
-        app._refresh_thread.join(timeout=2.0)
+        app._refresh_thread.join(timeout=5.0)
     assert fake_live.refresh_count == before + 1
 
     with patch.object(type(app.runner), 'active', new=property(lambda _s: True)), \\

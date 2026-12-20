@@ -36,7 +36,7 @@ def main():
             subprocess.run([sys.executable,'-B','-X','utf8',*args],cwd=ROOT,env=env,check=True,timeout=600)
         for mode in ('snow','rain','boards'):
             run(mode,'verify_instruments.py',mode)
-        run('pytest','-m','pytest','-vv','--tb=short','-p','no:cacheprovider')
+        run('pytest','-m','pytest','-vv','--tb=short','-p','no:cacheprovider','--ignore=tests_installer.py')
 
 
 if __name__=='__main__':

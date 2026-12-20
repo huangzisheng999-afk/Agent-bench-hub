@@ -1,4 +1,4 @@
-"""Run Agent Bench locally in a browser or a native WebView2 window."""
+"""Isolated Windows WebView2 + Python FastAPI Demo of Agent Runtime Monitor (Qoder GPU Shell)."""
 from __future__ import annotations
 
 import argparse
@@ -24,25 +24,12 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _resolve_port() -> int:
-    configured = os.environ.get('AGENT_BENCH_PORT', '').strip()
-    if not configured:
-        return _pick_free_port()
-    try:
-        port = int(configured)
-    except ValueError as exc:
-        raise SystemExit(f'AGENT_BENCH_PORT must be an integer, got {configured!r}') from exc
-    if not 1 <= port <= 65535:
-        raise SystemExit('AGENT_BENCH_PORT must be between 1 and 65535')
-    return port
-
-
 def _wait_server(port: int, timeout_s: float = 8.0) -> bool:
     deadline = time.monotonic() + timeout_s
     url = f'http://127.0.0.1:{port}/api/ready'
     while time.monotonic() < deadline:
         try:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=0.5) as resp:
+            with urllib.request.urlopen(url, timeout=0.5) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -58,16 +45,46 @@ def _ensure_stdio():
         sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 
 
+def read_appearance(path, season, weather):
+    import json
+    from geo_weather import RAIN_LEVELS, normalize_weather
+    try:
+        saved = json.loads(path.read_text('utf8')) if path else {}
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    if saved.get('season') in ('spring', 'summer', 'autumn', 'winter'):
+        season = saved['season']
+    variant, level = saved.get('cloudVariant'), saved.get('rainIntensity')
+    return (season, normalize_weather(saved.get('weather', weather)), saved.get('auto') is True,
+            variant if variant in ('a', 'b', 'c') else 'c',
+            level if level in RAIN_LEVELS else 'moderate')
+
+
+def _resolve_port() -> int:
+    configured = os.environ.get('AGENT_BENCH_PORT', '').strip()
+    if not configured:
+        return _pick_free_port()
+    try:
+        port = int(configured)
+    except ValueError as exc:
+        raise SystemExit(f'AGENT_BENCH_PORT must be an integer, got {configured!r}') from exc
+    if not 1 <= port <= 65535:
+        raise SystemExit('AGENT_BENCH_PORT must be between 1 and 65535')
+    return port
+
+
 def main():
     _ensure_stdio()
-    parser = argparse.ArgumentParser(description='Agent Bench · Local Agent Monitor')
-    parser.add_argument('--weather', choices=('sunny', 'cloudy', 'rainy', 'foggy', 'thunderstorm', 'snowy'),
+    parser = argparse.ArgumentParser(description='Agent Bench · WebView2 Qoder GPU Shell (Isolated Demo)')
+    parser.add_argument('--weather', choices=('clear-day', 'sunny', 'cloudy', 'rainy', 'snowy'),
                         default=None, help='Pin initial weather mode (disables auto geo weather)')
     parser.add_argument('--season', choices=('spring', 'summer', 'autumn', 'winter'),
                         default=None, help='Pin initial season')
     source_mode = parser.add_mutually_exclusive_group()
     source_mode.add_argument('--live', action='store_true',
-                             help='Enable local agent discovery and active API probes')
+                             help='Observe live local host agents (read-only; explicit opt-in)')
     source_mode.add_argument('--demo', action='store_true',
                              help='Offline: synthetic isolated demo fixtures, no weather requests or preferences')
     parser.add_argument('--superagent-config', type=Path,
@@ -82,15 +99,18 @@ def main():
     parser.add_argument('--devtools', action='store_true', help='Enable WebView2 DevTools')
     parser.add_argument('--smoke', action='store_true', help='Start backend, verify API health, and exit')
     parser.add_argument('--browser', action='store_true', help='Use the default browser instead of WebView2')
-    parser.add_argument('--geo', action='store_true', help='Allow optional IP weather lookup in live mode')
     args = parser.parse_args()
     if args.capture and args.browser:
         parser.error('--capture requires the native WebView2 host')
-    if args.superagent_config and not args.live:
-        parser.error('--superagent-config requires --live')
+    if not args.live:
+        args.demo = True
+        args.weather = args.weather or 'snowy'
+        args.season = args.season or 'winter'
 
     if not HOST_EXE.is_file() and not (args.smoke or args.browser or args.capture):
         args.browser = True
+    if not HOST_EXE.is_file() and not (args.smoke or args.browser):
+        raise FileNotFoundError(f'Missing native WebView2 host executable: {HOST_EXE}')
 
     with TemporaryDirectory(prefix='agent-bench-webview2-demo-', ignore_cleanup_errors=True) as tmp_root:
         tmp_path = Path(tmp_root)
@@ -100,39 +120,33 @@ def main():
         wv_userdata.mkdir(parents=True, exist_ok=True)
         os.environ['AGENT_BENCH_HOME'] = str(home_dir)
 
-        sys.path[:0] = [str(DEMO), str(APP)]
+        sys.path[:0] = [str(DEMO), str(APP / 'tests'), str(APP)]
         from backend_server import BenchBackendState, create_app
         from geo_weather import resolve_season
         import uvicorn
 
         weather_map = {
-            'sunny': 'clear-day', 'cloudy': 'cloudy', 'rainy': 'rainy',
-            'foggy': 'foggy', 'thunderstorm': 'thunderstorm', 'snowy': 'snowy',
+            'sunny': 'clear-day', 'clear-day': 'clear-day', 'cloudy': 'cloudy', 'rainy': 'rainy',
+            'snowy': 'snowy',
         }
-        initial_weather = weather_map.get(args.weather, 'snowy')
+        initial_weather = weather_map.get(args.weather, 'clear-day')
         initial_season = args.season or ('spring' if (args.capture or args.weather) else resolve_season())
-        use_live_host = args.live and not (args.capture or args.smoke)
-        interactive = use_live_host and not (args.weather or args.season)
+        use_live_host = not (args.demo or args.capture or args.smoke)
+        interactive = not (args.capture or args.demo or args.smoke or args.weather or args.season)
         pref = DEMO / 'appearance.json'
-        auto_weather = False
-        if interactive and pref.is_file():
-            import json
-            try:
-                saved = json.loads(pref.read_text('utf8'))
-                if saved['season'] in ('spring','summer','autumn','winter') and saved['weather'] in weather_map.values():
-                    initial_season,initial_weather = saved['season'],saved['weather']
-                    auto_weather = saved['auto'] is True
-            except (OSError,ValueError,KeyError,TypeError):
-                pass
+        initial_season, initial_weather, auto_weather, cloud_variant, rain_intensity = read_appearance(
+            pref if interactive else None, initial_season, initial_weather)
         state = BenchBackendState(
             use_live_host=use_live_host,
             initial_season=initial_season,
             initial_weather=initial_weather,
-            auto_weather=auto_weather and args.geo,
-            allow_geo_sync=interactive and args.geo,
+            auto_weather=auto_weather,
+            allow_geo_sync=interactive,
             is_capture=args.capture,
             superagent_config=args.superagent_config,
         )
+        state.cloud_variant = cloud_variant
+        state.rain_intensity = rain_intensity
         if interactive: state.preference = pref
         if args.capture and 'fingerprint-six' in args.capture_pages:
             first = None
@@ -161,14 +175,14 @@ def main():
                 return
 
             if args.browser:
-                import webbrowser
                 url = f'http://127.0.0.1:{port}/'
-                print(f'Agent Bench: {url}  (Ctrl+C to stop)', flush=True)
-                if os.environ.get('AGENT_BENCH_NO_BROWSER', '').strip().lower() not in ('1', 'true', 'yes', 'on'):
+                if os.environ.get('AGENT_BENCH_NO_BROWSER', '').strip() != '1':
+                    import webbrowser
                     webbrowser.open(url)
+                print(f'Agent Bench running at {url} (Ctrl+C to stop)', flush=True)
                 try:
                     while thread.is_alive():
-                        thread.join(timeout=0.5)
+                        time.sleep(0.25)
                 except KeyboardInterrupt:
                     pass
                 return
@@ -179,6 +193,7 @@ def main():
                 '--url', f'http://127.0.0.1:{port}/',
                 '--userdata', str(wv_userdata),
                 '--title', 'Agent Runtime Monitor',
+                '--icon', str(APP / 'agent-bench.ico'),
                 '--bg', initial_bg,
                 '--width', str(args.capture_width if args.capture else 1480),
                 '--height', str(args.capture_height if args.capture else 950),
@@ -201,4 +216,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as exc:
+        if sys.executable.lower().endswith('pythonw.exe'):
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, f'启动失败：{exc}\n请先运行 setup.cmd，检查 Python 3.14 x64 和 WebView2。', 'Agent Bench', 16)
+        raise

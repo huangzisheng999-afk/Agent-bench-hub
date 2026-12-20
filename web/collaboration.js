@@ -133,7 +133,7 @@
     });
     for (const w of data.workers) {
       group.push({
-        label:w.label, kind:w.kind, detail: [
+        label:w.label, kind:w.kind, id:w.id, detail: [
           w.active == null ? '工作端' : w.active ? '执行中 ' + w.active + ' 单' : '空闲',
           w.effort ? '默认 ' + w.effort : '',
           w.context ? (w.context % 1000 === 0 ? (w.context / 1000) + 'K' : w.context) : '',
@@ -149,11 +149,10 @@
       const left = make('div','collab-member-name');
       const avatar = editable(make('span','collab-avatar'), '成员图标底板', 'accent-bg');
       avatar.setAttribute('aria-hidden','true');
-      if (Object.hasOwn(knownAgent, member.kind) && availableLogos?.has(member.kind)) {
-        const img = make('img'); img.src = '/api/agent-logo/' + member.kind + '.png'; img.alt = '';
-        img.addEventListener('error', () => { avatar.textContent = member.label[0]; });
-        avatar.append(img);
-      } else avatar.textContent = member.label[0];
+      const product = [member.kind,member.id,member.label].map(v=>window.BenchIcons.resolve(v)).find(Boolean);
+      const icon = product && (window.BenchIcons.image(product.key,'cli','collab-product')
+        || window.BenchIcons.image(product.key,'auto','collab-product'));
+      if (icon) avatar.append(icon);
       const text = make('div');
       text.append(make('strong','',member.label), make('span','muted-label',member.detail || '—'));
       left.append(avatar, text);

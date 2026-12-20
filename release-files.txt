@@ -163,6 +163,7 @@ runtime host/Microsoft.Web.WebView2.WinForms.dll
 runtime host/WebView2Loader.dll
 runtime instrument_design.py
 runtime instrument-design.json
+runtime installer_support.py
 source measure_focus.js
 source measure_instruments.js
 runtime palette.py
@@ -204,6 +205,7 @@ source verify_instruments.py
 source verify_offline.py
 runtime verify_report.py
 source verify_superagent_integration.py
+runtime version.py
 runtime web/agent-icons.css
 runtime web/agent-icons.js
 runtime web/agenthub.css

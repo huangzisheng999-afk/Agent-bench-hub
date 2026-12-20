@@ -132,6 +132,8 @@
         const labelSpan = document.createElement('span');
         labelSpan.className = 'ui-select-option-label';
         labelSpan.textContent = text;
+        const mark=window.BenchIcons.option(inst.select.id,opt.value);
+        if (mark) item.appendChild(mark);
         item.appendChild(labelSpan);
         if (isSel) {
           item.insertAdjacentHTML('beforeend', CHECK_SVG);
@@ -286,6 +288,12 @@
         const selOpt = select.options[select.selectedIndex] || Array.from(select.options).find((o) => o.value === select.value);
         textSpan.textContent = selOpt ? selOpt.textContent : '';
         trigger.title = textSpan.textContent;
+        const mark=window.BenchIcons.option(select.id,select.value);
+        const old=trigger.querySelector('img.bench-brand');
+        if (old?.src!==mark?.src) {
+          old?.remove();
+          if (mark) trigger.prepend(mark);
+        }
         trigger.disabled = select.disabled;
         wrap.classList.toggle('hidden', select.classList.contains('hidden'));
       },

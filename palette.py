@@ -3,7 +3,7 @@ from math import cos, sin, radians
 
 HUES = dict(spring=143, summer=188, autumn=71, winter=240)
 SKY = {'clear-day': (87, '#bd941e'), 'cloudy': (245, '#768a96'), 'rainy': (213, '#447895'),
-       'foggy': (67, '#c59845'), 'thunderstorm': (174, '#476d70'), 'snowy': (258, '#638bab')}
+       'snowy': (258, '#638bab')}
 
 def lab(L, a, b):
     l = (L + .3963377774*a + .2158037573*b)**3
@@ -41,6 +41,6 @@ def palette(season, weather):
         gaugeCost=pigment,gaugePeak=accent,gauge=dict(track=line,track_rim=paper,
             tick_major=muted,tick_minor=tone(.71,.03),needle=deep,hub=accent,hub_core=paper),
         sky=SKY[weather][1],white='#ffffff',dangerPressed='#742719',
-        fx=dict(sun='#d1a320',sunCore='#fff4b2',mist='#ffd676',lamp='#633b0c',
+        fx=dict(sun='#d1a320',sunCore='#fff4b2',
             cloud=tone(.93,.016,.008),cloudLine=tone(.57,.029,.018),rain='#37799a',
-            ice='#749ab2',frost='#f5fbff',bolt='#c9a649',core='#fff8d5'))
+            ice='#749ab2',frost='#f5fbff'))

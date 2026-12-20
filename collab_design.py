@@ -62,3 +62,4 @@ def read_styles(blob):
         if values.keys() != KEYS:
             raise ValueError('Design layers missing')
         return {key: value for key, value in values.items() if baseline.get(key) != value}
+
