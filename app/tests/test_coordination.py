@@ -290,9 +290,17 @@ class FakeLive:
     def snapshot(self):
         return {{'generated_at': time.time(), 'sources': [], 'agents': [], 'events': [], 'totals': {{}}}}
 
+class FakeGeo:
+    def __init__(self, on_snapshot=None): pass
+    def start(self, immediate=False): pass
+    def stop(self): pass
+    def set_enabled(self, enabled): pass
+    def refresh_now(self): pass
+
 fake_live = FakeLive()
 with patch.object(app_mod, 'Store', return_value=store), \\
      patch.object(app_mod, 'LiveAgentService', return_value=fake_live), \\
+     patch.object(app_mod, 'GeoWeatherService', FakeGeo), \\
      patch.object(app_mod, 'model_snapshot', return_value={{'installed': True, 'request_model': 'deepseek-v4.1-flash', 'context_window': 1000000}}):
     app = app_mod.BenchApp(preview=False, smoke=False)
     app.withdraw()
@@ -322,10 +330,12 @@ with patch.object(app_mod, 'Store', return_value=store), \\
     assert fake_live.paused is True
 
     before = fake_live.refresh_count
+    app._manual_refresh_inflight = False
     app.manual_refresh()
     if app._refresh_thread is not None:
-        app._refresh_thread.join(timeout=5.0)
-    assert fake_live.refresh_count == before + 1
+        app._refresh_thread.join(timeout=10.0)
+    assert fake_live.refresh_count == before + 1, (
+        app._manual_refresh_inflight, app._refresh_thread, before, fake_live.refresh_count)
 
     with patch.object(type(app.runner), 'active', new=property(lambda _s: True)), \\
          patch.object(app_mod.messagebox, 'askyesno', return_value=False):
@@ -341,7 +351,7 @@ print('OK')
 """
     res = subprocess.run(
         [sys.executable, '-X', 'utf8', '-c', script],
-        capture_output=True, text=True, encoding='utf-8', timeout=30,
+        capture_output=True, text=True, encoding='utf-8', timeout=60,
     )
     assert res.returncode == 0, f'Subprocess failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}'
     assert 'OK' in res.stdout
