@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 APP_NAME = 'Agent Bench'
-APP_VERSION = '1.1.2'
+APP_VERSION = '1.1.3'
 RELEASE_REPO = 'huangzisheng999-afk/Agent-bench-hub'
 RELEASE_ASSET_PREFIX = 'AgentBench-Setup'
 PYTHON_VERSION = (3, 14)

@@ -771,7 +771,7 @@ def _resolve_cli_exe(cli_agent: str) -> str | None:
         'claude': ('claude', 'claude.cmd', 'claude.exe'),
         'dsh': ('dsh.cmd', 'dsh.exe', 'dsh'),
         'opencode': ('opencode', 'opencode-cli', 'opencode.exe'),
-        'qoder': ('qodercli', 'qodercli.exe'),
+        'qoder': ('qodercli', 'qodercli.cmd', 'qodercli.exe'),
         'ollama': ('ollama', 'ollama.exe'),
         'pi': ('pi', 'pi.cmd', 'pi.exe'),
         'codebuddy': ('codebuddy', 'codebuddy.cmd', 'codebuddy.exe'),
@@ -780,6 +780,18 @@ def _resolve_cli_exe(cli_agent: str) -> str | None:
         found = shutil.which(name)
         if found:
             return found
+    try:
+        import agent_registry as _AR
+        spec = _AR.get_spec(cli_agent)
+        if spec is not None:
+            if spec.cli_exe and spec.cli_exe.is_file():
+                return str(spec.cli_exe)
+            for name in spec.commands:
+                found = shutil.which(name)
+                if found:
+                    return found
+    except Exception:
+        pass
     return None
 
 
@@ -796,12 +808,21 @@ def _cli_call(
     reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     """Execute one controlled single-shot probe via an installed local CLI."""
-    if cli_agent not in ALLOWED_CLI_AGENTS:
+    if cli_agent not in allowed_cli_agents():
         raise ValueError(f'不支持的本机 CLI：{cli_agent}')
     exe = _resolve_cli_exe(cli_agent)
     if not exe:
         raise RuntimeError(f'本机未找到 {cli_agent} 可执行文件（已检查 PATH）')
 
+    spec = None
+    try:
+        import agent_registry as _AR
+        spec = _AR.get_spec(cli_agent)
+    except Exception:
+        spec = None
+
+    use_stdin = False
+    extra_env: dict[str, str] = {}
     if cli_agent == 'claude':
         cmd = [exe, '-p', prompt, '--output-format', 'json']
         if model:
@@ -822,6 +843,17 @@ def _cli_call(
         if not model:
             raise ValueError('Ollama CLI 探针需要指定本地模型名（例如 qwen2.5:7b）')
         cmd = [exe, 'run', model, prompt]
+    elif spec is not None and (spec.run_args or spec.stdin_prompt):
+        use_stdin = bool(spec.stdin_prompt)
+        extra_env = dict(spec.extra_env)
+        template = list(spec.run_args) if spec.run_args else ([] if use_stdin else ['-p', '{prompt}'])
+        cmd = [exe]
+        for tok in template:
+            cmd.append(tok.replace('{prompt}', prompt).replace('{session}', uuid.uuid4().hex[:12]))
+        if spec.no_tools_args:
+            cmd.extend(spec.no_tools_args)
+        if model and not any(flag in cmd for flag in ('-m', '--model')) and spec.key not in ('dsh-tui',):
+            cmd.extend(['--model', model])
     else:
         cmd = [exe, '-p', prompt]
         if model:
@@ -829,9 +861,12 @@ def _cli_call(
 
     t0 = time.perf_counter()
     try:
+        run_env = ({**os.environ, **extra_env} if extra_env else None)
         proc = subprocess.run(
             cmd,
             shell=False,
+            env=run_env,
+            input=(prompt if use_stdin else None),
             capture_output=True,
             text=True,
             encoding='utf-8',

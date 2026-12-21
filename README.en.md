@@ -15,7 +15,7 @@ A local, Chinese-language dashboard for coding agents and a workbench for compar
 ## Download installer
 
 - **Windows installer (Python bundled, recommended)**: download `AgentBench-Setup-<version>-win-x64.exe` from [GitHub Releases](https://github.com/huangzisheng999-afk/Agent-bench-hub/releases/latest). The same release provides a portable ZIP (`AgentBench-<version>-win-x64.zip`) and `SHA256SUMS.txt`.
-- Starting with `1.1.2`, both the Windows installer and portable ZIP bundle the official **embedded Python 3.14 x64 runtime** with all dependencies pre-installed — **no separate Python installation is required**. Double-click the installer to install per-user (default `%LOCALAPPDATA%\Programs\AgentBench`) and add an **Agent Bench** desktop shortcut.
+- Starting with `1.1.2`, both the Windows installer and portable ZIP bundle the official **embedded Python 3.14 x64 runtime** with all dependencies pre-installed — **no separate Python installation is required**. Double-click the installer to open the graphical setup wizard, choose any drive or custom directory (default `%LOCALAPPDATA%\Programs\AgentBench`, or any non-system drive such as `D:\AgentBench`), and automatically create an **Agent Bench** desktop shortcut.
 - Requires Windows 10/11 x64 (WebView2 Runtime for the native window; automatically falls back to the default browser otherwise). Before writing, the installer checks the destination and ancestors for symbolic links/junctions, isolates non-empty target directories to `<requested>-isolated-<timestamp>` without touching existing files, and never overwrites existing `.lnk` files.
 - Build the self-contained installer locally (outputs go to the Git-ignored `dist/` directory):
 

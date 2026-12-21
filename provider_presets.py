@@ -2,14 +2,33 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 from urllib.parse import urlsplit
 
 DEMO_DIR = Path(__file__).resolve().parent
-STORE_PATH = DEMO_DIR / 'custom_providers.json'
+DEFAULT_STORE_PATH = DEMO_DIR / 'custom_providers.json'
+STORE_PATH = DEFAULT_STORE_PATH
 CRED_PREFIX = 'AgentBench/CustomProvider/v1/'
+
+
+def _store_path(*, writing: bool = False) -> Path:
+    if STORE_PATH != DEFAULT_STORE_PATH:
+        return Path(STORE_PATH)
+    env_file = os.environ.get('AGENT_BENCH_PROVIDERS_FILE', '').strip()
+    if env_file:
+        return Path(env_file).expanduser().resolve()
+    env_home = os.environ.get('AGENT_BENCH_HOME', '').strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve() / 'custom_providers.json'
+    if writing and os.environ.get('PYTEST_CURRENT_TEST'):
+        raise RuntimeError(
+            'Refusing to write to the source-tree custom_providers.json during pytest; '
+            'set AGENT_BENCH_HOME or monkeypatch provider_presets.STORE_PATH'
+        )
+    return DEFAULT_STORE_PATH
 
 _MEMORY_STATE: dict[str, object] = {'activeId': '', 'profiles': []}
 _MEMORY_KEYS: dict[str, str] = {}
@@ -149,10 +168,11 @@ def _load_store(*, live: bool) -> dict[str, object]:
             'activeId': str(_MEMORY_STATE.get('activeId') or ''),
             'profiles': [dict(p) for p in (_MEMORY_STATE.get('profiles') or [])],
         }
-    if not STORE_PATH.is_file():
+    path = _store_path()
+    if not path.is_file():
         return {'activeId': '', 'profiles': []}
     try:
-        raw = json.loads(STORE_PATH.read_text('utf-8'))
+        raw = json.loads(path.read_text('utf-8'))
     except (OSError, ValueError):
         return {'activeId': '', 'profiles': []}
     if not isinstance(raw, dict):
@@ -197,7 +217,9 @@ def _save_store(data: dict[str, object], *, live: bool):
             for p in (data.get('profiles') or [])
         ],
     }
-    STORE_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), 'utf-8')
+    path = _store_path(writing=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), 'utf-8')
 
 
 def list_profiles(*, live: bool) -> dict[str, object]:

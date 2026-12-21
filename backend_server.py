@@ -114,16 +114,16 @@ class BenchBackendState:
         self.WEATHER_META = WEATHER_META
         self.WEATHER_ORDER = WEATHER_ORDER
 
-        self.use_live_host = bool(use_live_host) and not is_capture and not self.installed
+        self.use_live_host = bool(use_live_host) and not is_capture
         self.is_capture = bool(is_capture)
         self.season = GW.normalize_season(initial_season)
         self.weather = GW.normalize_weather(initial_weather)
-        self.auto_weather = bool(auto_weather) and not is_capture and not self.installed
-        self.allow_geo_sync = bool(allow_geo_sync) and not is_capture and not self.installed
+        self.auto_weather = bool(auto_weather) and not is_capture
+        self.allow_geo_sync = bool(allow_geo_sync) and not is_capture
         self.demo_state = 'normal'  # normal | zero | missing | warning
         self.monitor_source = 'auto'
         self.monitor_session_id = None
-        self.agent_scope = 'desktop:all' if self.use_live_host else 'all'
+        self.agent_scope = 'desktop:all'
         self.agent_range = '24h'
 
         self._lock = threading.RLock()
@@ -474,21 +474,20 @@ class BenchBackendState:
     def build_agent_monitor_payload(self, scope: str | None = None,
                                     range_key: str | None = None) -> dict[str, Any]:
         with self._lock:
-            scope = scope or self.agent_scope
+            scope = scope or self.agent_scope or 'desktop:all'
+            if not scope.startswith('desktop:'):
+                scope = f"desktop:{scope.split(':', 1)[1]}" if scope.startswith('agent:') else 'desktop:all'
             range_key = range_key or self.agent_range
             self.agent_scope, self.agent_range = scope, range_key
         live = self._live_snapshot()
         now_t = time.time()
 
-        scope_options = [{'key': 'all', 'label': '全部 Agent'}]
-        for a in self._active_agent_keys():
-            scope_options.append({'key': f'agent:{a}', 'label': self.PR.agent_name(a)})
-        scope_options.append({'key': 'desktop:all', 'label': '本机·全部'})
+        scope_options = [{'key': 'desktop:all', 'label': '本机·全部'}]
         for src in live.get('sources') or []:
             if k := src.get('key'):
                 scope_options.append({'key': f'desktop:{k}', 'label': f"本机·{src.get('label') or k}"})
 
-        desktop = scope.startswith('desktop:')
+        desktop = True
         if desktop:
             key = scope.split(':', 1)[1]
             source = next((s for s in (live.get('sources') or []) if s.get('key') == key), None)
@@ -589,6 +588,11 @@ class BenchBackendState:
         cards = []
         icons = self.icons
         discovered = self.AR.get_discovered() if self.use_live_host else {}
+        live_sources = {
+            str(s.get('key') or ''): s
+            for s in (live.get('sources') or [])
+            if isinstance(s, dict) and s.get('key')
+        }
         for agent in self._active_agent_keys():
             base = self.models.get(agent) or {'agent': agent}
             merged = self.BC.resolve_agent_model_state(base, live, None)
@@ -603,20 +607,60 @@ class BenchBackendState:
             has_desktop = bool(icon_entry.get('desktop', spec.has_desktop if spec else False))
             has_cli = bool(icon_entry.get('cli', spec.has_cli if spec else False))
             is_installed = (agent in icons.entries) or bool(spec and spec.installed)
+            rt_active = bool(merged.get('runtime_active'))
+            rt_state = merged.get('runtime_state') or ('running' if rt_active else 'stopped')
+            live_src = live_sources.get(agent) or {}
+            rt_channel = str(live_src.get('runtime_channel') or '').lower()
+            if not rt_active:
+                desk_active, cli_active = False, False
+            elif rt_channel == 'both':
+                desk_active, cli_active = has_desktop, has_cli
+            elif rt_channel == 'desktop':
+                desk_active, cli_active = has_desktop, False
+            elif rt_channel == 'cli':
+                desk_active, cli_active = False, has_cli
+            elif merged.get('runtime_status_text') == '运行中 · Bench 任务':
+                desk_active, cli_active = False, has_cli
+            elif has_desktop and not has_cli:
+                desk_active, cli_active = True, False
+            elif has_cli and not has_desktop:
+                desk_active, cli_active = False, True
+            else:
+                src_desk = bool(live_src.get('desktop_running'))
+                src_cli = bool(live_src.get('cli_running'))
+                if src_desk or src_cli:
+                    desk_active = has_desktop and src_desk
+                    cli_active = has_cli and src_cli
+                else:
+                    desk_active = has_desktop
+                    cli_active = has_cli
+            desk_state = rt_state if desk_active else 'stopped'
+            cli_state = rt_state if cli_active else 'stopped'
+            desk_ver = merged.get('desktop_version')
+            if desk_ver is None and not self.use_live_host:
+                desk_ver = merged.get('cli_version')
             cards.append({
                 'agent': agent,
                 'name': self.PR.agent_name(agent),
+                'desktopName': self.PR.agent_channel_name(agent, 'desktop'),
+                'cliName': self.PR.agent_channel_name(agent, 'cli'),
                 'kind': merged.get('kind') or self.BC.agent_kind(agent),
                 'installed': is_installed,
                 'hasDesktop': has_desktop,
                 'hasCli': has_cli,
                 'discoverySource': spec.source if spec else 'builtin',
+                'desktopVersion': desk_ver or '未获取',
                 'cliVersion': merged.get('cli_version') or '未获取',
                 'activeModel': self.PR.model_name(merged.get('active_model') or merged.get('request_model')) if (merged.get('active_model') or merged.get('request_model')) else '未配置',
                 'defaultModel': self.PR.model_name(merged.get('default_model')) if merged.get('default_model') else '',
                 'modelSource': merged.get('model_source') or 'default',
-                'runtimeActive': bool(merged.get('runtime_active')),
-                'runtimeState': merged.get('runtime_state') or ('running' if merged.get('runtime_active') else 'stopped'),
+                'runtimeActive': rt_active,
+                'runtimeState': rt_state,
+                'desktopRuntimeActive': desk_active,
+                'desktopRuntimeState': desk_state,
+                'cliRuntimeActive': cli_active,
+                'cliRuntimeState': cli_state,
+                'runtimeChannel': rt_channel,
                 'runtimeStatusText': merged.get('runtime_status_text') or '未运行 · 默认模型',
                 'provider': merged.get('provider') or '未配置',
                 'protocol': merged.get('protocol') or '未配置',
@@ -636,20 +680,31 @@ class BenchBackendState:
                 'loading': is_loading,
                 'phase': ('refreshing' if (is_loading and has_snap) else 'loading' if is_loading else 'ready'),
             })
-        installed_cnt = sum(1 for c in cards if c['installed'])
-        running_cnt = sum(1 for c in cards if c['runtimeActive'])
-        live_model_cnt = sum(1 for c in cards if c['modelSource'] == 'live')
+        desktop_cards = [c for c in cards if c['installed'] and c['hasDesktop']]
+        cli_cards = [c for c in cards if c['installed'] and c['hasCli']]
+        installed_entries_total = len(desktop_cards) + len(cli_cards)
+        installed_running = (
+            sum(1 for c in desktop_cards if c['desktopRuntimeActive'])
+            + sum(1 for c in cli_cards if c['cliRuntimeActive'])
+        )
+        known_keys = {
+            str(item.get('key') or '')
+            for item in self.AR._known_specs(self.AR.USER_HOME, self.AR.USER_HOME)
+            if isinstance(item, dict) and item.get('key')
+        }
+        supported_total = len(set(self.BC.AGENTS) | known_keys | {c['agent'] for c in cards})
         return {
             'cards': cards,
             'agentIcons': icons.entries,
             'counts': {
-                'all': len(cards),
-                'running': running_cnt,
-                'stopped': len(cards) - running_cnt,
-                'cli': sum(c['hasCli'] for c in cards),
-                'desktop': sum(c['hasDesktop'] for c in cards),
+                'all': installed_entries_total,
+                'running': installed_running,
+                'stopped': installed_entries_total - installed_running,
+                'cli': len(cli_cards),
+                'desktop': len(desktop_cards),
+                'supported': supported_total,
             },
-            'summary': f'{len(cards)} 个 Agent · {installed_cnt} 已安装 · {running_cnt} 运行中',
+            'summary': f'已安装 {len(desktop_cards)} 个桌面端 · {len(cli_cards)} 个 CLI · {installed_running} 运行中（后台支持 {supported_total} 个 Agent）',
             'inflight': self._models_pending or self._models_refresh_inflight,
         }
 
@@ -756,7 +811,7 @@ class BenchBackendState:
         return {'ok': True, 'probeInflight': self._probe_inflight, 'identInflight': self._ident_inflight}
 
     def run_active_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.installed:
+        if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行演示探针；请显式使用 --live 或 --demo')
         with self._lock:
             if self._probe_inflight or self._ident_inflight:
@@ -853,7 +908,7 @@ class BenchBackendState:
         return {'baseline': snap, 'overview': overview}
 
     def run_model_identification(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.installed:
+        if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行演示盲测；请显式使用 --live 或 --demo')
         with self._lock:
             if self._ident_inflight or self._probe_inflight:
@@ -893,7 +948,7 @@ class BenchBackendState:
         return {'run': result, 'overview': overview}
 
     def desktop_reset(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.installed:
+        if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         snap = self.desktop_harvest.reset(
@@ -906,7 +961,7 @@ class BenchBackendState:
         return {'desktop': snap, 'overview': overview}
 
     def desktop_harvest_logs(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.installed:
+        if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         res = self.desktop_harvest.harvest_logs(
@@ -921,7 +976,7 @@ class BenchBackendState:
         return {**res, 'overview': overview}
 
     def desktop_ingest_paste(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.installed:
+        if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         res = self.desktop_harvest.ingest_paste(
@@ -936,7 +991,7 @@ class BenchBackendState:
         return {**res, 'overview': overview}
 
     def desktop_score(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.installed:
+        if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行指纹桌面回采；请显式使用 --live 或 --demo')
         p = payload or {}
         res = self.desktop_harvest.score_session(claimed_model=str(p.get('model') or ''))
@@ -1067,9 +1122,8 @@ class BenchBackendState:
         return {'coalesced': False, 'gen': gen}
 
     def trigger_models_refresh(self, *, agent: str | None = None, initial: bool = False) -> dict[str, Any]:
-        if self.installed:
-            # Installed mode never fabricates model snapshots; real refresh
-            # belongs to the explicit live-host mode.
+        if self.installed and not self.use_live_host:
+            # Offline installed mode never fabricates model snapshots.
             return {'coalesced': True, 'installed': True}
         with self._lock:
             self._models_pending = False

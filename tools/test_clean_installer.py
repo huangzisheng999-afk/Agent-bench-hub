@@ -105,7 +105,7 @@ def verify_installer(setup_exe: Path) -> None:
             with opener.open(f'http://127.0.0.1:{port}/api/bootstrap', timeout=5) as resp:
                 boot = json.loads(resp.read().decode('utf-8'))
             assert boot['installed'] is True
-            assert boot['useLiveHost'] is False
+            assert boot['useLiveHost'] is True
             assert boot['monitor']['view'] is None
             assert boot['agentMonitor']['rows'] == []
             assert boot['fingerprint']['probeRuns'] == []
@@ -125,11 +125,11 @@ def verify_installer(setup_exe: Path) -> None:
                 headers={'Content-Type': 'application/json', 'X-Bench-Fingerprint': '1'},
                 method='POST',
             )
-            try:
-                opener.open(req, timeout=3)
-                raise SystemExit('desktop harvest should return 422 in installed mode')
-            except urllib.error.HTTPError as exc:
-                assert exc.code == 422
+            with opener.open(req, timeout=5) as resp:
+                harvest = json.loads(resp.read().decode('utf-8'))
+                assert resp.status == 200
+                assert harvest.get('added', 0) == 0
+                assert harvest.get('run') is None
             print('[4/4] Clean --installed HTTP/API contract OK')
         finally:
             proc.terminate()

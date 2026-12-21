@@ -9,7 +9,7 @@ body {font-weight:400}
 strong,b,h1,h2,h3 {font-weight:700}
 button,select,input {font-weight:400}
 select,input {transition:none!important}
-.mini-round-btn:hover:enabled {background:var(--control-hover);border-color:var(--source-focus)}
+.mini-round-btn:hover:enabled {background:var(--raised);border-color:transparent;color:var(--accent-text);box-shadow:0 1px 3px rgba(24,49,68,.08)}
 select:active {background:var(--control-down);color:var(--ink)}
 button:disabled {opacity:.6}
 button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
@@ -34,10 +34,16 @@ button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
  #page-monitor :where(.source-bar-card,.session-banner,.kpi-strip,.analysis-grid .card){
   border:0;box-shadow:none
 }
-#page-monitor .source-bar-card {border-bottom:1px solid var(--divider);padding:7px 2px 12px;margin-bottom:0}
+#page-monitor .source-bar-card {border-bottom:1px solid var(--divider);padding:8px 2px 13px;gap:12px;margin-bottom:0}
+#page-monitor .source-bar-label {height:34px;font-size:14px;gap:7px}
+#page-monitor .source-bar-label svg {width:18px;height:18px}
+#page-monitor .source-divider {height:24px;margin-top:5px}
+#monitor-source-rail .rail-tab {height:34px;padding:0 13px;font-size:14px;gap:7px}
 #monitor-source-rail .rail-tab:not([aria-selected=true]) {background:transparent;border-color:transparent}
 #monitor-source-rail .rail-tab:hover {background:var(--control-hover)}
-#monitor-source-rail .rail-count {background:transparent;padding:0;min-width:0;color:var(--muted)}
+#monitor-source-rail .rail-count {background:transparent;padding:0;min-width:0;color:var(--muted);font-size:13px}
+#page-monitor #source-toggle {height:34px;font-size:14px;padding:0 12px}
+#page-monitor .source-error-pill {height:34px;font-size:13px;padding:0 12px;border-radius:9px}
 #page-monitor .session-banner {padding:18px 4px 6px;border-radius:var(--focus-radius);gap:10px}
 .session-banner-meta {border:0;padding-top:0}
 .session-title {font-size:16px}

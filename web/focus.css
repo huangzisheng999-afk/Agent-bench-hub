@@ -20,7 +20,8 @@
 .brand-header { height: 68px; margin-bottom: 10px; }
 .brand-title { font-size: 16px; letter-spacing: -.4px; }
 .brand-sub { font-weight: 500; letter-spacing: .16em; }
-.brand-badge { background: var(--focus-brand); color: var(--white); border: none; width: 36px; height: 36px; }
+.brand-badge { background: transparent; color: var(--white); border: none; width: 36px; height: 36px; padding: 0; overflow: hidden; }
+.brand-badge-img { width: 100%; height: 100%; display: block; object-fit: contain; }
 .sidebar-sliding-pill { background: var(--focus-nav); }
 .sidebar-nav { gap: 6px; }
 .nav-item { height: 42px; }
@@ -52,11 +53,29 @@ body[data-active-page="monitor"] #topbar-model-chip { display:none; }
 .session-banner-meta strong { margin-left:3px; font-weight:700; color:var(--ink); user-select:text; }
 #monitor-freshness { margin-left:auto; }
 .session-controls { flex:none; }
-.session-picker { position:relative; font-size:13px; font-weight:700; padding:6px; border-radius:6px; }
-.session-picker:has(select:enabled)::after { content:" ▾"; }
-.session-picker select { position:absolute; inset:0; opacity:0; width:100%; cursor:pointer; }
-.mini-round-btn { width:28px; height:28px; }
-#session-detail { margin-left:8px; }
+.session-picker {
+  position: relative;
+  height: 28px;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  user-select: none;
+}
+.session-picker[data-disabled="true"] { cursor: default; padding-inline: 8px; }
+.session-picker:not([data-disabled="true"]):hover { background: var(--raised); color: var(--accent-text); box-shadow: 0 1px 3px rgba(24, 49, 68, 0.08); }
+.session-picker:not([data-disabled="true"]):active,
+.session-picker[data-open="true"] { background: var(--source-selected); color: var(--accent-text); }
+.session-picker select { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
+.mini-round-btn { width: 28px; height: 28px; }
+#session-detail { margin-left: 4px; }
 .gauge-card { display:grid; grid-template-columns:minmax(0, 1.42fr) minmax(132px,1fr); grid-template-rows:auto 1fr;
   align-items:center; padding:16px 20px; column-gap:18px; background:var(--focus-gauge); }
 .gauge-card-head { grid-column:1/-1; align-items:center; gap:6px; }
@@ -94,9 +113,9 @@ body[data-active-page="monitor"] #topbar-model-chip { display:none; }
 .agent-toolbar-right { flex-wrap:wrap; }
 #page-agent .task-table th { background:var(--focus-table); }
 #page-agent .task-table :is(th,tr):focus-visible { outline-offset:-2px; }
+:root:not(.keyboard) #page-agent .task-table tr:focus-visible { outline:none; }
 #page-agent .task-table td:first-child { white-space:normal; min-width:175px; max-width:380px; overflow-wrap:anywhere; }
 .task-id { display:block; font-size:13px; margin-top:3px; color:var(--muted); }
-#agent-task-tbody tr:hover { box-shadow:inset 3px 0 var(--accent); }
 #agent-pager { display:flex; justify-content:flex-end; align-items:center; gap:12px; padding-top:12px; }
 .ov-spark { width:100%; min-width:0; height:32px; }
 .ov-dual-nums,.ov-dual-sparks { grid-template-columns:repeat(2,minmax(0,1fr)); }
@@ -179,6 +198,7 @@ body[data-active-page="monitor"] #topbar-model-chip { display:none; }
 @media(max-width:1120px) {
   #page-agent .task-table td:first-child { min-width:140px; }
   #page-agent .task-table :is(th,td) { padding-inline:7px; }
+  #page-agent .task-table :is(th,td):first-child { padding-left:18px; }
 }
 @media(max-height:810px) and (min-width:1161px) {
   .mon-live-content { gap:10px; }
@@ -196,6 +216,7 @@ body[data-active-page="monitor"] #topbar-model-chip { display:none; }
   #page-agent .task-board-card { padding-inline:12px; }
   #page-agent .task-table { font-size:13px; }
   #page-agent .task-table :is(th,td) { padding-inline:5px; }
+  #page-agent .task-table :is(th,td):first-child { padding-left:18px; }
   #page-agent .task-table td:first-child { min-width:124px; }
   #page-agent .task-table td:nth-child(2) { max-width:78px; white-space:normal; overflow-wrap:anywhere; }
   #page-agent .task-table td:last-child { white-space:normal; min-width:72px; }

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 import re
+import statistics
 from typing import Any
 
 SCHEMA_ERROR_RE = re.compile(
@@ -423,7 +424,7 @@ def evaluate_session_degradation(
             'label': '请求/实测模型一致性',
             'value': f'{observed_model}（会话指定）',
             'status': 'ok',
-            'detail': f'当前会话手动使用 {observed_model}（全局默认 {cfg_default}），非静默换模',
+            'detail': f'当前会话指定使用 {observed_model}，非静默换模',
         })
     else:
         signals.append({
@@ -516,19 +517,41 @@ def evaluate_session_degradation(
         and base_out >= 150
         and out_per_turn < base_out * 0.35
     )
+    ref_median = (
+        base_tps if (base_tps is not None and base_tps > 0)
+        else (float(statistics.median(speed_vals)) if len(speed_vals) >= 2 else None)
+    )
+    tail_window = speed_vals[-min(5, len(speed_vals)):] if speed_vals else []
+    tail_tps = (sum(tail_window) / len(tail_window)) if tail_window else None
+    eff_tps = tps if tps is not None else tail_tps
+    if ref_median and eff_tps is not None and tail_tps is not None and eff_tps >= ref_median > tail_tps:
+        eff_tps = tail_tps
+
     if ph['drifted'] or (cusum['status'] == 'drifted' and cusum['direction'] == 'down'):
         score += 16.0
+        if ref_median and eff_tps is not None:
+            drop_pct = ((ref_median - eff_tps) / ref_median) * 100.0
+            if drop_pct > 0.5:
+                drift_detail = f'较中位（{ref_median:.1f} tok/s）下降 {drop_pct:.1f}%，当前 {eff_tps:.1f} tok/s（样本 {ph["samples"]} 点）'
+            else:
+                drift_detail = f'较中位（{ref_median:.1f} tok/s）变化 {((eff_tps - ref_median) / ref_median) * 100:+.1f}%，当前 {eff_tps:.1f} tok/s（样本 {ph["samples"]} 点）'
+        else:
+            drift_detail = f'检测到生成速度持续下行（样本 {ph["samples"]} 点）'
         signals.append({
             'key': 'speed_drift',
             'label': '时序速度变点',
             'value': f'PH {ph["stat"]:.2f} · 下降漂移',
             'status': 'warn',
-            'detail': f'Page-Hinkley/CUSUM 检测到吞吐持续下行（样本 {ph["samples"]} 点）',
+            'detail': drift_detail,
         })
         evidence.append(f'时序变点告警：生成速度呈持续下行（PH={ph["stat"]:.2f}）')
     elif cusum['status'] == 'drifted' and cusum['direction'] == 'up':
-        signals.append(dict(key='speed_drift', label='吞吐变点', value='上行漂移', status='muted',
-                            detail='CUSUM 检出吞吐上行；不推断换模或量化。'))
+        if ref_median and eff_tps is not None:
+            up_pct = max(0.0, ((eff_tps - ref_median) / ref_median) * 100.0)
+            up_detail = f'较中位（{ref_median:.1f} tok/s）上升 {up_pct:.1f}%，当前 {eff_tps:.1f} tok/s'
+        else:
+            up_detail = '生成速度较中位持续上行'
+        signals.append(dict(key='speed_drift', label='吞吐变点', value='上行漂移', status='muted', detail=up_detail))
     elif out_collapsed:
         signals.append({
             'key': 'speed_drift',
@@ -542,12 +565,16 @@ def evaluate_session_degradation(
         speed_txt = f'{tps:.1f} tok/s' if tps is not None else '—'
         if tps_delta_pct is not None:
             speed_txt += f' ({tps_delta_pct:+.0f}%)'
+        if ref_median and eff_tps is not None:
+            norm_detail = f'较中位（{ref_median:.1f} tok/s）变化 {((eff_tps - ref_median) / ref_median) * 100:+.1f}%，未见持续掉速'
+        else:
+            norm_detail = '速度平稳，未见持续掉速'
         signals.append({
             'key': 'speed_drift',
             'label': '吞吐与变点',
             'value': speed_txt,
             'status': 'ok' if tps is not None else 'muted',
-            'detail': 'Page-Hinkley / CUSUM 未见持续下行变点',
+            'detail': norm_detail,
         })
 
     if api_errors >= 2:

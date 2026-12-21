@@ -74,6 +74,12 @@ def _csc_path() -> Path:
 
 
 def create_icon(path: Path) -> None:
+    for source in (ROOT / 'installer' / 'AgentBench.ico', ROOT / 'app' / 'agent-bench.ico'):
+        if source.is_file():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.resolve() != source.resolve():
+                shutil.copy2(source, path)
+            return
     try:
         from PIL import Image, ImageDraw
     except Exception as exc:  # pragma: no cover - Pillow is in requirements.txt

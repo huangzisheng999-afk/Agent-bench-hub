@@ -317,6 +317,36 @@ class SessionParserTests(unittest.TestCase):
         self.assertEqual(snap['effort'], 'high')
         self.assertEqual(snap['last_input_tokens'], 3000)
 
+    def test_antigravity_extracts_workspace_cwd_and_strips_at_path_from_title(self):
+        events = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-21T07:50:00Z',
+             'content': r'@[D:\workspace\demo-project] 根据需求文档完成本次任务'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-12-21T07:50:05Z', 'model': 'gemini-4-neon-xhigh',
+             'input_tokens': 1000, 'output_tokens': 120},
+        ]
+        state = self._state('antigravity', events, name='transcript.jsonl', subdir='brain')
+        snap = state.snapshot(time.time(), running=True, process_running=True)
+        self.assertEqual(snap['title'], '根据需求文档完成本次任务')
+        self.assertEqual(snap['cwd'], r'D:\workspace\demo-project')
+
+    def test_antigravity_falls_back_to_tool_call_cwd_when_prompt_has_no_at_path(self):
+        events = [
+            {'step_index': 0, 'type': 'USER_INPUT', 'status': 'DONE',
+             'created_at': '2026-12-21T07:50:00Z',
+             'content': '检查项目测试'},
+            {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'status': 'DONE',
+             'created_at': '2026-12-21T07:50:05Z', 'model': 'gemini-4-neon-xhigh',
+             'tool_calls': [
+                 {'id': 'tc1', 'name': 'list_dir', 'args': {'DirectoryPath': r'D:\workspace\sample-repo'}},
+             ]},
+        ]
+        state = self._state('antigravity', events, name='transcript.jsonl', subdir='brain')
+        snap = state.snapshot(time.time(), running=True, process_running=True)
+        self.assertEqual(snap['title'], '检查项目测试')
+        self.assertEqual(snap['cwd'], r'D:\workspace\sample-repo')
+
 
 class DiscoveryTests(unittest.TestCase):
     def setUp(self):

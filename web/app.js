@@ -128,44 +128,93 @@
     return s[state.weather] || s.snowy || Object.values(s)[0];
   }
 
+  function mixHex(a, b, weight) {
+    const parse = (hex) => {
+      const s = String(hex || '').trim().replace(/^#/, '');
+      if (s.length !== 6) return null;
+      const n = parseInt(s, 16);
+      return Number.isNaN(n) ? null : [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    };
+    const ca = parse(a), cb = parse(b);
+    if (!ca || !cb) return b || a || '';
+    const t = Math.max(0, Math.min(1, Number(weight) || 0));
+    const ch = (i) => Math.round(ca[i] * t + cb[i] * (1 - t)).toString(16).padStart(2, '0');
+    return '#' + ch(0) + ch(1) + ch(2);
+  }
+
   function applyThemeVars(theme) {
     if (!theme) return;
     const r = document.documentElement.style;
+    const instrument = window.BenchInstruments.resolve(state.boot.instruments, state.weather,
+      state.cloudVariant, design, instrumentPreview, state.rainIntensity, state.season);
+    const air = instrument?.style?.canvas || '';
+    const cardColor = instrument?.style?.speed?.card?.color || air;
+    const cardBorder = instrument?.style?.speed?.card?.border || '';
+    const tint = (weatherColor, baseColor, w) => (weatherColor && baseColor ? mixHex(weatherColor, baseColor, w) : baseColor);
+
+    const bg = tint(air, theme.bg, 0.64);
+    const surface = tint(cardColor, theme.surface, 0.60);
+    const surfaceAlt = tint(air, theme.surfaceAlt, 0.50);
+    const sidebar = tint(air, theme.sidebar, 0.56);
+    const raised = tint(cardColor, theme.raised, 0.60);
+    const border = tint(cardBorder, theme.border, 0.52);
+    const borderStrong = tint(cardBorder, theme.borderStrong, 0.40);
+    const divider = tint(cardBorder, theme.divider, 0.52);
+    const primary = tint(air, theme.primary, 0.42);
+    const primaryHover = tint(cardBorder, theme.primaryHover, 0.36);
+    const primaryActive = tint(cardBorder, theme.primaryActive, 0.36);
+    const primarySoft = tint(air, theme.primarySoft, 0.50);
+    const primarySubtle = tint(air, theme.primarySubtle, 0.58);
+    const navActive = tint(air, theme.navActive, 0.42);
+    const navActiveBorder = tint(cardBorder, theme.navActiveBorder, 0.42);
+    const navHover = tint(air, theme.navHover, 0.58);
+    const sourceSurface = tint(air, theme.sourceSurface, 0.58);
+    const sourceChip = tint(cardColor, theme.sourceChip, 0.60);
+    const sourceChipHover = tint(cardBorder, theme.sourceChipHover, 0.36);
+    const sourceSelected = tint(air, theme.sourceChipSelected, 0.42);
+    const sourceSelectedBorder = tint(cardBorder, theme.sourceSelectionBorder, 0.40);
+    const sourceCount = tint(air, theme.sourceCountSurface, 0.50);
+    const sourceCountSelected = tint(cardColor, theme.sourceCountSelected, 0.60);
+    const accentWash = tint(air, theme.accentWash, 0.50);
+    const track = tint(cardBorder, theme.track, 0.36);
+    const tableHead = tint(air, theme.tableHead, 0.50);
+    const selected = tint(air, theme.selected, 0.42);
+
     const map = {
-      '--bg': theme.bg,
-      '--surface': theme.surface,
-      '--surface-alt': theme.surfaceAlt,
-      '--sidebar': theme.sidebar,
-      '--raised': theme.raised,
-      '--border': theme.border,
-      '--border-strong': theme.borderStrong,
-      '--divider': theme.divider,
+      '--bg': bg,
+      '--surface': surface,
+      '--surface-alt': surfaceAlt,
+      '--sidebar': sidebar,
+      '--raised': raised,
+      '--border': border,
+      '--border-strong': borderStrong,
+      '--divider': divider,
       '--ink': theme.ink,
       '--muted': theme.muted,
       '--faint': theme.faint,
-      '--primary': theme.primary,
+      '--primary': primary,
       '--primary-strong': theme.primaryStrong,
-      '--primary-hover': theme.primaryHover,
-      '--primary-active': theme.primaryActive,
-      '--primary-soft': theme.primarySoft,
-      '--primary-subtle': theme.primarySubtle,
+      '--primary-hover': primaryHover,
+      '--primary-active': primaryActive,
+      '--primary-soft': primarySoft,
+      '--primary-subtle': primarySubtle,
       '--on-accent': theme.onAccent,
-      '--nav-active': theme.navActive,
-      '--nav-active-border': theme.navActiveBorder,
-      '--nav-hover': theme.navHover,
-      '--source-surface': theme.sourceSurface,
-      '--source-chip': theme.sourceChip,
-      '--source-chip-hover': theme.sourceChipHover,
-      '--source-selected': theme.sourceChipSelected,
-      '--source-selected-border': theme.sourceSelectionBorder,
+      '--nav-active': navActive,
+      '--nav-active-border': navActiveBorder,
+      '--nav-hover': navHover,
+      '--source-surface': sourceSurface,
+      '--source-chip': sourceChip,
+      '--source-chip-hover': sourceChipHover,
+      '--source-selected': sourceSelected,
+      '--source-selected-border': sourceSelectedBorder,
       '--source-selected-ink': theme.sourceSelectionInk,
       '--source-focus': theme.sourceFocus,
-      '--source-count': theme.sourceCountSurface,
-      '--source-count-selected': theme.sourceCountSelected,
+      '--source-count': sourceCount,
+      '--source-count-selected': sourceCountSelected,
       '--chip-success-bg': theme.chipSuccessBg,
       '--chip-warning-bg': theme.chipWarningBg,
       '--chip-error-bg': theme.chipErrorBg,
-      '--chip-info-bg': theme.chipInfoBg,
+      '--chip-info-bg': surfaceAlt,
       '--success': theme.success,
       '--success-wash': theme.successWash,
       '--warning': design.warning||theme.warning,
@@ -174,18 +223,16 @@
       '--error-wash': theme.errorWash,
       '--accent': theme.accent,
       '--accent-text': theme.accentText,
-      '--accent-wash': theme.accentWash,
-      '--track': theme.track,
-      '--table-head': theme.tableHead,
-      '--selected': theme.selected,
+      '--accent-wash': accentWash,
+      '--track': track,
+      '--table-head': tableHead,
+      '--selected': selected,
       '--white':theme.white, '--danger-pressed':theme.dangerPressed,
       '--sky':theme.sky, '--source-pressed':theme.sourceChipPressed,
     };
     for (const [k, v] of Object.entries(map)) {
       if (v) r.setProperty(k, v);
     }
-    const instrument = window.BenchInstruments.resolve(state.boot.instruments, state.weather,
-      state.cloudVariant, design, instrumentPreview, state.rainIntensity, state.season);
     document.documentElement.toggleAttribute('data-instruments', Boolean(instrument));
     document.documentElement.toggleAttribute('data-card-rain', state.weather === 'rainy' || state.weather === 'snowy');
     if (instrument) {
@@ -214,7 +261,7 @@
     const weatherDot = $('topbar-weather-dot');
     if (themeChipText) themeChipText.textContent = `${seasonShort} · ${weatherShort}`;
     if (weatherDot) weatherDot.style.background = theme.sky;
-    postHost({ type: 'theme', bg: theme.bg, ink: theme.ink, border: theme.border, title });
+    postHost({ type: 'theme', bg, ink: theme.ink, border, title });
   }
 
   // Qoder QB1 exact 160ms ease-out ViewTransition theme crossfade
@@ -337,12 +384,14 @@
       if(key==='monitor'){renderSparklines();updateSlidingPill($('tool-mode'),{immediate:true});}
       if (key === 'monitor') updateSlidingPill($('monitor-source-rail'), { immediate: true });
       if (key === 'agent') {
-        updateSlidingPill($('agent-scope-rail'), { immediate: true });
+
         updateSlidingPill($('agent-range-rail'), { immediate: true });
         updateSlidingPill($('agent-status-rail'), { immediate: true });
+        updateTaskTablePill(true);
         renderSparklines();
       }
       if (key === 'models') updateSlidingPill($('models-filter-rail'), { immediate: true });
+      if (key === 'fingerprint') window.BenchFingerprint?.syncPill?.();
     });
   }
 
@@ -373,6 +422,7 @@
     railEl.querySelectorAll(':scope > .rail-tab').forEach((btn) => {
       btn.setAttribute('aria-selected', String(btn.dataset.key === activeKey));
     });
+    if (!immediate) railEl._slideUntil = performance.now() + 320;
     updateSlidingPill(railEl, { immediate });
   }
 
@@ -504,12 +554,29 @@
     const deg = view.degradation || {};
     const ctx = view.tokens?.context_ratio;
     const degAlert = deg.riskLevel === 'degraded' || deg.identityMatched === false;
-    const issues = [health.stalled && '停滞', ['high','suspected','confirmed'].includes(health.loop_state) && '疑似循环',
-      health.errors > 0 && '发生错误', tools.failed > 0 && '工具失败', ctx >= .8 && '上下文告警',
+    const toolErrs = Math.max(0, Number(health.tool_failures ?? tools.failed ?? 0) || 0);
+    const rawApiErrs = Math.max(0, Number(health.api_errors || 0) || 0);
+    const totalErrs = Math.max(0, Number(health.errors || 0) || 0);
+    const modelErrs = rawApiErrs > 0 ? rawApiErrs : Math.max(0, totalErrs - toolErrs);
+    const hasErrors = modelErrs > 0 || toolErrs > 0 || totalErrs > 0;
+    const errPill = $('source-error-pill');
+    if (errPill) {
+      errPill.classList.toggle('hidden', !hasErrors);
+      const mEl = $('mon-model-errors');
+      const tEl = $('mon-tool-errors');
+      if (mEl) mEl.textContent = fmtInt(modelErrs);
+      if (tEl) tEl.textContent = fmtInt(toolErrs);
+      errPill.title = health.last_error
+        ? `最近报错：${health.last_error}（点击查看详情）`
+        : '点击查看会话报错详情';
+    }
+    const bannerIssues = [health.stalled && '停滞', ['high','suspected','confirmed'].includes(health.loop_state) && '疑似循环',
+      ctx >= .8 && '上下文告警',
       deg.identityMatched === false && '标识不同', deg.riskLevel === 'degraded' && '运行异常'].filter(Boolean);
+    const issues = [...bannerIssues, modelErrs > 0 && '模型调用错误', toolErrs > 0 && '工具调用错误'].filter(Boolean);
     const alert=$('health-alert');
-    alert.classList.toggle('hidden',!issues.length);
-    alert.querySelector('strong').textContent=issues.join(' · ')+(ctx>=.8?'  '+(ctx*100).toFixed(1)+'%':'');
+    alert.classList.toggle('hidden',!bannerIssues.length);
+    alert.querySelector('strong').textContent=bannerIssues.join(' · ')+(ctx>=.8?'  '+(ctx*100).toFixed(1)+'%':'');
     const badge = $('health-badge');
     const known = health.loop_state === 'normal';
     badge.textContent = issues[0] || (known ? '未见异常' : '样本不足');
@@ -572,6 +639,7 @@
       : `轮询 ${mon.refreshClock || '--:--:--'}`;
 
     if (!view) {
+      if ($('source-error-pill')) $('source-error-pill').classList.add('hidden');
       if (liveContent) liveContent.classList.add('hidden');
       if (emptyState) emptyState.classList.remove('hidden');
       if (topRunText) topRunText.textContent = '无运行对话';
@@ -781,14 +849,13 @@
     const am = state.agentMonitor;
     painted.set('agent',am);
     if (!am) return;
-    const desktop = am.scope.startsWith('desktop:');
-    const type = desktop ? 'desktop:all' : 'all';
-    const options = am.scopeOptions.filter(o => o.key.startsWith('desktop:') === desktop);
-    renderSlidingRail($('agent-scope-rail'), [
-      {key:'all',label:state.boot.useLiveHost ? '示例任务' : '评测任务'}, {key:'desktop:all',label:state.boot.useLiveHost?'本机会话':(state.boot.installed?'已保存会话':'示例会话')}
-    ], type, scope => changeScope({scope}));
+    const type = 'desktop:all';
+    const options = (am.scopeOptions || []).filter(o => o.key.startsWith('desktop:'));
     populateSelect($('scope-select'),options.map(o => [o.key,o.key === type ? '全部 Agent' : o.label.replace(/^本机\s*·\s*/, '')]),am.scope);
-    renderSlidingRail($('agent-range-rail'), am.rangeOptions || [], am.range, range => changeScope({range}));
+    renderSlidingRail($('agent-range-rail'), am.rangeOptions || [], am.range, (range) => {
+      setSlidingRailActive($('agent-range-rail'), range);
+      changeScope({range});
+    });
     if (!am.statusOptions.some(o => o.key === state.agentStatusFilter)) state.agentStatusFilter = 'all';
     renderSlidingRail($('agent-status-rail'), am.statusOptions || [], state.agentStatusFilter, (stKey) => {
       state.taskPage = 0;
@@ -798,7 +865,7 @@
     });
 
     const conn = am.connection || { text: '监控就绪', tone: 'muted' };
-    $('agent-conn-text').textContent = (!desktop && state.boot.useLiveHost) ? '示例数据' : conn.text;
+    $('agent-conn-text').textContent = conn.text;
     $('agent-conn-chip').querySelector('.status-dot').className = `status-dot ${conn.tone}`;
 
     const ov = am.overview || {};
@@ -911,9 +978,13 @@
       tbody.replaceChildren();
       tbody._last = '';
       empty.classList.remove('hidden');
+      updateTaskTablePill(true);
       return;
     }
     empty.classList.add('hidden');
+    if (!rows.some((r) => r.key === state.selectedTaskKey)) {
+      state.selectedTaskKey = rows[0].key;
+    }
     const html = rows.map((r) => {
       const idShort = String(r.id || '').length > 12 ? `${String(r.id).slice(0, 4)}…${String(r.id).slice(-5)}` : (r.id || '');
       const first = r.first_seconds != null ? `${Number(r.first_seconds).toFixed(2)} s` : '—';
@@ -937,11 +1008,69 @@
       `;
     }).join('');
 
-    if (tbody._last === html) return;
+    if (tbody._last === html) {
+      updateTaskTablePill(true);
+      return;
+    }
     const focused = tbody.contains(document.activeElement) ? document.activeElement.dataset.key : null;
     tbody.innerHTML = html;
     tbody._last = html;
     if (focused) Array.from(tbody.rows).find(r => r.dataset.key === focused)?.focus({preventScroll:true});
+    updateTaskTablePill(true);
+    requestAnimationFrame(() => updateTaskTablePill(true));
+  }
+
+  function updateTaskTablePill(immediate = false) {
+    const pill = $('agent-task-pill');
+    const tbody = $('agent-task-tbody');
+    const wrap = pill?.parentElement;
+    if (!pill || !tbody || !wrap) return;
+    const active = tbody.querySelector('tr[data-selected="true"]');
+    if (!active || wrap.clientHeight === 0) {
+      pill.style.opacity = '0';
+      return;
+    }
+    const table = tbody.closest('table');
+    const wrapRect = wrap.getBoundingClientRect();
+    const rowRect = active.getBoundingClientRect();
+    if (!rowRect.height) {
+      pill.style.opacity = '0';
+      return;
+    }
+    const padY = 2;
+    const top = Math.round(rowRect.top - wrapRect.top - wrap.clientTop + wrap.scrollTop + padY);
+    const height = Math.max(24, Math.round(rowRect.height - padY * 2));
+    const width = Math.max(0, (table ? table.scrollWidth : wrap.clientWidth) - 8);
+    const firstPaint = pill.dataset.positioned !== 'true';
+    const snap = immediate || firstPaint || state.reducedMotion;
+    if (snap) pill.style.transition = 'none';
+    pill.style.opacity = '1';
+    pill.style.width = `${width}px`;
+    pill.style.height = `${height}px`;
+    pill.style.transform = `translate3d(0, ${top}px, 0)`;
+    pill.dataset.positioned = 'true';
+    if (snap) {
+      void pill.offsetHeight;
+      pill.style.transition = '';
+    }
+  }
+
+  function selectTaskRow(taskKey, { immediate = false } = {}) {
+    if (!taskKey) return;
+    const changed = state.selectedTaskKey !== taskKey;
+    state.selectedTaskKey = taskKey;
+    const tbody = $('agent-task-tbody');
+    if (!tbody) return;
+    let found = false;
+    Array.from(tbody.rows).forEach((tr) => {
+      const isSel = tr.dataset.key === taskKey;
+      tr.dataset.selected = String(isSel);
+      if (isSel) found = true;
+    });
+    if (found) {
+      tbody._last = tbody.innerHTML;
+      updateTaskTablePill(immediate || !changed);
+    }
   }
 
   let drawerOrigin;
@@ -969,35 +1098,71 @@
     $('drawer-body').append(section);
   }
 
-  async function openTaskDrawer(taskKey) {
-    const seq = ++drawerReqSeq;
-    const issue=taskKey.startsWith('session:')&&!$('health-alert').classList.contains('hidden')?
-      $('health-alert').querySelector('strong').textContent:'';
-    drawerOrigin = document.activeElement;
-    state.selectedTaskKey = taskKey;
-    state.drawerOpen = true;
-    if (state.page === 'agent') renderAgentTable();
-    document.querySelector('.main-shell').inert = true;
-    document.querySelector('.sidebar').inert = true;
-    $('task-drawer').inert = false;
-    $('drawer-body').replaceChildren();
-    $('drawer-body').scrollTop = 0;
-    $('btn-drawer-close').focus({preventScroll:true});
-    $('drawer-overlay').dataset.state = 'open';
-    $('task-drawer').dataset.state = 'open';
-    document.querySelector('.drawer-title').textContent = taskKey.startsWith('session:') ? '会话详情' : '任务详情';
-    $('drawer-subtitle').textContent = '正在加载任务详情…';
-    let d;
-    try {
-      d = await fetchJson(`/api/task-detail/${encodeURIComponent(taskKey)}`);
-    } catch (_) {
-      if (seq !== drawerReqSeq) return;
-      $('drawer-subtitle').textContent = '详情读取失败';
-      $('drawer-body').innerHTML = '<div class="empty-state">暂未找到该任务详情</div>';
-      return;
+  const taskDetailCache = new Map();
+  const TASK_DETAIL_CACHE_MAX = 60;
+
+  function setTaskDetailCache(key, entry) {
+    if (taskDetailCache.has(key)) taskDetailCache.delete(key);
+    taskDetailCache.set(key, entry);
+    if (taskDetailCache.size > TASK_DETAIL_CACHE_MAX) {
+      const oldest = taskDetailCache.keys().next().value;
+      if (oldest !== undefined) taskDetailCache.delete(oldest);
     }
-    if (seq !== drawerReqSeq) return;
-    $('drawer-subtitle').textContent = `${String(d.display_id || d.run_id || '')} · ${d.agent_label || ''}`;
+  }
+
+  function renderTaskDetailContent(d, issue) {
+    const fullId = String(d.display_id || d.run_id || '').trim();
+    const agentLabel = String(d.agent_label || '').trim();
+    const sub = $('drawer-subtitle');
+    sub.replaceChildren();
+    if (agentLabel) {
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = agentLabel;
+      sub.appendChild(labelSpan);
+    }
+    if (fullId) {
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'drawer-copy-id-btn';
+      copyBtn.title = `复制完整会话 UUID：${fullId}`;
+      copyBtn.setAttribute('aria-label', `复制会话 UUID ${fullId}`);
+      copyBtn.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.8"/><path d="M11 5V3.8A1.8 1.8 0 0 0 9.2 2H3.8A1.8 1.8 0 0 0 2 3.8v5.4A1.8 1.8 0 0 0 3.8 11H5"/></svg><span>复制会话 UUID</span>';
+      let resetTimer = null;
+      copyBtn.addEventListener('click', async () => {
+        let ok = false;
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(fullId);
+            ok = true;
+          }
+        } catch (_) {}
+        if (!ok) {
+          const ta = document.createElement('textarea');
+          ta.value = fullId;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try { ok = document.execCommand('copy'); } catch (_) {}
+          ta.remove();
+        }
+        if (ok) {
+          copyBtn.dataset.copied = 'true';
+          const span = copyBtn.querySelector('span');
+          if (span) span.textContent = '已复制';
+          showToast('已复制会话 UUID');
+          clearTimeout(resetTimer);
+          resetTimer = setTimeout(() => {
+            if (!copyBtn.isConnected) return;
+            delete copyBtn.dataset.copied;
+            if (span) span.textContent = '复制会话 UUID';
+          }, 1600);
+        } else {
+          showToast('复制失败，请重试');
+        }
+      });
+      sub.appendChild(copyBtn);
+    }
     const tokens = d.tokens || {};
     const calls = d.calls || [];
     $('drawer-body').innerHTML = `
@@ -1031,6 +1196,68 @@
       `<div class="drawer-event"><span class="num">${fmtDur(e.t)}</span><span data-alert="${e.tone === 'error'}">${escHtml(e.title || e.type)}</span></div>`,true);
   }
 
+  async function openTaskDrawer(taskKey) {
+    const seq = ++drawerReqSeq;
+    const alertParts = [];
+    if (taskKey.startsWith('session:')) {
+      if (!$('health-alert').classList.contains('hidden')) alertParts.push($('health-alert').querySelector('strong').textContent);
+      const errPill = $('source-error-pill');
+      if (errPill && !errPill.classList.contains('hidden')) {
+        const m = $('mon-model-errors')?.textContent || '0';
+        const t = $('mon-tool-errors')?.textContent || '0';
+        alertParts.push(`模型调用错误 ${m} · 工具调用错误 ${t}`);
+      }
+    }
+    const issue = alertParts.filter(Boolean).join(' · ');
+    drawerOrigin = document.activeElement;
+    state.drawerOpen = true;
+    if (state.page === 'agent') selectTaskRow(taskKey);
+    else state.selectedTaskKey = taskKey;
+    document.querySelector('.main-shell').inert = true;
+    document.querySelector('.sidebar').inert = true;
+    $('task-drawer').inert = false;
+    $('drawer-body').scrollTop = 0;
+    $('btn-drawer-close').focus({preventScroll:true});
+    $('drawer-overlay').dataset.state = 'open';
+    $('task-drawer').dataset.state = 'open';
+    document.querySelector('.drawer-title').textContent = taskKey.startsWith('session:') ? '会话详情' : '任务详情';
+
+    const row = (state.agentMonitor?.rows || []).find((r) => r.key === taskKey) || null;
+    const cached = taskDetailCache.get(taskKey);
+    if (cached) {
+      renderTaskDetailContent(cached.data, issue);
+      const isRunning = row?.status_group === 'running' || cached.statusGroup === 'running';
+      const rowChanged = Boolean(row && cached.updatedText && row.updated_text !== cached.updatedText);
+      const staleRunning = isRunning && (Date.now() - cached.fetchedAt > 15000);
+      if (!rowChanged && !staleRunning) return;
+    } else {
+      $('drawer-body').replaceChildren();
+      $('drawer-subtitle').textContent = '正在加载任务详情…';
+    }
+
+    let d;
+    try {
+      d = await fetchJson(`/api/task-detail/${encodeURIComponent(taskKey)}`);
+    } catch (_) {
+      if (seq !== drawerReqSeq || cached) return;
+      $('drawer-subtitle').textContent = '详情读取失败';
+      $('drawer-body').innerHTML = '<div class="empty-state">暂未找到该任务详情</div>';
+      return;
+    }
+    if (seq !== drawerReqSeq) return;
+    const sig = JSON.stringify([d.status, d.elapsed_seconds, d.tokens, (d.calls || []).length, (d.timeline || []).length]);
+    setTaskDetailCache(taskKey, {
+      data: d,
+      sig,
+      fetchedAt: Date.now(),
+      updatedText: row?.updated_text || '',
+      statusGroup: row?.status_group || d.status_group || '',
+    });
+    if (!cached || cached.sig !== sig) {
+      renderTaskDetailContent(d, issue);
+    }
+  }
+
   function openCustomDrawer(title, subtitle, bodyHtml, onReady) {
     ++drawerReqSeq;
     drawerOrigin = document.activeElement;
@@ -1054,13 +1281,12 @@
     if (!state.drawerOpen) return;
     ++drawerReqSeq;
     const key = state.selectedTaskKey;
-    state.selectedTaskKey = null;
     $('task-drawer').inert = true;
     document.querySelector('.main-shell').inert = false;
     document.querySelector('.sidebar').inert = false;
     const heading = document.querySelector('#task-drawer .drawer-title');
     if (heading) heading.textContent = '任务详情';
-    if (state.page === 'agent') renderAgentTable();
+    if (state.page === 'agent') updateTaskTablePill(true);
     const row = Array.from($('agent-task-tbody').rows).find(r => r.dataset.key === key);
     const target = state.page === 'agent' ? row || $('agent-search-input') : drawerOrigin;
     target?.focus({preventScroll:true});
@@ -1076,16 +1302,68 @@
     const m = state.models;
     painted.set('models',m);
     if (!m) return;
-    $('models-summary-note').textContent = m.inflight && (m.cards || []).some(c => !c.hasSnapshot) ? '正在读取模型配置…' : (m.summary || '');
-    const counts = {...m.counts};
-    counts.cli = m.cards.filter(c=>brands.resolve(c.agent)?.cli).length;
-    counts.desktop = m.cards.filter(c=>brands.resolve(c.agent)?.desktop).length;
+
+    const desktopEntries = [];
+    const cliEntries = [];
+    const makeChannelEntry = (c, channel) => {
+      const isDesk = channel === 'desktop';
+      const rtActive = isDesk
+        ? ('desktopRuntimeActive' in c ? Boolean(c.desktopRuntimeActive) : Boolean(c.runtimeActive))
+        : ('cliRuntimeActive' in c ? Boolean(c.cliRuntimeActive) : Boolean(c.runtimeActive));
+      const rtState = isDesk
+        ? (c.desktopRuntimeState || (rtActive ? (c.runtimeState || 'running') : 'stopped'))
+        : (c.cliRuntimeState || (rtActive ? (c.runtimeState || 'running') : 'stopped'));
+      const baseName = String(c.name || '');
+      const displayName = isDesk
+        ? (c.desktopName || baseName.replace(/\s+cli$/i, '') || baseName)
+        : (c.cliName || baseName);
+      const displayVersion = isDesk
+        ? ('desktopVersion' in c ? (c.desktopVersion || '未获取') : (c.cliVersion || '未获取'))
+        : (c.cliVersion || '未获取');
+      const entry = {
+        ...c,
+        name: displayName,
+        _channel: channel,
+        _entryKey: `${c.agent}:${channel}`,
+        _displayVersion: displayVersion,
+        runtimeActive: rtActive,
+        runtimeState: rtState,
+      };
+      if (!rtActive) {
+        entry.modelSource = 'default';
+        entry.activeModel = c.defaultModel || '未配置';
+        entry.contextRatio = null;
+        entry.liveTps = null;
+        entry.liveSessions = 0;
+      }
+      return entry;
+    };
+    for (const c of (m.cards || [])) {
+      const client = brands.resolve(c.agent);
+      const hasDesktop = Boolean(client ? client.desktop : (c.installed && c.hasDesktop));
+      const hasCli = Boolean(client ? client.cli : (c.installed && c.hasCli));
+      if (!c.installed || (!hasDesktop && !hasCli)) continue;
+      if (hasDesktop) desktopEntries.push(makeChannelEntry(c, 'desktop'));
+      if (hasCli) cliEntries.push(makeChannelEntry(c, 'cli'));
+    }
+    const runtimeRank = (c) => (
+      c.runtimeState === 'running' ? 0 : (c.runtimeState === 'idle_process' ? 1 : 2)
+    );
+    const byRuntime = (a, b) => runtimeRank(a) - runtimeRank(b);
+    desktopEntries.sort(byRuntime);
+    cliEntries.sort(byRuntime);
+    const allEntries = [...desktopEntries, ...cliEntries];
+    const runningEntries = allEntries.filter((c) => c.runtimeActive).length;
+    const supportedTotal = Number(m.counts?.supported) || (m.cards || []).length;
+    const summaryText = `已安装 ${desktopEntries.length} 个桌面端 · ${cliEntries.length} 个 CLI · ${runningEntries} 运行中（后台支持 ${supportedTotal} 个 Agent）`;
+    $('models-summary-note').textContent = m.inflight && (m.cards || []).some(c => !c.hasSnapshot) ? '正在读取模型配置…' : summaryText;
+
     const opts = [
-      { key: 'all', label: '全部', count: counts.all ?? 0 },
-      { key: 'running', label: '运行中', count: counts.running ?? 0 },
-      { key: 'stopped', label: '未运行', count: counts.stopped ?? 0 },
-      { key: 'cli', label: '含 CLI', count: counts.cli ?? 0 },
-      { key: 'desktop', label: '含桌面端', count: counts.desktop ?? 0 },
+      { key: 'all', label: '全部', count: allEntries.length },
+      { key: 'running', label: '运行中', count: runningEntries },
+      { key: 'stopped', label: '未运行', count: allEntries.length - runningEntries },
+      { key: 'desktop', label: '桌面端', count: desktopEntries.length },
+      { key: 'cli', label: 'CLI', count: cliEntries.length },
     ];
     renderSlidingRail($('models-filter-rail'), opts, state.modelsFilter, (fKey) => {
       state.modelsFilter = fKey;
@@ -1093,21 +1371,38 @@
     });
 
     const query = state.modelSearch.trim().toLowerCase();
-    const cards = (m.cards || []).filter((c) => {
-      if (query && ![c.name,c.agent,c.activeModel,c.provider,c.protocol].join(' ').toLowerCase().includes(query)) return false;
+    const matchesEntry = (c) => {
+      const chLabel = c._channel === 'desktop' ? '桌面端 desktop' : 'CLI cli';
+      if (query && ![c.name, c.agent, c.activeModel, c.provider, c.protocol, chLabel].join(' ').toLowerCase().includes(query)) return false;
       if (state.modelsFilter === 'running') return c.runtimeActive;
       if (state.modelsFilter === 'stopped') return !c.runtimeActive;
-      if (state.modelsFilter === 'cli') return brands.resolve(c.agent)?.cli;
-      if (state.modelsFilter === 'desktop') return brands.resolve(c.agent)?.desktop;
       return true;
-    });
+    };
+
+    const visibleDesktop = state.modelsFilter === 'cli' ? [] : desktopEntries.filter(matchesEntry);
+    const visibleCli = state.modelsFilter === 'desktop' ? [] : cliEntries.filter(matchesEntry);
+    const visibleTotal = visibleDesktop.length + visibleCli.length;
 
     const refreshBtn = $('btn-models-refresh');
     if (refreshBtn) refreshBtn.disabled = Boolean(m.inflight);
 
     const grid = $('models-card-grid');
-    $('model-empty').classList.toggle('hidden', cards.length !== 0);
-    const html = cards.map((c) => {
+    const emptyEl = $('model-empty');
+    const emptyText = $('model-empty-text');
+    const resetBtn = $('model-reset');
+    emptyEl.classList.toggle('hidden', visibleTotal !== 0);
+    if (visibleTotal === 0) {
+      if (allEntries.length === 0) {
+        if (emptyText) emptyText.textContent = '本机暂未检测到已安装的桌面端 Agent 或 CLI。';
+        if (resetBtn) resetBtn.classList.add('hidden');
+      } else {
+        if (emptyText) emptyText.textContent = '未找到匹配项。';
+        if (resetBtn) resetBtn.classList.remove('hidden');
+      }
+    }
+
+    const activeSelected = state.selectedAgent || (state.monitor?.source && state.monitor.source !== 'auto' ? state.monitor.source : null);
+    const renderCard = (c) => {
       const rtPill = c.phase === 'loading'
         ? '<span class="soft-pill">读取中</span>'
         : c.runtimeState === 'running'
@@ -1122,26 +1417,20 @@
           : c.modelSource === 'live'
             ? '<span class="soft-pill success">实时模型</span>'
             : '<span class="soft-pill">默认模型</span>';
-      const client=brands.resolve(c.agent);
-      const instPill=client?'':'<span class="soft-pill">未安装</span>';
       const isLive = c.modelSource === 'live';
-      const side=state.modelsFilter==='cli'?'cli':state.modelsFilter==='desktop'?'desktop':'auto';
-      const logoHtml=brands.html(c.agent,side,'agent-logo');
-      const both=client?.desktop && client.cli;
-      const second=both && client.distinct && side==='auto' ? brands.html(c.agent,'cli') : '';
-      const channels=!client?'未检测到客户端':both?'桌面端 + '+second+' CLI':client.cli?'CLI':'桌面端';
-      const activeSelected = state.selectedAgent || (state.monitor?.source && state.monitor.source !== 'auto' ? state.monitor.source : null);
-      const isSelected = activeSelected === c.agent;
+      const logoHtml = brands.html(c.agent, c._channel, 'agent-logo');
+      const channelLabel = c._channel === 'desktop' ? '桌面端' : 'CLI';
+      const isSelected = activeSelected === c._entryKey || activeSelected === c.agent;
       return `
-        <div class="card agent-card" data-agent="${escHtml(c.agent)}" data-active="${String(c.runtimeActive)}" data-runtime-state="${escHtml(c.runtimeState || 'stopped')}" data-selected="${String(isSelected)}" tabindex="0">
+        <div class="card agent-card" data-agent="${escHtml(c.agent)}" data-channel="${escHtml(c._channel)}" data-entry-key="${escHtml(c._entryKey)}" data-active="${String(c.runtimeActive)}" data-runtime-state="${escHtml(c.runtimeState || 'stopped')}" data-selected="${String(isSelected)}" tabindex="0">
           <div class="agent-card-top">
             ${logoHtml}
             <div>
               <div class="card-title">${escHtml(c.name)}</div>
-              <div class="muted-tiny brand-subtitle">${channels} · 版本 ${escHtml(c.cliVersion)}</div>
+              <div class="muted-tiny brand-subtitle">${channelLabel} · 版本 ${escHtml(c._displayVersion || c.cliVersion || '未获取')}</div>
             </div>
           </div>
-          <div class="agent-card-pills">${rtPill}${c.loading?srcPill:''}${instPill}</div>
+          <div class="agent-card-pills">${rtPill}${c.loading?srcPill:''}</div>
           <div class="agent-kv-table">
             ${!isLive&&!c.defaultModel?'<span class="muted-label">暂无模型信息</span>':`
             <div class="agent-kv-row"><span class="agent-kv-k">${isLive ? '运行模型' : '默认模型'}</span><span class="agent-kv-v ${isLive ? 'live' : ''}">${escHtml(c.activeModel)}</span></div>
@@ -1153,11 +1442,35 @@
           <div class="agent-card-foot">
             ${c.liveSessions > 0 ? `<button class="soft-btn primary" data-monitor-agent="${escHtml(c.agent)}" type="button">监控</button>` : ''}
             <button class="soft-btn" type="button" data-refresh-agent="${escHtml(c.agent)}" ${c.loading ? 'disabled' : ''}>${c.loading ? '刷新中…' : '重新读取'}</button>
-
           </div>
         </div>
       `;
-    }).join('');
+    };
+
+    const sections = [];
+    if (visibleDesktop.length) {
+      sections.push(`
+        <div class="models-section" data-models-section="desktop">
+          <div class="models-section-head">
+            <h3 class="models-section-title">桌面端 Agent</h3>
+            <span class="muted-label num">${visibleDesktop.length} 个已安装</span>
+          </div>
+          <div class="models-grid">${visibleDesktop.map(renderCard).join('')}</div>
+        </div>
+      `);
+    }
+    if (visibleCli.length) {
+      sections.push(`
+        <div class="models-section" data-models-section="cli">
+          <div class="models-section-head">
+            <h3 class="models-section-title">CLI</h3>
+            <span class="muted-label num">${visibleCli.length} 个已安装</span>
+          </div>
+          <div class="models-grid">${visibleCli.map(renderCard).join('')}</div>
+        </div>
+      `);
+    }
+    const html = sections.join('');
 
     if (html === grid._last) return;
     const focusKey = grid.contains(document.activeElement) ? {...document.activeElement.dataset} : null;
@@ -1167,19 +1480,19 @@
       Object.keys(focusKey).some(k => btn.dataset[k] === focusKey[k]))?.focus({preventScroll:true});
   }
 
-  function selectAgentCard(agent) {
-    if (!agent || state.selectedAgent === agent) return;
-    state.selectedAgent = agent;
+  function selectAgentCard(entryKey) {
+    if (!entryKey || state.selectedAgent === entryKey) return;
+    state.selectedAgent = entryKey;
     const grid = $('models-card-grid');
     if (!grid) return;
     for (const el of grid.querySelectorAll('.agent-card')) {
-      el.dataset.selected = String(el.dataset.agent === agent);
+      el.dataset.selected = String(el.dataset.entryKey === entryKey || el.dataset.agent === entryKey);
     }
   }
 
   async function modelAction(event) {
     const card = event.target.closest('.agent-card');
-    if (card?.dataset.agent) selectAgentCard(card.dataset.agent);
+    if (card?.dataset.entryKey || card?.dataset.agent) selectAgentCard(card.dataset.entryKey || card.dataset.agent);
     const btn = event.target.closest('button');
     if (!btn) return;
     const {monitorAgent,refreshAgent,openAgent} = btn.dataset;
@@ -1315,17 +1628,38 @@
     const fpVizGrid = $('pers-fp-viz-grid');
     if (fpVizGrid) {
       const fpVizOptions = [
-        { key: 'radar', title: '五维雷达图 · 轮廓总览', desc: '高清超采样重绘，直观查看五维形态' },
-        { key: 'bars', title: '特征条形图 · 极简清晰', desc: '水平像素对齐，100% 缩放零锯齿' },
+        {
+          key: 'radar',
+          title: '五维雷达图 · 轮廓总览',
+          preview: '<img class="fp-viz-thumb fp-viz-thumb-radar" src="/static/fp-radar-preview.png" alt="" aria-hidden="true" draggable="false" />',
+        },
+        {
+          key: 'bars',
+          title: '特征条形图 · 极简清晰',
+          preview: `<svg class="fp-viz-thumb" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+            <rect x="6" y="8" width="36" height="4.5" rx="2.25" fill="var(--border)"/>
+            <rect x="6" y="8" width="29" height="4.5" rx="2.25" fill="var(--accent-text)"/>
+            <rect x="6" y="15.5" width="36" height="4.5" rx="2.25" fill="var(--border)"/>
+            <rect x="6" y="15.5" width="21" height="4.5" rx="2.25" fill="var(--accent)"/>
+            <rect x="6" y="23" width="36" height="4.5" rx="2.25" fill="var(--border)"/>
+            <rect x="6" y="23" width="33" height="4.5" rx="2.25" fill="var(--accent-text)"/>
+            <rect x="6" y="30.5" width="36" height="4.5" rx="2.25" fill="var(--border)"/>
+            <rect x="6" y="30.5" width="17" height="4.5" rx="2.25" fill="var(--accent)"/>
+            <rect x="6" y="38" width="36" height="4.5" rx="2.25" fill="var(--border)"/>
+            <rect x="6" y="38" width="26" height="4.5" rx="2.25" fill="var(--accent-text)" fill-opacity="0.82"/>
+          </svg>`,
+        },
       ];
       const curFpViz = getFpVizMode();
       fpVizGrid.innerHTML = fpVizOptions.map((opt) => `
-        <button class="card theme-card" type="button" data-fp-viz="${escHtml(opt.key)}" data-selected="${String(opt.key === curFpViz)}">
-          <div class="theme-card-head">
-            <span class="card-title">${escHtml(opt.title)}</span>
-            <span class="chosen" aria-hidden="true">✓</span>
-          </div>
-          <div class="theme-card-sub">${escHtml(opt.desc)}</div>
+        <button class="card theme-card fp-viz-card" type="button" data-fp-viz="${escHtml(opt.key)}" data-selected="${String(opt.key === curFpViz)}">
+          <span class="fp-viz-preview">${opt.preview}</span>
+          <span class="fp-viz-card-copy">
+            <div class="theme-card-head">
+              <span class="card-title">${escHtml(opt.title)}</span>
+              <span class="chosen" aria-hidden="true">✓</span>
+            </div>
+          </span>
         </button>
       `).join('');
       fpVizGrid.querySelectorAll('[data-fp-viz]').forEach((card) => {
@@ -1808,28 +2142,123 @@
     ensureAnimLoop();
   }
 
-  // Paint on the button's non-interactive layer. Its hit area and DOM never move.
-  let pressWave;
-  function cancelPressWave() {
-    pressWave?.cancel();
-    pressWave = null;
+  // Unified Soft Tactile press & multi-ripple engine (Scheme A).
+  // Does not alter any slide/toggle/page/theme switching animations.
+  const PRESS_SELECTOR = [
+    'button:enabled:not(.win-ctrl-btn,[aria-disabled="true"])',
+    'a.sidebar-btn',
+    '.session-picker:not([data-disabled="true"])',
+    '.agent-card',
+    '.theme-card',
+    '.fp-group-model-row',
+    '.task-table tbody tr',
+    '.task-table th',
+    '.fp-matrix-wrap tbody tr',
+    '.drawer-body summary'
+  ].join(', ');
+  const NO_RIPPLE_SELECTOR = '.drawer-close-btn, .fp-modal-close, .search-clear, tr, th, summary';
+
+  const activeRipples = new WeakMap();
+  let pressedTargets = new Set();
+
+  function clearRippleNodes(el) {
+    const list = activeRipples.get(el);
+    if (list) {
+      list.forEach(({ wave, anim }) => {
+        try { anim?.cancel(); } catch (_) {}
+        wave.remove();
+      });
+      activeRipples.delete(el);
+    }
+    el.querySelector(':scope > .press-ripple-layer')?.remove();
   }
+
+  function releaseRipples(el) {
+    const list = activeRipples.get(el);
+    if (!list || !list.length) return;
+    activeRipples.set(el, []);
+    list.forEach(({ wave }) => {
+      const startOpacity = parseFloat(getComputedStyle(wave).opacity);
+      const fade = wave.animate([
+        { opacity: Number.isFinite(startOpacity) ? startOpacity : 1 },
+        { opacity: 0 }
+      ], { duration: 240, easing: 'ease-out', fill: 'forwards' });
+      const cleanup = () => {
+        wave.remove();
+        const layer = el.querySelector(':scope > .press-ripple-layer');
+        if (layer && !layer.childElementCount) layer.remove();
+      };
+      fade.onfinish = fade.oncancel = cleanup;
+    });
+  }
+
+  function cancelPressWave() {
+    pressedTargets.forEach((el) => {
+      el.classList.remove('is-pressing');
+      clearRippleNodes(el);
+    });
+    pressedTargets.clear();
+  }
+
+  function releasePress() {
+    if (!pressedTargets.size) return;
+    pressedTargets.forEach((el) => {
+      el.classList.remove('is-pressing');
+      releaseRipples(el);
+    });
+    pressedTargets.clear();
+  }
+
+  function spawnRipple(target, e) {
+    if (target.matches(NO_RIPPLE_SELECTOR)) return;
+    let layer = target.querySelector(':scope > .press-ripple-layer');
+    if (!layer) {
+      layer = document.createElement('span');
+      layer.className = 'press-ripple-layer';
+      layer.setAttribute('aria-hidden', 'true');
+      target.insertBefore(layer, target.firstChild);
+    }
+    const box = target.getBoundingClientRect();
+    const x = e.clientX - box.left;
+    const y = e.clientY - box.top;
+    const reach = Math.hypot(Math.max(x, box.width - x), Math.max(y, box.height - y));
+    const size = Math.max(reach * 2, 24);
+    const isLight = target.matches('button.soft-btn.primary, #health-alert');
+    const isCard = target.matches('.agent-card, .theme-card, .fp-group-model-row');
+
+    const wave = document.createElement('span');
+    wave.className = 'press-ripple';
+    wave.style.left = `${x}px`;
+    wave.style.top = `${y}px`;
+    wave.style.width = `${size}px`;
+    wave.style.height = `${size}px`;
+
+    if (isLight) {
+      wave.style.background = 'radial-gradient(circle, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.09) 70%, transparent 100%)';
+    } else if (isCard) {
+      wave.style.background = 'radial-gradient(circle, color-mix(in srgb, var(--accent-text) 9%, transparent) 0%, color-mix(in srgb, var(--accent-text) 3%, transparent) 72%, transparent 100%)';
+    } else {
+      wave.style.background = 'radial-gradient(circle, color-mix(in srgb, var(--accent-text) 14%, transparent) 0%, color-mix(in srgb, var(--accent-text) 5%, transparent) 72%, transparent 100%)';
+    }
+
+    layer.appendChild(wave);
+    const anim = wave.animate([
+      { transform: 'translate(-50%, -50%) scale(0.08)', opacity: 0.9 },
+      { transform: 'translate(-50%, -50%) scale(1)', opacity: 1 }
+    ], { duration: 340, easing: 'cubic-bezier(0.2, 0.75, 0.3, 1)', fill: 'forwards' });
+
+    const list = activeRipples.get(target) || [];
+    list.push({ wave, anim });
+    activeRipples.set(target, list);
+  }
+
   function paintPress(e) {
     if (e.button !== 0 || !e.isPrimary || state.reducedMotion || suspended()) return;
-    cancelPressWave();
-    const button = e.target.closest?.('button:enabled:not(.win-ctrl-btn,[aria-disabled="true"])');
-    if (!button) return;
-    const box = button.getBoundingClientRect();
-    const x = e.clientX - box.left, y = e.clientY - box.top;
-    const reach = Math.hypot(Math.max(x, box.width-x), Math.max(y, box.height-y));
-    const circle = r => `circle(${r}px at ${x}px ${y}px)`;
-    pressWave = button.animate([
-      {clipPath: circle(0), opacity: .14},
-      {clipPath: circle(reach), opacity: 0}
-    ], {id: 'bench-press', pseudoElement: '::before', duration: 320, easing: 'cubic-bezier(.2,.62,.35,1)'});
-    pressWave.onfinish = pressWave.oncancel = e => {
-      if (pressWave === e.target) pressWave = null;
-    };
+    const target = e.target.closest?.(PRESS_SELECTOR);
+    if (!target) return;
+    target.classList.add('is-pressing');
+    pressedTargets.add(target);
+    spawnRipple(target, e);
   }
 
   function bindEvents() {
@@ -1840,6 +2269,7 @@
       if(key)activeTransition?.skipTransition();
     };
     window.addEventListener('pointerdown',e=>{ inputMode(false); paintPress(e); },true);
+    window.addEventListener('pointerup',releasePress,true);
     window.addEventListener('pointercancel',cancelPressWave,true);
     window.addEventListener('blur',()=>{
       cancelPressWave();
@@ -1873,10 +2303,12 @@
       const next=group[(group.indexOf(e.target)+group.length+delta)%group.length];
       e.preventDefault();next.focus({preventScroll:true});next.click();
     },true);
-    $('health-alert').onclick=()=>{
-      if(state.monitor.view.agent_id)$('session-detail').click();
+    const openMonitorDetail = () => {
+      if (state.monitor?.view?.agent_id) $('session-detail').click();
       else $('health-info').focus();
     };
+    $('health-alert').onclick = openMonitorDetail;
+    if ($('source-error-pill')) $('source-error-pill').onclick = openMonitorDetail;
     $('health-info').tabIndex=-1;
     $('overview-toggle').onclick = () => {
       const hidden = $('agent-overview').classList.toggle('hidden');
@@ -1892,7 +2324,16 @@
     $('btn-open-data').title = '打开数据目录';
     $('btn-open-data').setAttribute('aria-label','打开数据目录');
     $('scope-select').onchange = event => changeScope({scope:event.target.value});
-    $('session-select').onchange = event => selectSession(event.target.value);
+    $('session-select').onchange = event => {
+      const nextId = event.target.value;
+      const mon = state.monitor;
+      const sessions = mon?.sessions || [];
+      const curId = mon?.view?.agent_id || mon?.view?.session_id || '';
+      const curIdx = sessions.findIndex((s) => s.id === curId || s.session_id === curId);
+      const nextIdx = sessions.findIndex((s) => s.id === nextId || s.session_id === nextId);
+      const dir = (curIdx >= 0 && nextIdx >= 0 && nextIdx !== curIdx) ? (nextIdx > curIdx ? 1 : -1) : 1;
+      selectSession(nextId, dir);
+    };
     $('session-detail').onclick = () => openTaskDrawer('session:'+state.monitor.view.agent_id);
     $('source-toggle').onclick = () => {
       state.expandSources = !state.expandSources;
@@ -1917,6 +2358,10 @@
         page.scrollTop += page.querySelector('.task-board-card').getBoundingClientRect().top - page.getBoundingClientRect().top;
         $('agent-task-tbody').rows[0]?.focus({preventScroll:true});
       };
+    }
+    const taskWrap = $('agent-task-pill')?.parentElement;
+    if (taskWrap && typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => updateTaskTablePill(true)).observe(taskWrap);
     }
     $('agent-task-tbody').onclick = event => {
       const row = event.target.closest('tr');
@@ -1973,6 +2418,7 @@
     });
     $('btn-topbar-refresh').onclick=async()=>{
       if(state.refreshing)return;
+      taskDetailCache.clear();
       setRefreshingUi(true);
       try{
         if(!ws||ws.readyState!==WebSocket.OPEN)throw Error();
@@ -2099,7 +2545,7 @@
 
     $('btn-prev-session').addEventListener('click', () => cycleSession(-1));
     $('btn-next-session').addEventListener('click', () => cycleSession(1));
-    for (const scroller of [document.querySelector('.source-bar-card'), $('agent-scope-rail')]) {
+    for (const scroller of [document.querySelector('.source-bar-card')]) {
       if (!scroller) continue;
       scroller.addEventListener('wheel', (e) => {
         if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && scroller.scrollWidth > scroller.clientWidth) {
@@ -2165,18 +2611,20 @@
     window.addEventListener('resize', () => {
       ensureAnimLoop();
       updateSidebarPill(true);
-      ['monitor-source-rail', 'agent-scope-rail', 'agent-range-rail', 'agent-status-rail', 'models-filter-rail']
+      ['monitor-source-rail', 'agent-range-rail', 'agent-status-rail', 'models-filter-rail']
         .forEach((id) => updateSlidingPill($(id), { immediate: true }));
       renderSparklines();
     });
 
     if (typeof ResizeObserver === 'function') {
       const railObserver = new ResizeObserver((entries) => {
+        const now = performance.now();
         for (const entry of entries) {
-          updateSlidingPill(entry.target, { immediate: true });
+          const sliding = now < (entry.target._slideUntil || 0);
+          updateSlidingPill(entry.target, { immediate: !sliding });
         }
       });
-      ['monitor-source-rail', 'agent-scope-rail', 'agent-range-rail', 'agent-status-rail', 'models-filter-rail']
+      ['monitor-source-rail', 'agent-range-rail', 'agent-status-rail', 'models-filter-rail']
         .forEach((id) => {
           const el = $(id);
           if (el) railObserver.observe(el);
@@ -2201,6 +2649,17 @@
       }
       const tgt = e.target;
       if (tgt && tgt.closest && tgt.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (tgt.matches('#agent-task-tbody tr') && ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+        const rows = Array.from($('agent-task-tbody')?.rows || []);
+        const idx = rows.indexOf(tgt);
+        if (idx >= 0 && rows.length) {
+          const nextRow = e.key === 'Home' ? rows[0] : e.key === 'End' ? rows[rows.length - 1] : rows[(idx + (e.key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length];
+          e.preventDefault();
+          nextRow.focus({ preventScroll: true });
+          selectTaskRow(nextRow.dataset.key);
+          return;
+        }
+      }
       if ((e.key === 'Enter' || e.key === ' ') && tgt.matches('#page-agent th[data-sort],#agent-task-tbody tr')) {
         e.preventDefault();
         tgt.click();
@@ -2250,6 +2709,55 @@
     });
   }
 
+  function getSessionSlideEls() {
+    return [$('session-top-stage'), $('session-meta-stage')].filter(Boolean);
+  }
+
+  function cancelSessionSlideAnims() {
+    for (const el of [...getSessionSlideEls(), $('mon-session-counter')]) {
+      if (el?.getAnimations) el.getAnimations().forEach((a) => { try { a.cancel(); } catch (_) {} });
+    }
+  }
+
+  function animateSessionOut(dir) {
+    if (!dir || keyboard || state.reducedMotion) return Promise.resolve();
+    const stages = getSessionSlideEls();
+    const counter = $('mon-session-counter');
+    if (!stages.length) return Promise.resolve();
+    cancelSessionSlideAnims();
+    const d = dir >= 0 ? 1 : -1;
+    const outAnims = stages.map((el) => el.animate([
+      { transform: 'translateX(0)', opacity: 1 },
+      { transform: `translateX(${-d * 34}px)`, opacity: 0 }
+    ], { duration: 130, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }));
+    if (counter) {
+      counter.animate([
+        { transform: 'translateX(0)', opacity: 1 },
+        { transform: `translateX(${-d * 12}px)`, opacity: 0 }
+      ], { duration: 130, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' });
+    }
+    return outAnims[0].finished.catch(() => {});
+  }
+
+  function animateSessionIn(dir) {
+    if (!dir || keyboard || state.reducedMotion) return;
+    const stages = getSessionSlideEls();
+    const counter = $('mon-session-counter');
+    if (!stages.length) return;
+    cancelSessionSlideAnims();
+    const d = dir >= 0 ? 1 : -1;
+    stages.forEach((el) => el.animate([
+      { transform: `translateX(${d * 34}px)`, opacity: 0 },
+      { transform: 'translateX(0)', opacity: 1 }
+    ], { duration: 230, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'both' }));
+    if (counter) {
+      counter.animate([
+        { transform: `translateX(${d * 12}px)`, opacity: 0 },
+        { transform: 'translateX(0)', opacity: 1 }
+      ], { duration: 230, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'both' });
+    }
+  }
+
   async function cycleSession(delta) {
     const mon = state.monitor;
     if (!mon || !mon.sessions || mon.sessions.length < 2) return;
@@ -2259,17 +2767,23 @@
       s.id === curAgentId || (curSessionId && (s.id === curSessionId || s.session_id === curSessionId))
     )));
     const next = mon.sessions[(idx + delta + mon.sessions.length) % mon.sessions.length];
-    return selectSession(next.id);
+    return selectSession(next.id, delta);
   }
 
-  async function selectSession(id) {
+  async function selectSession(id, dir = 0) {
     const seq = ++monitorReqSeq;
+    const outPromise = animateSessionOut(dir);
     try {
-      const nextMon = await fetchJson(`/api/monitor?session_id=${encodeURIComponent(id)}`);
-      if (seq !== monitorReqSeq) return;
+      const [nextMon] = await Promise.all([
+        fetchJson(`/api/monitor?session_id=${encodeURIComponent(id)}`),
+        outPromise,
+      ]);
+      if (seq !== monitorReqSeq) { cancelSessionSlideAnims(); return; }
       state.monitor = nextMon;
       renderMonitor();
+      animateSessionIn(dir);
     } catch (_) {
+      cancelSessionSlideAnims();
       if (seq === monitorReqSeq) { renderMonitor(); showToast('切换会话失败'); }
     }
   }

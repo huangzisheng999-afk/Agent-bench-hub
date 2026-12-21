@@ -7,17 +7,35 @@
   --btn-ease: cubic-bezier(.2,.8,.2,1);
 }
 
-/* The ripple is clipped to the button, without clipping labels, focus or menus. */
-:where(button) { position: relative; }
-button:enabled:not(.win-ctrl-btn,[aria-disabled=true])::before {
-  content: "";
+/* Unified click-press feedback layer (Scheme A: Soft Tactile).
+   Switch/slide transitions (.t-tabs-pill, .fp-seg-pill, .sidebar-sliding-pill,
+   .task-sliding-pill, page/drawer/theme transitions) are intentionally untouched. */
+:where(
+  button,
+  a.sidebar-btn,
+  .session-picker,
+  .agent-card,
+  .theme-card,
+  .fp-group-model-row,
+  .drawer-body summary
+) { position: relative; }
+
+.press-ripple-layer {
   position: absolute;
   inset: 0;
-  pointer-events: none;
   border-radius: inherit;
-  background: currentColor;
-  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
 }
+.press-ripple {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scale(0.08);
+  will-change: transform, opacity;
+}
+
 button:disabled, button[aria-disabled=true] {
   cursor: default;
   box-shadow: none;
@@ -95,13 +113,30 @@ button.soft-btn.primary:disabled {
   color: var(--error);
 }
 
-/* Segments share one recessed track, with a bright selected face. */
+/* Segments share one recessed track, with a bright sliding selected face. */
 .fp-seg-bar {
+  position: relative;
   border-radius: 10px;
   background-color: var(--ui-tray, color-mix(in srgb, var(--accent) 9%, var(--surface)));
   box-shadow: inset 0 1px 2px var(--shadow);
 }
-.fp-seg-btn { border-radius: 7px; }
+.fp-seg-pill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 7px;
+  background-color: var(--ui-segment, var(--surface));
+  box-shadow: 0 1px 3px var(--btn-shade), 0 0 0 1px var(--btn-shade);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition: transform var(--qoder-tabs-duration) var(--qoder-tabs-ease),
+              width var(--qoder-tabs-duration) var(--qoder-tabs-ease),
+              height var(--qoder-tabs-duration) var(--qoder-tabs-ease),
+              opacity 140ms ease;
+  will-change: transform, width;
+}
+.fp-seg-btn { position: relative; z-index: 1; border-radius: 7px; }
 .fp-seg-btn:enabled:hover:not([aria-selected=true]) {
   color: var(--accent-text);
   background-color: color-mix(in srgb, var(--surface) 60%, transparent);
@@ -111,8 +146,13 @@ button.soft-btn.primary:disabled {
   background-color: var(--ui-segment, var(--surface));
   box-shadow: 0 1px 3px var(--btn-shade), 0 0 0 1px var(--btn-shade);
 }
+.fp-seg-bar[data-sliding-ready="true"] .fp-seg-btn[aria-selected=true] {
+  background-color: transparent;
+  box-shadow: none;
+}
 .fp-seg-bar .fp-seg-btn:focus-visible,
 .sidebar .nav-item:focus-visible { outline-offset: -2px; }
+:root:not(.keyboard) .fp-seg-bar .fp-seg-btn:focus-visible { outline: none; }
 .sidebar-sliding-pill { border-color: color-mix(in srgb, var(--accent) 12%, var(--nav-active)); }
 .nav-item:enabled:hover .nav-icon { color: var(--accent-text); }
 .ui-select-trigger:enabled:hover { background-color: var(--raised); border-color: var(--btn-edge); }
@@ -120,11 +160,58 @@ button.soft-btn.primary:disabled {
 
 /* Motion is decorative. All states above work with the keyboard and reduced motion. */
 @media (prefers-reduced-motion: no-preference) {
-  :root:not(.keyboard) button:enabled:not([aria-disabled=true]) {
-    transition: background-color 140ms var(--btn-ease), color 120ms ease,
-                border-color 140ms var(--btn-ease), box-shadow 180ms var(--btn-ease);
+  :root:not(.keyboard) button:enabled:not(.win-ctrl-btn,[aria-disabled=true]),
+  :root:not(.keyboard) a.sidebar-btn,
+  :root:not(.keyboard) .session-picker:not([data-disabled="true"]) {
+    transition: scale 220ms cubic-bezier(.22,1,.36,1),
+                background-color 140ms var(--btn-ease),
+                color 120ms ease,
+                border-color 140ms var(--btn-ease),
+                box-shadow 180ms var(--btn-ease);
   }
-  :root:not(.keyboard) button:enabled:active { transition-duration: 55ms; }
+  :root:not(.keyboard) :is(.agent-card, .theme-card, .fp-group-model-row) {
+    transition: scale 220ms cubic-bezier(.22,1,.36,1),
+                border-color 160ms ease,
+                box-shadow 160ms ease,
+                background-color 160ms ease;
+  }
+
+  /* Tier 1: Primary, regular & pill buttons */
+  :root:not(.keyboard) button:enabled:not(.win-ctrl-btn,[aria-disabled=true],.mini-round-btn,.drawer-close-btn,.fp-modal-close,.search-clear,.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option,.theme-card).is-pressing,
+  :root:not(.keyboard) a.sidebar-btn.is-pressing,
+  :root:not(.keyboard) .session-picker:not([data-disabled="true"]).is-pressing {
+    scale: 0.968;
+    transition-duration: 60ms;
+  }
+  /* Tier 2: Small icon & close buttons */
+  :root:not(.keyboard) button:is(.drawer-close-btn,.fp-modal-close,.search-clear):enabled.is-pressing {
+    scale: 0.90;
+    transition-duration: 55ms;
+  }
+  :root:not(.keyboard) button.mini-round-btn:enabled.is-pressing {
+    scale: 0.94;
+    transition-duration: 55ms;
+  }
+  /* Tier 3: Nav items, segmented buttons & option chips (sliding pills stay untouched) */
+  :root:not(.keyboard) button:is(.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option):enabled.is-pressing {
+    scale: 0.985;
+    transition-duration: 55ms;
+  }
+  /* Tier 4: Clickable cards */
+  :root:not(.keyboard) :is(.agent-card,.theme-card,.fp-group-model-row).is-pressing {
+    scale: 0.988;
+    transition-duration: 70ms;
+  }
+  /* Tier 4: Table rows & summaries (no scaling to keep .task-sliding-pill aligned) */
+  :root:not(.keyboard) :is(.task-table tbody tr, .fp-matrix-wrap tbody tr, .task-table th).is-pressing {
+    background-color: color-mix(in srgb, var(--accent) 13%, var(--surface));
+    transition-duration: 55ms;
+  }
+  :root:not(.keyboard) .drawer-body summary.is-pressing {
+    opacity: 0.72;
+    transition: opacity 55ms ease;
+  }
+
   .nav-icon { transition: translate 180ms var(--btn-ease), color 140ms ease; }
   :root:not(.keyboard) .nav-item:enabled:hover .nav-icon { translate: 1px 0; }
   :root:not(.keyboard) .nav-item:enabled:active .nav-icon { translate: 2px 0; }

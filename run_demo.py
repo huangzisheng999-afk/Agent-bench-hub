@@ -88,7 +88,7 @@ def main():
     source_mode.add_argument('--demo', action='store_true',
                              help='Offline: synthetic isolated demo fixtures, no weather requests or preferences')
     source_mode.add_argument('--installed', action='store_true',
-                             help='Clean offline startup for installed app: no demo fixtures, weather or host data')
+                             help='Installed desktop app startup: clean user data (no demo fixtures) with live local host detection')
     parser.add_argument('--capture-width', type=int, default=1480)
     parser.add_argument('--capture-height', type=int, default=950)
     parser.add_argument('--capture', action='store_true',
@@ -131,8 +131,10 @@ def main():
         }
         initial_weather = weather_map.get(args.weather, 'clear-day')
         initial_season = args.season or ('spring' if (args.capture or args.weather) else resolve_season())
-        use_live_host = not (args.demo or args.capture or args.smoke or args.installed)
-        interactive = not (args.capture or args.demo or args.smoke or args.installed or args.weather or args.season)
+        use_live_host = not (args.demo or args.capture or args.smoke)
+        if use_live_host:
+            os.environ.setdefault('AGENT_BENCH_PROVIDERS_FILE', str(DEMO / 'custom_providers.json'))
+        interactive = not (args.capture or args.demo or args.smoke or args.weather or args.season)
         pref = DEMO / 'appearance.json'
         initial_season, initial_weather, auto_weather, cloud_variant, rain_intensity = read_appearance(
             pref if interactive else None, initial_season, initial_weather)

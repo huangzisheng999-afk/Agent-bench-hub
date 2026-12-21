@@ -245,21 +245,91 @@ def preview(value, limit=160):
 
 
 TITLE_MARKERS = ('附件引用', 'Attached files', 'Attached references', '<ADDITIONAL_METADATA>')
+_AT_PATH_RE = re.compile(r'@\[([^\[\]]+)\]')
+_WIN_DRIVE_RE = re.compile(r'^[A-Za-z]:[\\/]')
 
 
-def prompt_title(value, limit=100):
-    """Drop XML prompt wrappers and appended attachment-reference blocks so the title stays a title."""
+def _looks_like_path(value):
+    text = str(value or '').strip()
+    if not text:
+        return False
+    return bool(_WIN_DRIVE_RE.match(text) or text.startswith(('\\\\', '/', '~/')))
+
+
+def _strip_user_request_wrapper(value):
     text = '' if value is None else str(value)
     m = re.search(r'<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>|$)', text, re.DOTALL)
     if m and m.group(1).strip():
-        text = m.group(1)
-    else:
-        text = re.sub(r'</?USER_REQUEST>', ' ', text)
+        return m.group(1)
+    return re.sub(r'</?USER_REQUEST>', ' ', text)
+
+
+def extract_prompt_workspace(value):
+    """Extract the first workspace/file path from ``@[...]`` prompt mentions."""
+    text = _strip_user_request_wrapper(value)
+    for m in _AT_PATH_RE.finditer(text):
+        candidate = m.group(1).strip()
+        if not _looks_like_path(candidate):
+            continue
+        try:
+            if os.path.isfile(candidate):
+                parent = os.path.dirname(candidate)
+                if parent:
+                    return parent
+        except OSError:
+            pass
+        return candidate
+    return ''
+
+
+def _extract_tool_workspace(arguments):
+    """Best-effort workspace path from Antigravity tool call arguments."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (TypeError, ValueError):
+            return ''
+    if not isinstance(arguments, dict):
+        return ''
+    dir_keys = ('Cwd', 'cwd', 'DirectoryPath', 'SearchDirectory', 'SearchPath', 'workspace', 'root_dir')
+    file_keys = ('TargetFile', 'AbsolutePath', 'file_path', 'path')
+    for key in dir_keys:
+        val = str(arguments.get(key) or '').strip()
+        if _looks_like_path(val) and not _is_internal_workspace_path(val):
+            try:
+                if os.path.isfile(val):
+                    return os.path.dirname(val) or val
+            except OSError:
+                pass
+            return val
+    for key in file_keys:
+        val = str(arguments.get(key) or '').strip()
+        if _looks_like_path(val) and not _is_internal_workspace_path(val):
+            parent = os.path.dirname(val)
+            if parent:
+                return parent
+    return ''
+
+
+def _is_internal_workspace_path(path_text):
+    low = str(path_text or '').replace('\\', '/').lower()
+    return any(tok in low for tok in ('/.gemini/', '/appdata/', '/temp/', '/tmp/'))
+
+
+def prompt_title(value, limit=100):
+    """Drop XML prompt wrappers, ``@[path]`` mentions, and attachment blocks so the title stays a title."""
+    text = _strip_user_request_wrapper(value)
     for marker in TITLE_MARKERS:
         index = text.find(marker)
         if index > 0:
             text = text[:index]
             break
+    cleaned = _AT_PATH_RE.sub(
+        lambda m: ' ' if _looks_like_path(m.group(1)) else m.group(0),
+        text,
+    )
+    if cleaned.strip():
+        text = cleaned
     return preview(text, limit)
 
 
@@ -570,6 +640,61 @@ def _classify_claude_channel(exes):
     if has_cli:
         return 'cli', 'Claude CLI', 'CLI'
     return '', 'Claude', 'Desktop + CLI'
+
+
+_GENERIC_DESKTOP_PATH_TOKENS = (
+    '/windowsapps/', '/programs/codex/', '/programs/openai/codex/',
+    '/programs/antigravity/', '/programs/qoder/', '/programs/workbuddy',
+    '/programs/zcode/', '/programs/trae cn/', '/programs/ai.opencode.desktop/',
+    '/programs/cursor/', '/programs/kimi code/', '/programs/stepcode/',
+    '/programs/minimax', '/programs/phanthywork/', '/google/gemini/',
+    '/deepseek harness desktop/', '/piagentdesktop/', '/pi agent desktop/',
+    'ollama app.exe', 'desktop.exe', 'antigravity.exe', 'qoder.exe',
+    'workbuddy.exe', 'workbuddyai.exe', 'zcode.exe', 'trae cn.exe',
+    'opencode.exe', 'cursor.exe', 'kimi code.exe', 'stepcode.exe',
+    'minimax code.exe', 'phanthywork.exe', 'doubao.exe', 'yan agent.exe',
+)
+_GENERIC_CLI_PATH_TOKENS = (
+    '/.local/bin/', '/npm/', '/node_modules/', '/bun/', '/pnpm/', '/yarn/',
+    '/scoop/', '/volta/', '/cargo/bin/', '/resources/opencode-cli.exe',
+    '/cli/bin/', 'cli.exe', 'cli.cmd', 'qodercli', 'traecli', 'dsh.cmd',
+    'dsh-tui', 'agy.exe', 'mcode.exe', 'phanthy-codeo', 'ollama.exe',
+)
+
+
+def _classify_runtime_channel(adapter, exes):
+    """Classify running process executables into desktop / cli / both / '' for any adapter."""
+    if adapter.key == 'claude':
+        return _classify_claude_channel(exes)
+    has_desktop = False
+    has_cli = False
+    kind_low = str(adapter.kind or '').lower()
+    for exe in exes or ():
+        if not exe:
+            continue
+        norm = str(exe).replace('\\', '/').lower()
+        # Bundled CLI binaries inside a desktop install still count as CLI if explicitly named *-cli / /cli/bin/
+        if any(tok in norm for tok in ('/resources/opencode-cli.exe', '/cli/bin/', 'qodercli', 'traecli', 'dsh-tui', 'phanthy-codeo')):
+            has_cli = True
+        elif _is_electron_desktop_exe(exe) or any(tok in norm for tok in _GENERIC_DESKTOP_PATH_TOKENS):
+            has_desktop = True
+        elif any(tok in norm for tok in _GENERIC_CLI_PATH_TOKENS) or norm.endswith('.cmd'):
+            has_cli = True
+        elif 'desktop' in kind_low and 'cli' not in kind_low:
+            has_desktop = True
+        elif 'cli' in kind_low and 'desktop' not in kind_low:
+            has_cli = True
+        elif '/programs/' in norm or '/appdata/local/' in norm:
+            has_desktop = True
+        else:
+            has_cli = True
+    if has_desktop and has_cli:
+        return 'both', adapter.label, 'Desktop + CLI'
+    if has_desktop:
+        return 'desktop', adapter.label, 'Desktop'
+    if has_cli:
+        return 'cli', adapter.label, 'CLI'
+    return '', adapter.label, adapter.kind
 
 
 def _pid_exe_path(pid):
@@ -1835,11 +1960,16 @@ class SessionState:
         if kind == 'USER_INPUT':
             self._agy_last_gen = None
             self._close_agy_pending(ts)
-            text = preview(event.get('content'), 200)
+            raw_content = event.get('content')
+            if not self.cwd:
+                ws = extract_prompt_workspace(raw_content)
+                if ws:
+                    self.cwd = ws
+            text = preview(raw_content, 200)
             self.prompts += 1
             self.turns += 1
-            if text and not self.title:
-                self.title = prompt_title(text)
+            if raw_content and not self.title:
+                self.title = prompt_title(raw_content)
             self._event('prompt', ts, text=text)
             self._mark_generating(ts)
             return
@@ -1936,7 +2066,12 @@ class SessionState:
                 if isinstance(tc, dict):
                     name = tc.get('name') or tc.get('tool') or 'tool'
                     ident = tc.get('id') or f"agy-tc-{event.get('step_index')}-{name}-{self._seq}"
-                    self._start_tool(ident, name, tool_detail(tc.get('args') or tc.get('arguments')), ts)
+                    tc_args = tc.get('args') or tc.get('arguments')
+                    if not self.cwd:
+                        ws = _extract_tool_workspace(tc_args)
+                        if ws:
+                            self.cwd = ws
+                    self._start_tool(ident, name, tool_detail(tc_args), ts)
                     self._agy_pending_tools.append(ident)
             if event.get('content'):
                 self._event('response', ts, text=preview(event.get('content'), 200))
@@ -2767,6 +2902,7 @@ class LiveAgentService:
             'key': adapter.key, 'label': adapter.label,
             'edition': adapter.edition, 'accent': adapter.accent,
             'kind': adapter.kind,
+            'runtime_channel': '', 'desktop_running': False, 'cli_running': False,
             'root': str(adapter.data_root), 'running': False, 'pids': [],
             'main_pid': None, 'exe': None, 'session_count': 0,
             'running_sessions': 0, 'last_event_at': None,
@@ -2790,9 +2926,11 @@ class LiveAgentService:
             running = bool(proc.get('running'))
             active_ids = proc.get('session_ids') or set()
             dyn_label, dyn_kind, runtime_channel = adapter.label, adapter.kind, ''
-            if adapter.key == 'claude' and running:
+            if running:
                 exes = proc.get('exes') or ([proc['exe']] if proc.get('exe') else [])
-                runtime_channel, dyn_label, dyn_kind = _classify_claude_channel(exes)
+                runtime_channel, dyn_label, dyn_kind = _classify_runtime_channel(adapter, exes)
+            desktop_running = bool(running and (runtime_channel in ('desktop', 'both') or (not runtime_channel and 'desktop' in str(dyn_kind or '').lower())))
+            cli_running = bool(running and (runtime_channel in ('cli', 'both') or (not runtime_channel and 'cli' in str(dyn_kind or '').lower())))
             rows = self._scanned.get(adapter.key, [])
             source_agents = []
             if adapter.sqlite_db:
@@ -2809,6 +2947,7 @@ class LiveAgentService:
                 last_activity = max(state.mtime or 0.0, state.last_ts or 0.0)
                 session_running = running and (
                     state.session_id in active_ids
+                    or bool(state._pending)
                     or (now - last_activity) <= ACTIVE_SESSION_GRACE_SECONDS)
                 item = state.snapshot(now, session_running, running)
                 item['agent_label'] = dyn_label
@@ -2842,6 +2981,8 @@ class LiveAgentService:
                 'accent': adapter.accent,
                 'kind': dyn_kind,
                 'runtime_channel': runtime_channel,
+                'desktop_running': desktop_running,
+                'cli_running': cli_running,
                 'root': str(adapter.data_root),
                 'running': running,
                 'pids': list(proc.get('pids') or []),

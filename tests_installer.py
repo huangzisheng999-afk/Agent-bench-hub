@@ -1898,3 +1898,72 @@ def test_python_launcher_prefers_bundled_embedded_python(tmp_path):
     bundled_pyw.write_bytes(b'MZ')
     venv_pyw.write_bytes(b'MZ')
     assert installer_support._python_launcher(tmp_path) == bundled_pyw
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows installer test')
+def test_installer_setup_gui_contract_and_non_system_drive_validation(tmp_path):
+    csc = Path(os.environ.get('WINDIR', r'C:\Windows')) / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319' / 'csc.exe'
+    if not csc.is_file():
+        pytest.skip('No .NET Framework 4.8 C# compiler')
+    source_text = (ROOT / 'installer' / 'AgentBenchInstaller.cs').read_text('utf-8')
+    assert 'class SetupForm' in source_text
+    assert 'FolderBrowserDialog' in source_text
+    assert 'GetAvailableDrives' in source_text
+    assert 'Checked = !_options.NoShortcut' in source_text
+    assert 'SHChangeNotify' in source_text
+    assert 'NotifyShellShortcutCreated' in source_text
+
+    dist = tmp_path / 'dist'
+    build = subprocess.run(
+        [sys.executable, '-X', 'utf8', str(ROOT / 'tools' / 'build_installer.py'),
+         '--skip-host', '--version', '0.0.0-drives', '--output-dir', str(dist)],
+        cwd=str(ROOT), capture_output=True, text=True, timeout=180,
+    )
+    assert build.returncode == 0, build.stdout + '\n' + build.stderr
+    setup = dist / 'AgentBench-Setup-0.0.0-drives-win-x64.exe'
+
+    desktop_dir = tmp_path / 'desktop-invalid'
+    # Reject drive root directly
+    root_drive = Path(tmp_path.anchor)
+    bad_root = subprocess.run(
+        [str(setup), '--quiet', '--install-dir', str(root_drive),
+         '--shortcut-dir', str(desktop_dir), '--no-launch', '--skip-deps'],
+        cwd=str(tmp_path), capture_output=True, text=True, timeout=60,
+    )
+    assert bad_root.returncode != 0
+    assert not desktop_dir.exists()
+
+    # Reject non-existent drive letter cleanly without creating shortcut
+    missing_letter = next((ch for ch in 'ZYXWVUTSRQPONMLKJ' if not Path(f'{ch}:\\').exists()), None)
+    if missing_letter:
+        bad_drive = subprocess.run(
+            [str(setup), '--quiet', '--install-dir', f'{missing_letter}:\\AgentBench',
+             '--shortcut-dir', str(desktop_dir), '--no-launch', '--skip-deps'],
+            cwd=str(tmp_path), capture_output=True, text=True, timeout=60,
+        )
+        assert bad_drive.returncode != 0
+        assert not desktop_dir.exists()
+
+    # Cross-drive install when repo lives on a non-system drive (e.g. D:) while desktop is on system drive (C:)
+    sys_drive = os.environ.get('SystemDrive', 'C:').upper()
+    if ROOT.drive and ROOT.drive.upper() != sys_drive:
+        import tempfile
+        (ROOT / 'build').mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='agent-bench-nonsys-', dir=str(ROOT / 'build')) as nonsys_tmp:
+            nonsys_target = Path(nonsys_tmp) / 'AgentBench'
+            cross_desktop = tmp_path / 'desktop-cross-drive'
+            cross = subprocess.run(
+                [str(setup), '--quiet', '--install-dir', str(nonsys_target),
+                 '--shortcut-dir', str(cross_desktop), '--no-launch', '--skip-deps'],
+                cwd=str(tmp_path), capture_output=True, text=True, timeout=180,
+            )
+            assert cross.returncode == 0, cross.stdout + '\n' + cross.stderr
+            assert (nonsys_target / 'run_demo.py').is_file()
+            shortcut = cross_desktop / 'Agent Bench.lnk'
+            assert shortcut.is_file()
+            readback = installer_support.read_shortcut(shortcut)
+            assert Path(readback['workingDirectory']).resolve() == nonsys_target.resolve()
+            assert '--installed' in readback['arguments']
+            info = json.loads((nonsys_target / 'install-info.json').read_text('utf-8'))
+            assert Path(info['installDir']).resolve() == nonsys_target.resolve()
+            assert Path(info['shortcut']).resolve() == shortcut.resolve()

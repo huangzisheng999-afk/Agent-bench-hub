@@ -39,6 +39,26 @@ DESKTOP_CLIENTS: tuple[dict[str, str], ...] = (
     {'key': 'generic', 'label': '任意桌面端 / 网页（手动粘贴）', 'supportsLogHarvest': '0'},
 )
 
+
+def desktop_clients() -> list[dict[str, str]]:
+    """Built-in desktop clients plus any dynamically discovered local desktop agents."""
+    items = [dict(c) for c in DESKTOP_CLIENTS if c['key'] != 'generic']
+    seen = {c['key'] for c in items}
+    try:
+        import agent_registry as _AR
+        for key, spec in _AR.get_discovered().items():
+            if spec.has_desktop and key not in seen:
+                items.append({
+                    'key': key,
+                    'label': f'{spec.label} (Desktop)',
+                    'supportsLogHarvest': '1' if spec.sessions_subdir else '0',
+                })
+                seen.add(key)
+    except Exception:
+        pass
+    items.extend(dict(c) for c in DESKTOP_CLIENTS if c['key'] == 'generic')
+    return items
+
 _CELL_ID_SET = {p['id'] for p in MI.PAMELA_PROBES}
 _PROBE_BY_ID = {p['id']: p for p in MI.PAMELA_PROBES}
 
@@ -386,7 +406,7 @@ class DesktopHarvestManager:
         with self._lock:
             s = self._session
             return {
-                'clients': list(DESKTOP_CLIENTS),
+                'clients': desktop_clients(),
                 'sessionCode': s['sessionCode'],
                 'client': s['client'],
                 'profile': s['profile'],

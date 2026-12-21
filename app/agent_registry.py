@@ -144,29 +144,160 @@ def _normalize_key(raw: str) -> str:
     return text[:48]
 
 
-def _known_specs(home: Path, local_app: Path) -> list[dict[str, Any]]:
+def _scan_windows_uninstall_entries() -> list[dict[str, str]]:
+    """Read-only scan of Windows Uninstall registry keys to locate apps installed outside %LOCALAPPDATA%\\Programs."""
+    if os.name != 'nt':
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    entries: list[dict[str, str]] = []
+    roots = (
+        (winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Uninstall'),
+        (winreg.HKEY_LOCAL_MACHINE, r'Software\Microsoft\Windows\CurrentVersion\Uninstall'),
+        (winreg.HKEY_LOCAL_MACHINE, r'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'),
+    )
+    for hive, subkey in roots:
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as root:
+                count = winreg.QueryInfoKey(root)[0]
+                for idx in range(count):
+                    try:
+                        name = winreg.EnumKey(root, idx)
+                        with winreg.OpenKey(root, name, 0, winreg.KEY_READ) as item:
+                            rec: dict[str, str] = {}
+                            for field in ('DisplayName', 'InstallLocation', 'UninstallString', 'DisplayIcon'):
+                                try:
+                                    val, _ = winreg.QueryValueEx(item, field)
+                                    if isinstance(val, str) and val.strip():
+                                        rec[field] = val.strip()
+                                except OSError:
+                                    pass
+                            if rec.get('DisplayName'):
+                                entries.append(rec)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return entries
+
+
+def _clean_registry_path(raw: str) -> Path | None:
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    # Strip trailing ",0" icon index from DisplayIcon
+    text = re.sub(r',\s*-?\d+$', '', text).strip()
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end > 1:
+            text = text[1:end]
+    else:
+        # Handle unquoted UninstallString with trailing switches like " /allusers"
+        m = re.match(r'^(.+?\.(?:exe|ico))\b', text, re.IGNORECASE)
+        if m:
+            text = m.group(1)
+    text = os.path.expandvars(text.strip())
+    if not text:
+        return None
+    try:
+        return Path(text)
+    except OSError:
+        return None
+
+
+def _match_uninstall_exe(
+    entries: list[dict[str, str]],
+    display_names: tuple[str, ...],
+    exe_names: tuple[str, ...],
+) -> Path | None:
+    if not entries or (not display_names and not exe_names):
+        return None
+    wanted_names = tuple(n.lower() for n in display_names if n)
+    wanted_exes = tuple(e.lower() for e in exe_names if e)
+    for rec in entries:
+        dname = rec.get('DisplayName', '').lower()
+        name_hit = any(dname == w or dname.startswith(w + ' ') or dname.startswith(w + '-') or w in dname for w in wanted_names)
+        if not name_hit:
+            continue
+        # 1) Direct DisplayIcon exe match
+        icon_p = _clean_registry_path(rec.get('DisplayIcon', ''))
+        if icon_p and icon_p.suffix.lower() == '.exe' and icon_p.is_file():
+            if not wanted_exes or icon_p.name.lower() in wanted_exes:
+                return icon_p
+        # 2) Candidate install directories from InstallLocation / UninstallString / DisplayIcon
+        dirs: list[Path] = []
+        for field in ('InstallLocation', 'UninstallString', 'DisplayIcon'):
+            p = _clean_registry_path(rec.get(field, ''))
+            if not p:
+                continue
+            cand_dir = p if p.is_dir() else p.parent
+            if cand_dir.is_dir() and cand_dir not in dirs:
+                dirs.append(cand_dir)
+        for d in dirs:
+            for exe_name in exe_names:
+                cand = d / exe_name
+                if cand.is_file():
+                    return cand
+                # Support one nested product directory (e.g. PiAgentDesktop/Pi Agent Desktop/Pi Agent Desktop.exe)
+                try:
+                    for sub in d.glob(f'*/{exe_name}'):
+                        if sub.is_file():
+                            return sub
+                except OSError:
+                    pass
+    return None
+
+
+def find_installed_exe(
+    *,
+    display_names: tuple[str, ...] = (),
+    exe_names: tuple[str, ...] = (),
+    uninstall_entries: list[dict[str, str]] | None = None,
+) -> Path | None:
+    """Locate an installed Windows desktop executable via Uninstall registry entries."""
+    entries = _scan_windows_uninstall_entries() if uninstall_entries is None else uninstall_entries
+    return _match_uninstall_exe(entries, display_names, exe_names)
+
+
+def _first_existing_dir(candidates: tuple[Path, ...], fallback: Path) -> Path:
+    for d in candidates:
+        if d.is_dir():
+            return d
+    return fallback
+
+
+def _known_specs(home: Path, local_app: Path, roaming: Path | None = None) -> list[dict[str, Any]]:
     """Extended known local AI agents and CLIs beyond the 13 built-in ones."""
+    roaming = roaming or (home / 'AppData/Roaming')
     programs = local_app / 'Programs'
-    roaming_npm = home / 'AppData/Roaming/npm'
+    roaming_npm = roaming / 'npm'
     local_bin = home / '.local/bin'
+    bun_bin = home / '.bun/bin'
     return [
         # --- 6 agents already present in agent-icons/catalog.json ---
         {
             'key': 'kimi', 'label': 'Kimi Code', 'source': 'catalog',
             'commands': ('kimi',), 'aliases': ('kimi-code',),
             'process_names': ('Kimi Code.exe', 'kimi.exe'),
+            'uninstall_names': ('Kimi Code',),
+            'exe_names': ('Kimi Code.exe',),
             'desktop_paths': (programs / 'Kimi Code/Kimi Code.exe',),
             'cli_paths': (home / '.kimi-code/bin/kimi.exe', local_bin / 'kimi.exe'),
-            'data_root': home / '.kimi', 'sessions_subdir': 'sessions',
+            'data_root': _first_existing_dir((home / '.kimi-code', home / '.kimi'), home / '.kimi-code'),
+            'sessions_subdir': 'sessions',
             'provider': 'Moonshot Kimi', 'protocol': 'Kimi Code CLI',
-            'run_args': ('-p', '{prompt}', '--print'), 'output_format': 'text',
+            'run_args': ('-p', '{prompt}', '--output-format', 'stream-json'), 'output_format': 'stream-json',
             'config_files': ('config.toml', 'config.json', 'settings.json'),
             'accent': 'cobalt',
         },
         {
-            'key': 'gemini', 'label': 'Gemini CLI', 'source': 'catalog',
+            'key': 'gemini', 'label': 'Gemini', 'source': 'catalog',
             'commands': ('gemini',), 'aliases': ('gemini-cli',),
             'process_names': ('Gemini.exe', 'gemini.exe'),
+            'uninstall_names': ('Gemini',),
+            'exe_names': ('Gemini.exe',),
             'desktop_paths': (local_app / 'Google/Gemini/Gemini.exe',),
             'cli_paths': (roaming_npm / 'gemini.cmd', local_bin / 'gemini.exe'),
             'data_root': home / '.gemini', 'sessions_subdir': 'tmp',
@@ -181,6 +312,8 @@ def _known_specs(home: Path, local_app: Path) -> list[dict[str, Any]]:
             'key': 'cursor', 'label': 'Cursor', 'source': 'catalog',
             'commands': ('cursor-agent', 'agent'), 'aliases': ('cursor-agent',),
             'process_names': ('Cursor.exe', 'cursor-agent.exe'),
+            'uninstall_names': ('Cursor',),
+            'exe_names': ('Cursor.exe',),
             'desktop_paths': (programs / 'cursor/Cursor.exe',),
             'cli_paths': (local_bin / 'cursor-agent.exe', local_app / 'cursor-agent/cursor-agent.exe'),
             'data_root': home / '.cursor', 'sessions_subdir': 'projects',
@@ -194,43 +327,111 @@ def _known_specs(home: Path, local_app: Path) -> list[dict[str, Any]]:
             'key': 'step', 'label': 'StepCode', 'source': 'catalog',
             'commands': ('step',), 'aliases': ('stepcode',),
             'process_names': ('StepCode.exe', 'step.exe'),
+            'uninstall_names': ('StepCode',),
+            'exe_names': ('StepCode.exe',),
             'desktop_paths': (programs / 'StepCode/StepCode.exe',),
             'cli_paths': (home / '.stepcode/bin/step.exe',),
-            'data_root': home / '.stepcode', 'sessions_subdir': 'sessions',
+            'data_root': home / '.stepcode', 'sessions_subdir': 'agent',
             'provider': 'StepFun', 'protocol': 'StepCode CLI',
-            'run_args': ('-p', '{prompt}'), 'output_format': 'text',
-            'config_files': ('config.json', 'settings.json'),
+            'run_args': ('-p', '--mode', 'json', '--no-session', '{prompt}'),
+            'no_tools_args': ('-nt',),
+            'output_format': 'stream-json',
+            'config_files': ('config.toml', 'models.json', 'settings.json'),
             'accent': 'teal',
         },
         {
             'key': 'minimax', 'label': 'MiniMax Code', 'source': 'catalog',
             'commands': ('mcode',), 'aliases': ('minimax-code', 'mcode'),
             'process_names': ('MiniMax Code.exe', 'mcode.exe'),
+            'uninstall_names': ('MiniMax Code', 'MiniMaxCode'),
+            'exe_names': ('MiniMax Code.exe',),
             'desktop_paths': (
                 programs / 'MiniMax Code/MiniMax Code.exe',
                 Path(os.environ.get('AGENT_BENCH_MINIMAX_EXE') or programs/'MiniMaxCode/MiniMax Code.exe'),
             ),
-            'cli_paths': (local_bin / 'mcode.exe',),
-            'data_root': home / '.minimax', 'sessions_subdir': 'sessions',
+            'cli_paths': (roaming_npm / 'mcode.cmd', local_bin / 'mcode.exe'),
+            'data_root': home / '.minimax', 'sessions_subdir': 'v2/sessions',
             'provider': 'MiniMax', 'protocol': 'MiniMax Code CLI',
-            'run_args': ('-p', '{prompt}'), 'output_format': 'text',
-            'config_files': ('config.json', 'settings.json'),
+            'run_args': ('exec', '{prompt}'), 'output_format': 'text',
+            'config_files': ('config.yaml', 'config.json', 'settings.json'),
             'accent': 'clay',
         },
         {
             'key': 'phanthy', 'label': 'PhanthyWork', 'source': 'catalog',
             'commands': ('phanthy-codeo',), 'aliases': ('phanthywork', 'phanthy-codeo'),
             'process_names': ('PhanthyWork.exe', 'phanthy-codeo.exe'),
+            'uninstall_names': ('PhanthyWork', 'Phanthy Work'),
+            'exe_names': ('PhanthyWork.exe',),
+            'bundled_cli_names': ('phanthy-codeo.exe',),
             'desktop_paths': (
                 programs / 'PhanthyWork/PhanthyWork.exe',
                 Path(os.environ.get('AGENT_BENCH_PHANTHY_EXE') or Path(os.getenv('ProgramFiles') or programs)/'PhanthyWork/PhanthyWork.exe'),
             ),
-            'cli_paths': (local_bin / 'phanthy-codeo.exe',),
-            'data_root': home / '.phanthy', 'sessions_subdir': 'sessions',
+            'cli_paths': (bun_bin / 'phanthy-codeo.exe', local_bin / 'phanthy-codeo.exe'),
+            'data_root': _first_existing_dir((home / '.phanthy-code', home / '.phanthy'), home / '.phanthy-code'),
+            'sessions_subdir': 'desktop/kernel-sessions',
             'provider': 'PhanthyWork', 'protocol': 'Phanthy CLI',
-            'run_args': ('-p', '{prompt}'), 'output_format': 'text',
-            'config_files': ('config.json', 'settings.json'),
+            'run_args': ('run', '--format', 'json', '{prompt}'), 'output_format': 'stream-json',
+            'config_files': ('settings.json', 'config.json'),
             'accent': 'plum',
+        },
+        # --- Additional local desktop agents & Harness companions ---
+        {
+            'key': 'dsh-tauri', 'label': 'DSH Tauri', 'source': 'detected',
+            'commands': (), 'aliases': ('deepseek-harness-desktop',),
+            'process_names': ('deepseek-harness-desktop.exe', 'DSH Tauri.exe'),
+            'uninstall_names': ('DSH Tauri', 'Deepseek Harness Desktop'),
+            'exe_names': ('deepseek-harness-desktop.exe',),
+            'desktop_paths': (),
+            'fallback_desktop_paths': (local_app / 'Deepseek Harness Desktop/deepseek-harness-desktop.exe',),
+            'cli_paths': (),
+            'data_root': home / '.dsh', 'sessions_subdir': 'sessions',
+            'session_glob': '*/*/session.v4.jsonl.zstd', 'zstd_sessions': True,
+            'provider': 'DeepSeek Harness', 'protocol': 'DSH Tauri Desktop',
+            'run_args': (), 'output_format': 'text',
+            'config_files': ('settings.yaml', 'settings.yaml.imported'),
+            'accent': 'harbor',
+        },
+        {
+            'key': 'dsh-tui', 'label': 'DSH TUI', 'source': 'detected',
+            'commands': ('dsh-tui', 'dst'), 'aliases': ('dsh-tui', 'dst'),
+            'process_names': ('dsh-tui.exe', 'node.exe'),
+            'desktop_paths': (),
+            'cli_paths': (roaming_npm / 'dsh-tui.cmd',),
+            'data_root': home / '.dsh', 'sessions_subdir': 'sessions',
+            'session_glob': '*/*/session.v4.jsonl.zstd', 'zstd_sessions': True,
+            'provider': 'DeepSeek Harness', 'protocol': 'DSH TUI Launcher',
+            'run_args': ('-p', '{prompt}'), 'output_format': 'text',
+            'config_files': ('settings.yaml', 'settings.yaml.imported'),
+            'accent': 'harbor',
+        },
+        {
+            'key': 'yan-agent', 'label': 'Yan Agent', 'source': 'detected',
+            'commands': ('yan-agent',), 'aliases': ('yanagent',),
+            'process_names': ('Yan Agent.exe',),
+            'uninstall_names': ('Yan Agent', 'YanAgent'),
+            'exe_names': ('Yan Agent.exe',),
+            'desktop_paths': (programs / 'Yan Agent/Yan Agent.exe', programs / 'YanAgent/Yan Agent.exe'),
+            'cli_paths': (),
+            'data_root': roaming / 'yan-agent', 'sessions_subdir': 'sessions',
+            'provider': 'Yan Agent', 'protocol': 'Yan Agent Desktop',
+            'run_args': (), 'output_format': 'text',
+            'config_files': ('settings.json', 'config.json'),
+            'accent': 'clay',
+        },
+        {
+            'key': 'doubao', 'label': '豆包', 'source': 'detected',
+            'commands': (), 'aliases': ('doubao',),
+            'process_names': ('Doubao.exe',),
+            'uninstall_names': ('豆包', 'Doubao'),
+            'exe_names': ('Doubao.exe',),
+            'desktop_paths': (local_app / 'Doubao/Application/Doubao.exe',),
+            'cli_paths': (),
+            'data_root': roaming / 'Doubao', 'sessions_subdir': 'sessions',
+            'provider': 'ByteDance Doubao', 'protocol': 'Doubao Desktop',
+            'run_args': (), 'output_format': 'text',
+            'config_files': ('public_config.json', 'config.json'),
+            'accent': 'cobalt',
         },
         # --- Popular local AI coding agents & CLIs ---
         {
@@ -563,15 +764,26 @@ def discover_agents(
     scan_host: bool = True,
     home: Path | None = None,
     local_app: Path | None = None,
+    roaming: Path | None = None,
     manifest_dirs: list[Path] | None = None,
     which: Callable[[str], str | None] = shutil.which,
     package_check: Callable[[str], bool] = _packaged,
+    uninstall_entries: list[dict[str, str]] | None = None,
 ) -> dict[str, AgentSpec]:
     """Return discovered non-builtin local agents & CLIs (catalog + detected + manifests + heuristic)."""
     if not scan_host:
         return {}
     home = home or USER_HOME
     local_app = local_app or Path(os.environ.get('LOCALAPPDATA') or (home / 'AppData/Local'))
+    roaming = roaming or Path(os.environ.get('APPDATA') or (home / 'AppData/Roaming'))
+    if uninstall_entries is None:
+        # When called in a synthetic temp-home unit test without explicit uninstall entries,
+        # avoid leaking the developer's real Windows registry entries.
+        try:
+            is_real_home = home.resolve() == USER_HOME.resolve()
+        except OSError:
+            is_real_home = True
+        uninstall_entries = _scan_windows_uninstall_entries() if is_real_home else []
     discovered: dict[str, AgentSpec] = {}
     existing_keys = {
         'codex', 'claude', 'antigravity', 'qoder', 'codebuddy',
@@ -588,12 +800,26 @@ def discover_agents(
             pass
 
     # 1. Extended known catalog & popular local AI CLIs (only include if actually installed/present).
-    for item in _known_specs(home, local_app):
+    for item in _known_specs(home, local_app, roaming):
         key = item['key']
         desktop_exe = next((p for p in item.get('desktop_paths', ()) if p.is_file()), None)
+        if desktop_exe is None and (item.get('uninstall_names') or item.get('exe_names')):
+            desktop_exe = _match_uninstall_exe(
+                uninstall_entries,
+                tuple(item.get('uninstall_names', ())),
+                tuple(item.get('exe_names', ())),
+            )
+        if desktop_exe is None:
+            desktop_exe = next((p for p in item.get('fallback_desktop_paths', ()) if p.is_file()), None)
         has_desktop = desktop_exe is not None or bool(item.get('package_family') and package_check(item['package_family']))
 
         cli_exe = next((p for p in item.get('cli_paths', ()) if p.is_file()), None)
+        if cli_exe is None and desktop_exe is not None:
+            for bundled_name in item.get('bundled_cli_names', ()):
+                cand = desktop_exe.parent / bundled_name
+                if cand.is_file() and cand != desktop_exe:
+                    cli_exe = cand
+                    break
         if cli_exe is None:
             for cmd in item.get('commands', ()):
                 found = which(cmd)
@@ -622,6 +848,7 @@ def discover_agents(
             data_root=data_root,
             sessions_subdir=item.get('sessions_subdir', 'sessions'),
             session_glob=item.get('session_glob', ''),
+            zstd_sessions=bool(item.get('zstd_sessions', False)),
             process_names=tuple(item.get('process_names', ())),
             commands=tuple(item.get('commands', (key,))),
             aliases=tuple(item.get('aliases', ())),

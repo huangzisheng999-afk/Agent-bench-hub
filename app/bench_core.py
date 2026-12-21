@@ -36,7 +36,7 @@ MODEL = os.environ.get('AGENT_BENCH_MODEL') or 'deepseek-v4.1-flash'
 UPSTREAM = 'https://opencode.ai/zen/go/v1/chat/completions'
 AGENTS = {
     'codex': 'Codex',
-    'claude': 'Claude CLI',
+    'claude': 'Claude',
     'antigravity': 'Antigravity',
     'qoder': 'Qoder',
     'codebuddy': 'CodeBuddy',
@@ -51,7 +51,7 @@ AGENTS = {
 }
 AGENT_KINDS = {
     'codex': 'Desktop + CLI',
-    'claude': 'CLI',
+    'claude': 'Desktop + CLI',
     'antigravity': 'Desktop + Agent',
     'qoder': 'Desktop + CLI',
     'codebuddy': 'CLI',
@@ -62,7 +62,7 @@ AGENT_KINDS = {
     'dsh': 'Desktop + CLI',
     'zcode': 'Desktop + CLI',
     'trae-cn': 'Desktop + CLI',
-    'ollama': 'Local CLI',
+    'ollama': 'Desktop + CLI',
 }
 _RELAY_AGENTS = frozenset(('claude', 'codebuddy', 'qoder', 'pi'))
 
@@ -99,21 +99,29 @@ def agent_kind(agent):
     spec = _generic_agent_spec(agent)
     return spec.kind if spec is not None else 'CLI'
 _PROGRAMS = pathlib.Path(os.getenv('LOCALAPPDATA') or USER_HOME / 'AppData/Local') / 'Programs'
-def _installed(key, rel):
+def _installed(key, rel, display_names=()):
     override = os.getenv('AGENT_BENCH_' + key + '_EXE')
     if override:
         return pathlib.Path(override)
     for folder in (_PROGRAMS, pathlib.Path(os.getenv('ProgramFiles') or _PROGRAMS)):
         if (folder / rel).is_file():
             return folder / rel
-    return pathlib.Path(shutil.which(pathlib.Path(rel).name) or _PROGRAMS / rel)
+    exe_name = pathlib.Path(rel).name
+    which_hit = shutil.which(exe_name)
+    if which_hit:
+        return pathlib.Path(which_hit)
+    if _AR is not None and display_names:
+        found = _AR.find_installed_exe(display_names=tuple(display_names), exe_names=(exe_name,))
+        if found is not None:
+            return found
+    return _PROGRAMS / rel
 
 PI_ROOT = pathlib.Path(os.getenv('AGENT_BENCH_PI_ROOT') or _PROGRAMS / 'PiAgentDesktop')
-QODER_EXE = _installed('QODER', 'Qoder/Qoder.exe')
-WORKBUDDY_EXE = _installed('WORKBUDDY', 'WorkBuddy/WorkBuddy.exe')
-WORKBUDDY_AI_EXE = _installed('WORKBUDDY_AI', 'WorkBuddyAI/WorkBuddyAI.exe')
-ZCODE_EXE = _installed('ZCODE', 'ZCode/ZCode.exe')
-DSH_EXE = _installed('DSH', 'DeepseekHarness/DSH Tauri/deepseek-harness-desktop.exe')
+QODER_EXE = _installed('QODER', 'Qoder/Qoder.exe', ('Qoder',))
+WORKBUDDY_EXE = _installed('WORKBUDDY', 'WorkBuddy/WorkBuddy.exe', ('WorkBuddy',))
+WORKBUDDY_AI_EXE = _installed('WORKBUDDY_AI', 'WorkBuddyAI/WorkBuddyAI.exe', ('WorkBuddy AI', 'WorkBuddyAI'))
+ZCODE_EXE = _installed('ZCODE', 'ZCode/ZCode.exe', ('ZCode',))
+DSH_EXE = _installed('DSH', 'DeepseekHarness/DSH Tauri/deepseek-harness-desktop.exe', ('DSH Tauri', 'Deepseek Harness Desktop'))
 CLAUDE_UPSTREAM = 'https://opencode.ai/inference/go/anthropic/v1/messages'
 SKILLS = ('mainland-mirror-download', 'tool-recovery-first')
 TZ = timezone(timedelta(hours=8))
@@ -191,7 +199,7 @@ def credential():
 
 
 def pi_program():
-    """Locate Pi across the flat (<=1.2) and nested (>=1.5) install layouts."""
+    """Locate Pi across the flat (<=1.2), nested (>=1.5), and custom install layouts."""
     candidates = [PI_ROOT / 'Pi Agent Desktop' / 'Pi Agent Desktop.exe',
                   PI_ROOT / 'Pi Agent Desktop.exe']
     for candidate in candidates:
@@ -200,6 +208,10 @@ def pi_program():
     for candidate in PI_ROOT.glob('*/Pi Agent Desktop.exe'):
         if candidate.is_file():
             return candidate
+    if _AR is not None:
+        found = _AR.find_installed_exe(display_names=('Pi Agent Desktop',), exe_names=('Pi Agent Desktop.exe',))
+        if found is not None:
+            return found
     return candidates[0]
 
 
@@ -308,6 +320,57 @@ def _read_toml(path):
         return out
 
 
+def _read_simple_yaml_model(path):
+    """Minimal dependency-free reader for model/provider/context hints in YAML configs."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        lines = p.read_text('utf-8-sig', errors='replace').splitlines()
+    except OSError:
+        return {}
+    out = {}
+    in_provider = False
+    prov_key = ''
+    in_models = False
+    models_indent = -1
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(raw) - len(raw.lstrip(' '))
+        if indent == 0:
+            in_provider = stripped == 'provider:'
+            prov_key = ''
+            in_models = False
+            m_top = re.match(r'^(?:model|default_model|defaultModel)\s*:\s*["\']?([^"\'#\s]+)', stripped)
+            if m_top and not out.get('model'):
+                out['model'] = m_top.group(1)
+            continue
+        if not in_provider:
+            continue
+        if indent == 2 and stripped.endswith(':'):
+            prov_key = stripped[:-1].strip().strip('"\'')
+            in_models = False
+            if prov_key and not out.get('provider'):
+                out['provider'] = prov_key
+        elif indent == 4 and stripped == 'models:':
+            in_models = True
+            models_indent = 6
+        elif in_models and indent == models_indent and stripped.endswith(':'):
+            mid = stripped[:-1].strip().strip('"\'')
+            if mid and not out.get('model'):
+                out['model'] = mid
+        elif in_models and indent > models_indent:
+            m_ctx = re.match(r'^context\s*:\s*(\d+)', stripped)
+            if m_ctx and not out.get('context_window'):
+                out['context_window'] = int(m_ctx.group(1))
+            m_out = re.match(r'^output\s*:\s*(\d+)', stripped)
+            if m_out and not out.get('max_output_tokens'):
+                out['max_output_tokens'] = int(m_out.group(1))
+    return out
+
+
 def _read_dsh_default_model(home):
     for name in ('settings.yaml', 'settings.yaml.imported'):
         p = home / name
@@ -413,69 +476,200 @@ def _exe_file_version(program):
     return ''
 
 
-def cli_version(agent):
-    program, home = paths(agent)
+_MSIX_FAMILIES = {
+    'codex': 'OpenAI.Codex_2p2nqsd0c76g0',
+    'claude': 'Claude_pzs8sxrjxfjjc',
+}
+
+
+def _msix_package_version(family):
+    if os.name != 'nt' or not family:
+        return ''
     try:
-        if agent == 'qoder':
-            ver_dir = program.parent / '.qoder-versions'
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        count, length = ctypes.c_uint(), ctypes.c_uint()
+        status = k32.GetPackagesByPackageFamily(
+            family, ctypes.byref(count), None, ctypes.byref(length), None)
+        if status not in (0, 122) or count.value == 0:
+            return ''
+        ptrs = (ctypes.c_wchar_p * count.value)()
+        buf = ctypes.create_unicode_buffer(length.value)
+        if k32.GetPackagesByPackageFamily(
+                family, ctypes.byref(count), ptrs, ctypes.byref(length), buf) != 0:
+            return ''
+        full_name = str(ptrs[0] or '')
+        parts = full_name.split('_')
+        if len(parts) >= 2 and parts[1]:
+            return parts[1][:80]
+    except Exception:
+        pass
+    return ''
+
+
+def _desktop_exe_candidates(agent):
+    local = pathlib.Path(os.getenv('LOCALAPPDATA') or USER_HOME / 'AppData/Local')
+    programs = local / 'Programs'
+    spec = _generic_agent_spec(agent)
+    if spec is not None:
+        return [spec.desktop_exe] if spec.desktop_exe else []
+    mapping = {
+        'codex': [programs / 'Codex/Codex.exe', programs / 'OpenAI/Codex/Codex.exe'],
+        'claude': [local / 'AnthropicClaude/claude.exe', programs / 'Claude/Claude.exe'],
+        'antigravity': [programs / 'antigravity/Antigravity.exe'],
+        'qoder': [QODER_EXE, programs / 'Qoder/Qoder.exe'],
+        'codebuddy': [programs / 'CodeBuddy/CodeBuddy.exe', programs / 'CodeBuddy CN/CodeBuddy CN.exe'],
+        'workbuddy': [WORKBUDDY_EXE, programs / 'WorkBuddy/WorkBuddy.exe'],
+        'workbuddy-ai': [WORKBUDDY_AI_EXE, programs / 'WorkBuddyAI/WorkBuddyAI.exe'],
+        'pi': [pi_program(), programs / 'Pi Agent Desktop/Pi Agent Desktop.exe'],
+        'opencode': [programs / 'ai.opencode.desktop/OpenCode.exe'],
+        'dsh': [DSH_EXE, programs / 'DSH Desktop/DSH Desktop.exe'],
+        'zcode': [ZCODE_EXE, programs / 'ZCode/ZCode.exe'],
+        'trae-cn': [programs / 'Trae CN/Trae CN.exe'],
+        'ollama': [programs / 'Ollama/ollama app.exe'],
+    }
+    return [p for p in mapping.get(agent, ()) if p is not None]
+
+
+def _first_line(out):
+    text = ((getattr(out, 'stdout', '') or '').strip()
+            or (getattr(out, 'stderr', '') or '').strip())
+    return next((ln.strip() for ln in text.splitlines() if ln.strip()), '')
+
+
+def desktop_version(agent):
+    """Read the Desktop app version independently from any CLI binary."""
+    try:
+        desk_exe = next((p for p in _desktop_exe_candidates(agent) if p and p.is_file()), None)
+        if agent == 'qoder' and desk_exe:
+            ver_dir = desk_exe.parent / '.qoder-versions'
             if ver_dir.is_dir():
                 versions = sorted([p.name for p in ver_dir.iterdir() if p.is_dir()], reverse=True)
                 if versions:
-                    return f'Desktop {versions[0]}'
-            env = {**os.environ, 'ELECTRON_RUN_AS_NODE': '1'}
-            result = short_process([str(program), str(pathlib.Path(__file__).with_name('cli_metadata.cjs')), 'qoder'], env=env, timeout=10)
-            meta = json.loads(result.stdout)
-            return 'SDK ' + meta['sdk_version'] + ' / Desktop ' + meta['desktop_version']
-        if agent == 'antigravity':
-            vf = program.parent / 'version'
+                    return versions[0][:80]
+            return _exe_file_version(desk_exe) or ''
+        if agent == 'antigravity' and desk_exe:
+            vf = desk_exe.parent / 'version'
             if vf.is_file():
                 v = vf.read_text('utf-8', errors='replace').strip()
                 if v:
                     return v[:80]
-            return _exe_file_version(program) or '未报告'
-        if agent == 'trae-cn':
-            mf = read_json(program.parent / 'manifest.json', {})
+            return _exe_file_version(desk_exe) or ''
+        if agent == 'trae-cn' and desk_exe:
+            mf = read_json(desk_exe.parent / 'manifest.json', {})
             if mf.get('appVersion'):
-                return str(mf['appVersion'])
-            return _exe_file_version(program) or '未报告'
+                return str(mf['appVersion'])[:80]
+            return _exe_file_version(desk_exe) or ''
+        if desk_exe:
+            v = _exe_file_version(desk_exe)
+            if v:
+                return v
+        fam = _MSIX_FAMILIES.get(agent)
+        if fam:
+            return _msix_package_version(fam)
+        return ''
+    except Exception:
+        return ''
+
+
+def _cli_exe_candidates(agent):
+    local = pathlib.Path(os.getenv('LOCALAPPDATA') or USER_HOME / 'AppData/Local')
+    roaming = pathlib.Path(os.getenv('APPDATA') or USER_HOME / 'AppData/Roaming')
+    programs = local / 'Programs'
+    spec = _generic_agent_spec(agent)
+    if spec is not None:
+        return [spec.cli_exe] if spec.cli_exe else []
+    mapping = {
+        'codex': [programs / 'OpenAI/Codex/bin/codex.exe'],
+        'claude': [USER_HOME / '.local/bin/claude.exe', roaming / 'npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe'],
+        'codebuddy': [local / 'codebuddy/bin/codebuddy.exe'],
+        'antigravity': [local / 'agy/bin/agy.exe'],
+        'opencode': [programs / 'ai.opencode.desktop/resources/opencode-cli.exe', USER_HOME / '.opencode/bin/opencode.exe'],
+        'trae-cn': [programs / 'TraeCLI/bin/traecli.cmd'],
+        'ollama': [programs / 'Ollama/ollama.exe'],
+        'dsh': [local / 'deepseek-harness/bin/dsh.cmd'],
+        'qoder': [],
+    }
+    cmds = {
+        'codex': ('codex',), 'claude': ('claude',), 'codebuddy': ('codebuddy',),
+        'antigravity': ('agy',), 'opencode': ('opencode', 'opencode-cli'),
+        'trae-cn': ('traecli', 'trae-cli'), 'ollama': ('ollama',),
+        'dsh': ('dsh', 'dsh-tui'), 'qoder': ('qodercli',),
+        'workbuddy': ('workbuddy',), 'workbuddy-ai': ('workbuddy-ai',),
+        'zcode': ('zcode',), 'pi': ('pi',),
+    }
+    cands = list(mapping.get(agent, ()))
+    for cmd in cmds.get(agent, ()):
+        found = shutil.which(cmd)
+        if found:
+            p = pathlib.Path(found)
+            if p not in cands:
+                cands.append(p)
+    return cands
+
+
+def cli_version(agent):
+    """Read the CLI binary version independently from any Desktop GUI executable."""
+    program, home = paths(agent)
+    try:
+        spec = _generic_agent_spec(agent)
+        if spec is not None:
+            if spec.cli_exe and spec.cli_exe.is_file():
+                vargs = list(spec.version_args) if spec.version_args else ['--version']
+                first = _first_line(short_process([str(spec.cli_exe), *vargs], timeout=8))
+                return first[:120] if first else '未报告'
+            return ''
         if agent == 'opencode':
             cli_dir = USER_HOME / 'AppData/Roaming/ai.opencode.desktop/cli'
             if cli_dir.is_dir():
                 vers = sorted([p.name for p in cli_dir.iterdir() if p.is_dir()], reverse=True)
                 if vers:
                     return vers[0].split('-', 1)[0]
+            cli_exe = next((p for p in _cli_exe_candidates(agent) if p.is_file()), None)
+            if cli_exe:
+                first = _first_line(short_process([str(cli_exe), '--version'], timeout=8))
+                if first:
+                    return first[:120]
             meta = _opencode_latest_session_meta(home)
             if meta.get('version'):
                 return str(meta['version'])
-            return _exe_file_version(program) or '未报告'
-        if agent in ('workbuddy', 'workbuddy-ai', 'zcode', 'dsh'):
-            return _exe_file_version(program) or '未报告'
+            return ''
         if agent == 'pi':
             settings = read_json(home / 'settings.json', {})
             if settings.get('lastChangelogVersion'):
                 return str(settings['lastChangelogVersion'])
-            env = {**os.environ, 'ELECTRON_RUN_AS_NODE': '1'}
-            return short_process([str(program), str(pi_cli_bundle(program)), '--version'], env=env, timeout=10).stdout.strip()[:200] or '未报告'
+            cli_exe = next((p for p in _cli_exe_candidates(agent) if p.is_file()), None)
+            if cli_exe:
+                first = _first_line(short_process([str(cli_exe), '--version'], timeout=8))
+                if first:
+                    return first[:120]
+            if program.is_file():
+                env = {**os.environ, 'ELECTRON_RUN_AS_NODE': '1'}
+                out = short_process([str(program), str(pi_cli_bundle(program)), '--version'], env=env, timeout=10)
+                first = _first_line(out)
+                if first:
+                    return first[:200]
+            return ''
         if agent == 'ollama':
-            out = short_process([str(program), '--version'], timeout=6)
+            cli_exe = next((p for p in _cli_exe_candidates(agent) if p.is_file()), program if program.is_file() else None)
+            if not cli_exe:
+                return ''
+            out = short_process([str(cli_exe), '--version'], timeout=6)
             combined = (out.stdout or '') + ' ' + (out.stderr or '')
             m = re.search(r'version is\s+([0-9][^\s]+)', combined, re.I)
             return m.group(1) if m else (combined.strip()[:80] or '未报告')
-        spec = _generic_agent_spec(agent)
-        if spec is not None:
-            if spec.cli_exe and spec.cli_exe.is_file():
-                vargs = list(spec.version_args) if spec.version_args else ['--version']
-                out = short_process([str(spec.cli_exe), *vargs], timeout=8)
-                text = (out.stdout or '').strip() or (out.stderr or '').strip()
-                first = next((ln.strip() for ln in text.splitlines() if ln.strip()), '')
-                if first:
-                    return first[:120]
-            if spec.desktop_exe and spec.desktop_exe.is_file():
-                return _exe_file_version(spec.desktop_exe) or '未报告'
-            return '未安装' if not program.is_file() else (_exe_file_version(program) or '未报告')
-        if not program.is_file():
-            return '未安装'
-        return short_process([str(program), '--version'], timeout=8).stdout.strip()[:200] or '未报告'
+        if agent in ('qoder', 'antigravity', 'trae-cn', 'workbuddy', 'workbuddy-ai', 'zcode', 'dsh'):
+            desk_set = {p.resolve() for p in _desktop_exe_candidates(agent) if p and p.is_file()}
+            cli_exe = next((p for p in _cli_exe_candidates(agent) if p.is_file() and p.resolve() not in desk_set), None)
+            if not cli_exe:
+                return ''
+            first = _first_line(short_process([str(cli_exe), '--version'], timeout=8))
+            return first[:120] if first else ''
+        cli_exe = next((p for p in _cli_exe_candidates(agent) if p.is_file()), program if program.is_file() else None)
+        if not cli_exe or not cli_exe.is_file():
+            return ''
+        first = _first_line(short_process([str(cli_exe), '--version'], timeout=8))
+        return first[:200] if first else '未报告'
     except Exception:
         return '未报告'
 
@@ -746,14 +940,22 @@ def model_snapshot(agent, with_hash=True):
                 if not cfg_path.is_file():
                     continue
                 source = cfg_path
-                cfg_data = _read_toml(cfg_path) if cfg_path.suffix.lower() == '.toml' else read_json(cfg_path, {})
+                suffix = cfg_path.suffix.lower()
+                if suffix in ('.yaml', '.yml'):
+                    cfg_data = _read_simple_yaml_model(cfg_path)
+                elif suffix == '.toml':
+                    cfg_data = _read_toml(cfg_path)
+                else:
+                    cfg_data = read_json(cfg_path, {})
                 if isinstance(cfg_data, dict):
                     mval = cfg_data.get('model') or cfg_data.get('default_model') or cfg_data.get('defaultModel')
+                    if not mval and isinstance(cfg_data.get('lastUsedModel'), dict):
+                        mval = cfg_data['lastUsedModel'].get('modelId') or cfg_data['lastUsedModel'].get('id')
                     if isinstance(mval, dict):
                         mval = mval.get('name') or mval.get('id') or mval.get('model')
                     if isinstance(mval, str) and mval.strip() and not req_model:
                         req_model = mval.strip()
-                    pval = cfg_data.get('provider') or cfg_data.get('default_provider')
+                    pval = cfg_data.get('provider') or cfg_data.get('default_provider') or cfg_data.get('defaultProvider')
                     if isinstance(pval, str) and pval.strip():
                         provider_name = pval.strip()
                     ep = cfg_data.get('base_url') or cfg_data.get('baseUrl') or cfg_data.get('endpoint')
@@ -762,6 +964,18 @@ def model_snapshot(agent, with_hash=True):
                     ef = cfg_data.get('reasoning_effort') or cfg_data.get('reasoningEffort')
                     if isinstance(ef, str) and ef.strip():
                         effort = ef.strip()
+                    if not context and isinstance(cfg_data.get('context_window'), int):
+                        context = cfg_data['context_window']
+                    if not output and isinstance(cfg_data.get('max_output_tokens'), int):
+                        output = cfg_data['max_output_tokens']
+                    # Rich TOML [models."<id>"] metadata (e.g. Kimi Code config.toml)
+                    models_tbl = cfg_data.get('models')
+                    if req_model and isinstance(models_tbl, dict) and isinstance(models_tbl.get(req_model), dict):
+                        mt = models_tbl[req_model]
+                        if not context and isinstance(mt.get('max_context_size'), int):
+                            context = mt['max_context_size']
+                        if not effort and isinstance(mt.get('default_effort'), str):
+                            effort = mt['default_effort']
                 if req_model:
                     break
             selected = req_model
@@ -786,6 +1000,7 @@ def model_snapshot(agent, with_hash=True):
         'kind': agent_kind(agent),
         'executable': str(program),
         'installed': program.is_file() or bool(gen_spec and gen_spec.installed),
+        'desktop_version': desktop_version(agent),
         'cli_version': cli_version(agent),
         'config_source': str(source),
         'provider': provider_name or '未配置',

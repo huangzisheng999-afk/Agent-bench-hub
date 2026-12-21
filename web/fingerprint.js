@@ -261,16 +261,31 @@
     $('fp-probe-cancel-btn')?.classList.toggle('hidden', !local.running);
   }
 
+  function rowKey(r) {
+    if (!r) return '';
+    return r.rowKey || (r.channel ? `${r.agent}:${r.channel}` : String(r.agent || ''));
+  }
+
+  function installedL0Rows(rows) {
+    return (rows || []).filter((r) => {
+      if (!r || r.installed === false) return false;
+      if ('hasDesktop' in r || 'hasCli' in r) {
+        return Boolean(r.hasDesktop || r.hasCli);
+      }
+      return true;
+    });
+  }
+
   function filteredRows(rows) {
     const q = local.search.trim().toLowerCase();
-    return (rows || []).filter((r) => {
+    return installedL0Rows(rows).filter((r) => {
       if (local.filter === 'alerts') {
         if (r.riskLevel !== 'degraded' && r.riskLevel !== 'watch' && r.identityState !== 'mismatch') return false;
       } else if (local.filter === 'running') {
         if (!r.runtimeActive && !r.sessionCount) return false;
       }
       if (q) {
-        const hay = [r.name, r.agent, r.declaredModel, r.observedModel, r.provider, r.protocol].join(' ').toLowerCase();
+        const hay = [r.name, r.agent, r.kind, r.channel, r.declaredModel, r.observedModel, r.provider, r.protocol].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -298,7 +313,7 @@
     if (bankSub) {
       bankSub.textContent = customCnt > 0
         ? `Dubias ${dubiasCnt} 旗舰 + Pamela ${pamelaCnt} + 自收录 ${customCnt}`
-        : `Dubias 2026-12 (${dubiasCnt} 旗舰含 ds1214) + Pamela ${pamelaCnt}`;
+        : `Dubias 2026-12 + Pamela ${pamelaCnt}`;
     }
   }
 
@@ -481,8 +496,6 @@
       return;
     }
     panel.classList.remove('hidden');
-    const ph = row.drift || {};
-    const cu = row.cusum || {};
     const signalsHtml = (row.signals || []).map((sig) => `
       <div class="fp-signal-box" data-status="${esc(sig.status)}">
         <span class="fp-signal-k">${esc(sig.label)}</span>
@@ -491,41 +504,43 @@
       </div>
     `).join('') || '<p class="muted-label">该 Agent 当前暂无活跃会话日志，仅显示配置摘要。</p>';
 
-    const confHtml = (row.confounders || []).map((c) => `<span class="fp-note-chip">防误报注记：${esc(c)}</span>`).join('');
-    const evHtml = (row.evidence || []).map((e) => `<span class="fp-note-chip">证据：${esc(e)}</span>`).join('');
-
+    const kindTag = row.kind ? ` (${esc(row.kind)})` : '';
     panel.innerHTML = `
       <div class="fp-detail-head">
         <div>
-          <strong>${esc(row.name)} · L0 被动诊断画像</strong>
-          <span class="muted-label">画像摘要 <code>${esc(row.fingerprintDigest)}</code> · 协议 ${esc(row.protocol)} · 推理档位 ${esc(row.effort)}</span>
+          <strong>${esc(row.name)}${kindTag} · L0 监测</strong>
         </div>
         <div class="fp-row-actions">
           <span class="fp-badge" data-tone="${riskTone(row.riskLevel)}">${esc(row.riskLabel)} · 风险 ${row.riskScore}</span>
-          <button type="button" class="fp-mini-btn" data-fp-fill="${esc(row.agent)}">带入 L1 盲测</button>
+          <button type="button" class="fp-mini-btn" data-fp-fill="${esc(row.agent)}" data-fp-channel="${esc(row.channel || '')}">带入 L1 盲测</button>
         </div>
       </div>
       <div class="fp-signal-grid">${signalsHtml}</div>
-      <div class="fp-notes-row">
-        <span class="fp-note-chip num">Page-Hinkley: ${esc(ph.status || 'insufficient')} (stat=${ph.stat ?? 0}, n=${ph.samples ?? 0})</span>
-        <span class="fp-note-chip num">CUSUM: ${esc(cu.status || 'insufficient')} (dir=${esc(cu.direction || 'none')}, n=${cu.samples ?? 0})</span>
-        ${evHtml}${confHtml}
-      </div>
     `;
   }
 
   function renderMatrix(rows) {
     const tbody = $('fp-l0-tbody');
     if (!tbody) return;
+    const installedRows = installedL0Rows(rows);
     const list = filteredRows(rows);
-    $('fp-l0-count').textContent = `${list.length} / ${(rows || []).length} 个 Agent`;
+    $('fp-l0-count').textContent = `${list.length} / ${installedRows.length} 个已安装`;
 
-    if (!local.selectedAgent || !list.some((r) => r.agent === local.selectedAgent)) {
-      local.selectedAgent = (list[0] && list[0].agent) || null;
+    const matchesSelected = (r) => rowKey(r) === local.selectedAgent || r.agent === local.selectedAgent;
+    if (!local.selectedAgent || !list.some(matchesSelected)) {
+      local.selectedAgent = (list[0] && rowKey(list[0])) || null;
+    } else if (!list.some((r) => rowKey(r) === local.selectedAgent)) {
+      const matched = list.find(matchesSelected);
+      if (matched) local.selectedAgent = rowKey(matched);
     }
 
+    const emptyMsg = installedRows.length === 0
+      ? '本机暂未检测到已安装的桌面端 Agent 或 CLI'
+      : '当前筛选范围内暂无匹配项';
+
     tbody.innerHTML = list.map((r) => {
-      const sel = r.agent === local.selectedAgent;
+      const rk = rowKey(r);
+      const sel = rk === local.selectedAgent;
       const phTxt = r.drift && r.drift.status === 'drifted'
         ? `下降漂移 (PH ${r.drift.stat})`
         : (r.tps != null ? `${Number(r.tps).toFixed(1)} tok/s` : '—');
@@ -535,11 +550,13 @@
         ? `最近一次调用缓存 ${fmtPct(lastCacheVal)}` + (r.avgCacheHitRate != null ? ` · 会话平均 ${fmtPct(r.avgCacheHitRate)}` : '')
         : '暂无缓存统计';
       const effortTxt = r.effort && r.effort !== '未配置' ? `档位 ${r.effort}` : '档位 —';
+      const brandHtml = window.BenchIcons?.html(r.agent, r.channel || 'auto') || '';
+      const kindLabel = r.channel === 'desktop' ? '桌面端' : (r.channel === 'cli' ? 'CLI' : (r.kind || 'CLI'));
       return `
-        <tr data-fp-agent="${esc(r.agent)}" data-selected="${String(sel)}" tabindex="0">
+        <tr data-fp-agent="${esc(r.agent)}" data-fp-row="${esc(rk)}" data-fp-channel="${esc(r.channel || '')}" data-selected="${String(sel)}" tabindex="0">
           <td>
-            <div class="fp-model-main">${esc(r.name)}</div>
-            <div class="fp-model-sub">${esc(r.kind)} · ${r.sessionCount} 会话</div>
+            <div class="fp-model-main"><span class="brand-name">${brandHtml}${esc(r.name)}</span></div>
+            <div class="fp-model-sub">${esc(kindLabel)} · ${r.sessionCount} 会话</div>
           </td>
           <td>
             <div class="fp-model-pair">
@@ -559,20 +576,98 @@
           <td><span class="fp-badge" data-tone="${riskTone(r.riskLevel)}">${esc(r.riskLabel)} (${r.riskScore})</span></td>
           <td>
             <div class="fp-row-actions">
-              <button type="button" class="fp-mini-btn" data-fp-fill="${esc(r.agent)}">L1 盲测</button>
+              <button type="button" class="fp-mini-btn" data-fp-fill="${esc(r.agent)}" data-fp-channel="${esc(r.channel || '')}">L1 盲测</button>
             </div>
           </td>
         </tr>
       `;
-    }).join('') || '<tr><td colspan="7" class="muted-label" style="text-align:center;padding:18px">当前筛选范围内暂无匹配 Agent</td></tr>';
+    }).join('') || `<tr><td colspan="7" class="muted-label" style="text-align:center;padding:18px">${emptyMsg}</td></tr>`;
 
-    const selectedRow = list.find((r) => r.agent === local.selectedAgent) || null;
+    const selectedRow = list.find((r) => rowKey(r) === local.selectedAgent) || null;
     renderDetail(selectedRow);
+    updateMatrixPill(true);
+    requestAnimationFrame(() => updateMatrixPill(true));
+  }
+
+  function updateMatrixPill(immediate = false) {
+    const pill = $('fp-matrix-pill');
+    const tbody = $('fp-l0-tbody');
+    const wrap = pill?.parentElement;
+    if (!pill || !tbody || !wrap) return;
+    const active = tbody.querySelector('tr[data-selected="true"]');
+    if (!active || wrap.clientHeight === 0) {
+      pill.style.opacity = '0';
+      return;
+    }
+    const table = tbody.closest('table');
+    const wrapRect = wrap.getBoundingClientRect();
+    const rowRect = active.getBoundingClientRect();
+    if (!rowRect.height) {
+      pill.style.opacity = '0';
+      return;
+    }
+    const padY = 2;
+    const top = Math.round(rowRect.top - wrapRect.top - wrap.clientTop + wrap.scrollTop + padY);
+    const height = Math.max(24, Math.round(rowRect.height - padY * 2));
+    const width = Math.max(0, (table ? table.scrollWidth : wrap.clientWidth) - 8);
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    const firstPaint = pill.dataset.positioned !== 'true';
+    const snap = immediate || firstPaint || reduced;
+    if (snap) pill.style.transition = 'none';
+    pill.style.opacity = '1';
+    pill.style.width = `${width}px`;
+    pill.style.height = `${height}px`;
+    pill.style.transform = `translate3d(0, ${top}px, 0)`;
+    pill.dataset.positioned = 'true';
+    if (snap) {
+      void pill.offsetHeight;
+      pill.style.transition = '';
+    }
+  }
+
+  function selectMatrixRow(rk) {
+    if (!rk) return;
+    const changed = local.selectedAgent !== rk;
+    local.selectedAgent = rk;
+    const tbody = $('fp-l0-tbody');
+    if (tbody) {
+      let targetRow = null;
+      tbody.querySelectorAll('tr[data-fp-agent]').forEach((tr) => {
+        const key = tr.dataset.fpRow || tr.dataset.fpAgent;
+        const isSel = key === rk;
+        tr.dataset.selected = String(isSel);
+        if (isSel) targetRow = tr;
+      });
+      if (targetRow) {
+        updateMatrixPill(!changed);
+        const wrap = tbody.closest('.fp-matrix-wrap');
+        const thead = tbody.closest('table')?.querySelector('thead');
+        if (wrap && wrap.scrollHeight > wrap.clientHeight) {
+          const headH = thead ? thead.offsetHeight : 0;
+          const wrapRect = wrap.getBoundingClientRect();
+          const rowRect = targetRow.getBoundingClientRect();
+          const top = rowRect.top - wrapRect.top - wrap.clientTop + wrap.scrollTop;
+          const bottom = top + rowRect.height;
+          if (top < wrap.scrollTop + headH) {
+            wrap.scrollTop = Math.max(0, top - headH);
+          } else if (bottom > wrap.scrollTop + wrap.clientHeight) {
+            wrap.scrollTop = bottom - wrap.clientHeight;
+          }
+        }
+      }
+    }
+    const rows = Array.isArray(local.data?.rows) ? local.data.rows : [];
+    const selectedRow = rows.find((r) => rowKey(r) === rk) || null;
+    renderDetail(selectedRow);
+  }
+
+  function isOfflineInstalled() {
+    return Boolean(local.data?.installed && !local.data?.useLiveHost);
   }
 
   function renderDesktopHarvestPanel(desk) {
     if (!desk) return;
-    const installedMode = Boolean(local.data?.installed);
+    const installedMode = isOfflineInstalled();
     const sel = $('fp-desk-client');
     if (sel && Array.isArray(desk.clients)) {
       const sig = desk.clients.map((c) => c.key).join('|');
@@ -919,10 +1014,57 @@
     });
   }
 
+  function updateSegPill(bar, immediate = false) {
+    if (!bar) return;
+    let pill = bar.querySelector(':scope > .fp-seg-pill');
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.className = 'fp-seg-pill';
+      pill.setAttribute('aria-hidden', 'true');
+      bar.prepend(pill);
+    }
+    const active = bar.querySelector('.fp-seg-btn[aria-selected="true"]');
+    if (!active || bar.clientWidth === 0 || active.offsetWidth === 0) {
+      pill.style.opacity = '0';
+      return;
+    }
+    bar.dataset.slidingReady = 'true';
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    const firstPaint = pill.dataset.positioned !== 'true';
+    const snap = immediate || firstPaint || reduced;
+    if (snap) pill.style.transition = 'none';
+    pill.style.opacity = '1';
+    pill.style.width = `${active.offsetWidth}px`;
+    pill.style.height = `${active.offsetHeight}px`;
+    pill.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
+    pill.dataset.positioned = 'true';
+    if (snap) {
+      void pill.offsetWidth;
+      pill.style.transition = '';
+    }
+  }
+
+  function syncAllSegPills(immediate = false) {
+    const page = $('page-fingerprint');
+    if (!page) return;
+    page.querySelectorAll('.fp-seg-bar').forEach((bar) => updateSegPill(bar, immediate));
+  }
+
+  function setPaneVisible(el, visible) {
+    if (!el) return;
+    const wasHidden = el.classList.contains('hidden');
+    el.classList.toggle('hidden', !visible);
+    if (visible && wasHidden) {
+      el.classList.remove('fp-pane-anim');
+      void el.offsetWidth;
+      el.classList.add('fp-pane-anim');
+    }
+  }
+
   function syncFormVisibility() {
     syncProviderLock();
     const isLive = Boolean(local.data && local.data.useLiveHost);
-    const installedMode = Boolean(local.data && local.data.installed);
+    const installedMode = isOfflineInstalled();
     const fixtureMode = !isLive && !installedMode;
     const isIdentTab = local.activeTab === 'identify';
     const isProbeTab = local.activeTab === 'probe';
@@ -930,8 +1072,8 @@
 
     $('fp-tab-identify')?.setAttribute('aria-selected', String(isIdentTab));
     $('fp-tab-probe')?.setAttribute('aria-selected', String(isProbeTab));
-    $('fp-pane-identify')?.classList.toggle('hidden', !isIdentTab);
-    $('fp-pane-probe')?.classList.toggle('hidden', !isProbeTab);
+    setPaneVisible($('fp-pane-identify'), isIdentTab);
+    setPaneVisible($('fp-pane-probe'), isProbeTab);
     $('fp-bank-toggle-btn')?.setAttribute('aria-expanded', String(local.bankOpen));
     $('fp-bank-drawer')?.classList.toggle('hidden', !local.bankOpen);
 
@@ -941,13 +1083,13 @@
     const idDesk = local.identMode === 'desktop';
     const isDubias = local.identEngine === 'dubias';
     const showProfile = idDesk ? (local.deskPackMode !== 'dubias') : !isDubias;
-    $('fp-id-engine-field')?.classList.toggle('hidden', idDesk);
-    $('fp-id-profile-field')?.classList.toggle('hidden', !showProfile);
+    setPaneVisible($('fp-id-engine-field'), !idDesk);
+    setPaneVisible($('fp-id-profile-field'), showProfile);
     $('fp-id-eng-dubias')?.setAttribute('aria-selected', String(isDubias));
     $('fp-id-eng-pamela')?.setAttribute('aria-selected', String(!isDubias));
-    $('fp-id-http-fields')?.classList.toggle('hidden', !idHttp);
-    $('fp-id-cli-fields')?.classList.toggle('hidden', !idCli);
-    $('fp-id-desktop-fields')?.classList.toggle('hidden', !idDesk);
+    setPaneVisible($('fp-id-http-fields'), idHttp);
+    setPaneVisible($('fp-id-cli-fields'), idCli);
+    setPaneVisible($('fp-id-desktop-fields'), idDesk);
     $('fp-id-fetch-models')?.classList.toggle('hidden', !idHttp);
     $('fp-id-model-picker-wrap')?.classList.toggle('hidden', !idHttp || !local.fetchedModels.identify.length);
     $('fp-id-demo-wrap')?.classList.toggle('hidden', !fixtureMode || idDesk);
@@ -1012,8 +1154,8 @@
 
     // Degradation Probe controls
     const isHttp = local.probeMode === 'http';
-    $('fp-http-fields')?.classList.toggle('hidden', !isHttp);
-    $('fp-cli-fields')?.classList.toggle('hidden', isHttp);
+    setPaneVisible($('fp-http-fields'), isHttp);
+    setPaneVisible($('fp-cli-fields'), !isHttp);
     $('fp-probe-fetch-models')?.classList.toggle('hidden', !isHttp);
     $('fp-probe-model-picker-wrap')?.classList.toggle('hidden', !isHttp || !local.fetchedModels.probe.length);
     $('fp-demo-sim-wrap')?.classList.toggle('hidden', !fixtureMode);
@@ -1031,6 +1173,7 @@
     renderEtaBanners();
     renderProgressBox();
     syncGroupControls(local.data?.identification);
+    syncAllSegPills(false);
   }
 
   function renderCliOptions(opts) {
@@ -2128,23 +2271,37 @@
     if (local.bankOpen) refreshBankList();
   }
 
-  function fillProbeFromAgent(agentKey) {
-    const row = (local.data?.rows || []).find((r) => r.agent === agentKey);
+  function fillProbeFromAgent(agentKey, channel = '') {
+    const rows = local.data?.rows || [];
+    const row = rows.find((r) => r.agent === agentKey && (!channel || r.channel === channel))
+      || rows.find((r) => r.agent === agentKey);
     if (!row) return;
     const isCliOpt = (local.data?.cliOptions || []).some((o) => o.key === agentKey);
     const isDeskOpt = (local.data?.desktopHarvest?.clients || []).some((c) => c.key === agentKey);
-    if (isCliOpt) {
+    if (channel === 'desktop' && isDeskOpt && !isOfflineInstalled()) {
+      local.identMode = 'desktop';
+      local.deskClient = agentKey;
+      if ($('fp-desk-client')) $('fp-desk-client').value = agentKey;
+      local.probeMode = 'http';
+    } else if (isCliOpt && channel !== 'desktop') {
       local.probeMode = 'cli';
       local.probeCli = agentKey;
       local.identMode = 'cli';
       local.identCli = agentKey;
       if ($('fp-cli-select')) $('fp-cli-select').value = agentKey;
       if ($('fp-id-cli-select')) $('fp-id-cli-select').value = agentKey;
-    } else if (isDeskOpt && !local.data?.installed) {
+    } else if (isDeskOpt && !isOfflineInstalled()) {
       local.identMode = 'desktop';
       local.deskClient = agentKey;
       if ($('fp-desk-client')) $('fp-desk-client').value = agentKey;
       local.probeMode = 'http';
+    } else if (isCliOpt) {
+      local.probeMode = 'cli';
+      local.probeCli = agentKey;
+      local.identMode = 'cli';
+      local.identCli = agentKey;
+      if ($('fp-cli-select')) $('fp-cli-select').value = agentKey;
+      if ($('fp-id-cli-select')) $('fp-id-cli-select').value = agentKey;
     } else {
       local.probeMode = 'http';
       local.identMode = 'http';
@@ -2178,7 +2335,7 @@
 
   async function executeIdentify() {
     if (local.identRunning) return;
-    if (local.data?.installed && local.identMode === 'desktop') {
+    if (isOfflineInstalled() && local.identMode === 'desktop') {
       local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
       return;
     }
@@ -2284,7 +2441,7 @@
   }
 
   async function desktopReset() {
-    if (local.data?.installed) {
+    if (isOfflineInstalled()) {
       local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
       return;
     }
@@ -2303,7 +2460,7 @@
   }
 
   async function desktopHarvestLogs() {
-    if (local.data?.installed) {
+    if (isOfflineInstalled()) {
       local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
       return;
     }
@@ -2331,7 +2488,7 @@
   }
 
   async function desktopPasteAnalyze() {
-    if (local.data?.installed) {
+    if (isOfflineInstalled()) {
       local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
       return;
     }
@@ -2618,6 +2775,7 @@
         document.querySelectorAll('#fp-filter-bar [data-fp-filter]').forEach((b) => {
           b.setAttribute('aria-selected', String(b === btn));
         });
+        updateSegPill($('fp-filter-bar'), false);
         if (local.data) renderMatrix(local.data.rows);
       });
     });
@@ -2726,7 +2884,7 @@
     $('fp-id-mode-http')?.addEventListener('click', () => { local.identMode = 'http'; syncFormVisibility(); syncChannelView(); });
     $('fp-id-mode-cli')?.addEventListener('click', () => { local.identMode = 'cli'; syncFormVisibility(); syncChannelView(); });
     $('fp-id-mode-desktop')?.addEventListener('click', () => {
-      if (local.data?.installed) {
+      if (isOfflineInstalled()) {
         local.onToast('安装版离线模式不执行桌面回采；请显式使用 --live 或 --demo');
         return;
       }
@@ -2838,14 +2996,36 @@
       renderEtaBanners();
     }, 10000);
 
+    const matrixWrap = $('fp-matrix-pill')?.parentElement;
+    if (matrixWrap && typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => updateMatrixPill(true)).observe(matrixWrap);
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      const segRo = new ResizeObserver((entries) => {
+        for (const e of entries) updateSegPill(e.target, true);
+      });
+      $('page-fingerprint')?.querySelectorAll('.fp-seg-bar').forEach((bar) => segRo.observe(bar));
+    }
+    requestAnimationFrame(() => syncAllSegPills(true));
     const page = $('page-fingerprint');
     if (page) {
       page.addEventListener('keydown', (ev) => {
         if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing) return;
+        if (ev.target.matches('tr[data-fp-agent]') && ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(ev.key)) {
+          const rows = Array.from($('fp-l0-tbody')?.querySelectorAll('tr[data-fp-agent]') || []);
+          const idx = rows.indexOf(ev.target);
+          if (idx >= 0 && rows.length) {
+            const target = ev.key === 'Home' ? rows[0] : ev.key === 'End' ? rows[rows.length - 1] : rows[(idx + (ev.key === 'ArrowUp' ? -1 : 1) + rows.length) % rows.length];
+            ev.preventDefault();
+            target.focus({ preventScroll: true });
+            selectMatrixRow(target.dataset.fpRow || target.dataset.fpAgent);
+            return;
+          }
+        }
         if (ev.target.matches('tr[data-fp-agent]') && ['Enter', ' '].includes(ev.key)) {
           ev.preventDefault();
-          ev.target.click();
-          $('fp-l0-tbody').querySelector('[data-selected="true"]')?.focus({ preventScroll: true });
+          selectMatrixRow(ev.target.dataset.fpRow || ev.target.dataset.fpAgent);
+          ev.target.focus({ preventScroll: true });
           return;
         }
         const bar = ev.target.closest('.fp-seg-bar');
@@ -2861,7 +3041,7 @@
         const fillBtn = ev.target.closest('[data-fp-fill]');
         if (fillBtn) {
           ev.stopPropagation();
-          fillProbeFromAgent(fillBtn.dataset.fpFill);
+          fillProbeFromAgent(fillBtn.dataset.fpFill, fillBtn.dataset.fpChannel || '');
           return;
         }
         const delModel = ev.target.closest('[data-fp-del-model]');
@@ -2872,8 +3052,7 @@
         }
         const row = ev.target.closest('tr[data-fp-agent]');
         if (row) {
-          local.selectedAgent = row.dataset.fpAgent;
-          if (local.data) renderMatrix(local.data.rows);
+          selectMatrixRow(row.dataset.fpRow || row.dataset.fpAgent);
           return;
         }
         const action = ev.target.closest('[data-six]')?.dataset.six;
@@ -2938,6 +3117,10 @@
   window.BenchFingerprint = {
     bind,
     render,
+    syncPill() {
+      updateMatrixPill(true);
+      syncAllSegPills(true);
+    },
     updateProgress(prog) {
       local.progress = prog || { active: false };
       syncProviderLock();
@@ -3001,7 +3184,7 @@
         $('page-fingerprint').scrollTop = 0;
       } else if (target === 'fingerprint-desktop') {
         local.activeTab = 'identify';
-        local.identMode = local.data?.installed ? 'http' : 'desktop';
+        local.identMode = isOfflineInstalled() ? 'http' : 'desktop';
         syncFormVisibility();
         $('page-fingerprint').scrollTop = 0;
       } else if (target === 'fingerprint-l0') {

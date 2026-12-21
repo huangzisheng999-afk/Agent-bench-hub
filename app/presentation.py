@@ -16,7 +16,7 @@ UNKNOWN = '—'
 
 AGENT_NAMES = {
     'codex': 'Codex',
-    'claude': 'Claude CLI',
+    'claude': 'Claude',
     'antigravity': 'Antigravity',
     'qoder': 'Qoder',
     'codebuddy': 'CodeBuddy',
@@ -28,6 +28,18 @@ AGENT_NAMES = {
     'zcode': 'ZCode',
     'trae-cn': 'Trae CN',
     'ollama': 'Ollama',
+}
+_CATALOG_AGENT_NAMES = {
+    'gemini': 'Gemini',
+    'kimi': 'Kimi Code',
+    'cursor': 'Cursor',
+    'step': 'StepCode',
+    'minimax': 'MiniMax Code',
+    'phanthy': 'PhanthyWork',
+}
+_CLI_CHANNEL_NAMES = {
+    'claude': 'Claude CLI',
+    'gemini': 'Gemini CLI',
 }
 AGENT_DESCRIPTIONS = {
     'codex': 'OpenAI Codex 桌面与 CLI',
@@ -195,7 +207,23 @@ def agent_name(agent):
             return spec.label
     except Exception:
         pass
+    if key in _CATALOG_AGENT_NAMES:
+        return _CATALOG_AGENT_NAMES[key]
     return '未知 Agent'
+
+
+def agent_channel_name(agent, channel=None):
+    base = agent_name(agent)
+    ch = str(channel or '').strip().lower()
+    key = str(agent or '').strip().lower()
+    if ch == 'desktop':
+        stripped = re.sub(r'\s+cli$', '', base, flags=re.IGNORECASE).strip()
+        return stripped or base
+    if ch == 'cli':
+        if key in _CLI_CHANNEL_NAMES:
+            return _CLI_CHANNEL_NAMES[key]
+        return base
+    return base
 def suite_name(suite): return _label(SUITE_NAMES, suite, '其他基准')
 def split_name(split): return _label(SPLIT_NAMES, split, '其他题集')
 def condition_name(condition): return _label(CONDITION_NAMES, condition, '其他条件')

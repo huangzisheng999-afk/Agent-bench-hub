@@ -105,3 +105,30 @@ def test_api_custom_crud_and_proxy_removed(tmp_path, monkeypatch):
             assert len(rem.json()['profiles']) == 1
     finally:
         state.stop()
+
+
+def test_store_path_follows_agent_bench_home_and_override(tmp_path, monkeypatch):
+    monkeypatch.setattr(pp, 'STORE_PATH', pp.DEFAULT_STORE_PATH)
+    monkeypatch.delenv('AGENT_BENCH_PROVIDERS_FILE', raising=False)
+    home = tmp_path / 'isolated-home'
+    monkeypatch.setenv('AGENT_BENCH_HOME', str(home))
+    assert pp._store_path() == home.resolve() / 'custom_providers.json'
+    pp.custom_settings({'action': 'save', 'name': '隔离服务', 'endpoint': '8080', 'apiKey': ''}, live=True)
+    assert (home / 'custom_providers.json').is_file()
+    assert pp.list_profiles(live=True)['profiles'][0]['name'] == '隔离服务'
+
+    override = tmp_path / 'custom' / 'providers.json'
+    monkeypatch.setenv('AGENT_BENCH_PROVIDERS_FILE', str(override))
+    assert pp._store_path() == override.resolve()
+    assert pp.list_profiles(live=True)['profiles'] == []
+    pp.custom_settings({'action': 'save', 'name': '显式路径', 'endpoint': '8081', 'apiKey': ''}, live=True)
+    assert override.is_file()
+    assert pp.list_profiles(live=True)['profiles'][0]['name'] == '显式路径'
+
+
+def test_pytest_blocks_writing_source_tree_store(monkeypatch):
+    monkeypatch.setattr(pp, 'STORE_PATH', pp.DEFAULT_STORE_PATH)
+    monkeypatch.delenv('AGENT_BENCH_HOME', raising=False)
+    monkeypatch.delenv('AGENT_BENCH_PROVIDERS_FILE', raising=False)
+    with pytest.raises(RuntimeError, match='custom_providers.json'):
+        pp.custom_settings({'action': 'save', 'name': 'oops', 'endpoint': 'https://sample.invalid/v1', 'apiKey': ''}, live=True)

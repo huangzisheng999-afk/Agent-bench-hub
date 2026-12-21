@@ -200,7 +200,8 @@ def test_backend_fingerprint_routes_and_monitor_health_integration():
         with TestClient(api) as client:
             boot = client.get('/api/bootstrap').json()
             assert 'fingerprint' in boot
-            assert boot['fingerprint']['summary']['totalAgents'] == 13
+            assert boot['fingerprint']['summary']['totalAgents'] == boot['models']['counts']['all']
+            assert boot['fingerprint']['summary']['totalAgents'] >= 13
             assert len(boot['fingerprint']['probeRuns']) >= 2
             assert 'degradation' in boot['monitor']['view']
 
@@ -1925,5 +1926,64 @@ def test_groups_are_channel_independent(tmp_path, monkeypatch):
             assert migrated['channel'] == 'http:go'
     finally:
         state.stop()
+
+
+def test_l0_and_models_installed_split_desktop_cli(tmp_path):
+    """L0 hides uninstalled agents and splits dual-installed Desktop/CLI into independent rows;
+    models payload preserves all supported cards while summarizing installed desktop/CLI counts."""
+    import model_fingerprint as MF
+
+    eng = MF.PassiveFingerprintEngine(store_path=tmp_path / 'fp.json', is_demo=False)
+    cards = [
+        {
+            'agent': 'codex', 'name': 'Codex', 'installed': True,
+            'hasDesktop': True, 'hasCli': True, 'runtimeActive': True,
+            'defaultModel': 'gpt-6-luna',
+        },
+        {
+            'agent': 'cursor', 'name': 'Cursor', 'installed': True,
+            'hasDesktop': True, 'hasCli': False, 'runtimeActive': False,
+            'defaultModel': 'claude-4',
+        },
+        {
+            'agent': 'ollama', 'name': 'Ollama', 'installed': True,
+            'hasDesktop': False, 'hasCli': True, 'runtimeActive': False,
+            'defaultModel': 'qwen3',
+        },
+        {
+            'agent': 'zcode', 'name': 'ZCode', 'installed': False,
+            'hasDesktop': False, 'hasCli': False, 'runtimeActive': False,
+            'defaultModel': 'glm-5',
+        },
+    ]
+    ov = eng.build_overview({'agents': []}, {'cards': cards})
+    rows = ov['rows']
+    keys = [(r['agent'], r['channel'], r['kind'], r['rowKey']) for r in rows]
+    assert all(r['agent'] != 'zcode' for r in rows), f'uninstalled agent leaked into L0: {keys}'
+    assert keys == [
+        ('codex', 'desktop', '桌面端', 'codex:desktop'),
+        ('codex', 'cli', 'CLI', 'codex:cli'),
+        ('cursor', 'desktop', '桌面端', 'cursor:desktop'),
+        ('ollama', 'cli', 'CLI', 'ollama:cli'),
+    ]
+    assert ov['summary']['totalAgents'] == 4
+
+    state = BenchBackendState(
+        use_live_host=False,
+        auto_weather=False,
+        allow_geo_sync=False,
+        is_capture=True,
+    )
+    try:
+        mp = state.build_models_payload()
+        assert mp['counts']['supported'] >= len(mp['cards'])
+        assert mp['counts']['all'] == mp['counts']['desktop'] + mp['counts']['cli']
+        assert '已安装' in mp['summary'] and '后台支持' in mp['summary']
+        fp = state.build_fingerprint_payload()
+        assert all(r['installed'] for r in fp['rows'])
+        assert all(r['channel'] in ('desktop', 'cli') for r in fp['rows'])
+    finally:
+        state.stop()
+
 
 

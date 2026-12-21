@@ -1,4 +1,4 @@
-# Agent Bench · 极简动漫雪落 / Agent Bench 1.1.2 · Snowy Demo
+# Agent Bench · 极简动漫雪落 / Agent Bench 1.1.3 · Snowy Demo
 
 Windows 10/11 x64 运行版。便携版/安装包已内置 Python 3.14 x64 运行时；从源码运行需要 Python 3.14 x64 与 Microsoft Edge WebView2 Runtime。解压到新的可写目录；不要在压缩包中直接运行。
 

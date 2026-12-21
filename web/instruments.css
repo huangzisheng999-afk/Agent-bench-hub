@@ -1,12 +1,12 @@
-/* Shared clear, cloudy and rainy instrument layout. */
+/* Shared clear, cloudy, rainy and snowy weather atmosphere layout. */
 :root[data-instruments] {
-  --dial-canvas:color-mix(in srgb, var(--dial-air) 64%, var(--bg));
+  --dial-canvas:var(--bg);
   --focus-source:var(--dial-canvas);
   --focus-banner:var(--dial-canvas);
   --focus-analysis:var(--dial-canvas);
   --focus-metrics:var(--dial-canvas);
 }
-[data-instruments] body[data-active-page="monitor"] .main-shell {
+[data-instruments] .main-shell {
   background:var(--dial-canvas);
 }
 .dial-heading { display:contents; }

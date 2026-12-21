@@ -50,8 +50,8 @@ def test_launch_default_is_offline_in_empty_tree(monkeypatch):
         assert (opts["initial_season"],opts["initial_weather"]) == ("winter","snowy")
     installed_opts = calls[2]
     assert installed_opts["installed"] is True
-    assert not installed_opts["use_live_host"]
-    assert not installed_opts["allow_geo_sync"] and not installed_opts["auto_weather"]
+    assert installed_opts["use_live_host"] is True
+    assert installed_opts["allow_geo_sync"] is True
     assert not installed_opts["is_capture"]
     assert calls[3]["use_live_host"] and not calls[3]["installed"]
 

@@ -411,6 +411,24 @@ def _create_shortcut_powershell(path: Path, spec: dict[str, str]) -> None:
         raise OSError(f'PowerShell shortcut creation failed: {detail}')
 
 
+def _notify_shell_shortcut_created(path: Path) -> None:
+    if sys.platform != 'win32':
+        return
+    try:
+        full = os.path.abspath(os.fspath(path))
+        parent = os.path.dirname(full)
+        sh_notify = ctypes.windll.shell32.SHChangeNotify
+        sh_notify.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_void_p]
+        sh_notify.restype = None
+        flags = 0x0005 | 0x1000  # SHCNF_PATHW | SHCNF_FLUSH
+        sh_notify(0x00000002, flags, full, None)  # SHCNE_CREATE
+        sh_notify(0x00002000, flags, full, None)  # SHCNE_UPDATEITEM
+        if parent:
+            sh_notify(0x00001000, flags, parent, None)  # SHCNE_UPDATEDIR
+    except Exception:
+        pass
+
+
 def create_desktop_shortcut(root: Path | None = None,
                             desktop_override: str | os.PathLike[str] | None = None) -> dict[str, object]:
     if sys.platform != 'win32':
@@ -493,6 +511,7 @@ def create_desktop_shortcut(root: Path | None = None,
         _ensure_path_chain_no_reparse(final_path)
         if not _is_regular_file_no_reparse(final_path) or not _validate_written_shortcut(final_path, spec):
             raise OSError(f'快捷方式最终文件回读校验失败：{final_path}')
+        _notify_shell_shortcut_created(final_path)
         return {
             'ok': True,
             'path': str(final_path),

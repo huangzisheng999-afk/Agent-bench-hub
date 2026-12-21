@@ -45,18 +45,18 @@ def test_webview2_backend_bootstrap_pages_refresh_and_theme_matrix():
             # ctxSeries tracks real session ratio without fake pre-history
             assert mon['ctxSeries'] == [round(mon['view']['tokens']['context_ratio'] * 100.0, 2)]
 
-            # Agent Monitor fixture has 3 demo runs & detail endpoint works
+            # Agent Monitor default scope (desktop:all) surfaces demo sessions & detail endpoint works
             am = boot['agentMonitor']
-            assert len(am['rows']) == 3
+            assert len(am['rows']) == 10
             first_key = am['rows'][0]['key']
             det = client.get(f'/api/task-detail/{first_key}')
             assert det.status_code == 200
-            assert det.json().get('run_id')
+            assert det.json().get('run_id') or det.json().get('id') or det.json().get('session_id')
 
-            # Live Monitor session switcher only switches current selected agent's running normal sessions
-            assert [s['agent'] for s in mon['sessions']] == ['antigravity', 'antigravity']
-            assert len(mon['sessions']) == 2
-            assert mon['excludedCounts'] == {'ended': 2, 'abnormal': 1}
+            # Live Monitor session switcher keeps all running non-ended sessions (including error/stalled)
+            assert [s['agent'] for s in mon['sessions']] == ['antigravity', 'antigravity', 'antigravity']
+            assert len(mon['sessions']) == 3
+            assert mon['excludedCounts'] == {'ended': 2, 'abnormal': 0}
 
             codex_mon = client.get('/api/monitor?source=codex').json()
             assert [s['agent'] for s in codex_mon['sessions']] == ['codex', 'codex']
@@ -125,7 +125,7 @@ def test_webview2_backend_bootstrap_pages_refresh_and_theme_matrix():
 
 def test_installed_mode_starts_clean_without_demo_fixtures(tmp_path, monkeypatch):
     monkeypatch.setenv('AGENT_BENCH_HOME', str(tmp_path / 'clean-home'))
-    state = BenchBackendState(installed=True)
+    state = BenchBackendState(installed=True, auto_weather=False, allow_geo_sync=False)
     try:
         assert state.installed is True
         assert state.use_live_host is False
@@ -316,6 +316,6 @@ def test_run_demo_defaults_to_live_and_supports_demo_flag():
     assert res.returncode == 0
     assert '--live' in res.stdout and '--demo' in res.stdout and '--installed' in res.stdout
     src = (DEMO / 'run_demo.py').read_text(encoding='utf-8')
-    assert 'use_live_host = not (args.demo or args.capture or args.smoke or args.installed)' in src
+    assert 'use_live_host = not (args.demo or args.capture or args.smoke)' in src
 
 

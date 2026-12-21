@@ -204,19 +204,23 @@ class ViewTests(unittest.TestCase):
                  'last_event_at': now - 6},
             ],
         }
-        # auto only switches the active selected agent's running normal sessions
+        # auto keeps all running non-ended sessions of the selected agent, including error/stalled
         auto_sessions = LM.sessions_for_view(snapshot, 'auto')
-        self.assertEqual([s['id'] for s in auto_sessions], ['antigravity:s1', 'antigravity:s2'])
-        # explicit agent only gets its running normal sessions
+        self.assertEqual([s['id'] for s in auto_sessions],
+                         ['antigravity:s1', 'antigravity:err', 'antigravity:s2', 'antigravity:stalled'])
+        # explicit agent only gets its running non-ended sessions
         self.assertEqual([s['id'] for s in LM.sessions_for_view(snapshot, 'codex')], ['codex:c1'])
-        # selecting an ended or abnormal session_id does not expose it
+        # selecting a running session with an error keeps monitoring it instead of dropping it
         self.assertEqual(LM.select_agent(snapshot, 'antigravity', session_id='antigravity:err')['id'],
+                         'antigravity:err')
+        # selecting an ended session still does not expose it
+        self.assertEqual(LM.select_agent(snapshot, 'antigravity', session_id='antigravity:ended')['id'],
                          'antigravity:s1')
-        self.assertIsNone(LM.select_agent(snapshot, 'claude'))
-        self.assertEqual(LM.sessions_for_view(snapshot, 'claude'), [])
-        self.assertEqual(LM.running_count(snapshot, 'antigravity'), 2)
+        self.assertEqual(LM.select_agent(snapshot, 'claude')['id'], 'claude:cl1')
+        self.assertEqual([s['id'] for s in LM.sessions_for_view(snapshot, 'claude')], ['claude:cl1'])
+        self.assertEqual(LM.running_count(snapshot, 'antigravity'), 4)
         self.assertEqual(LM.filtered_session_counts(snapshot, 'antigravity'),
-                         {'ended': 1, 'abnormal': 2})
+                         {'ended': 1, 'abnormal': 0})
 
     def test_ordered_agents_puts_running_first(self):
         snapshot = {'agents': [

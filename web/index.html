@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Agent Runtime Monitor</title>
+  <link rel="icon" href="/favicon.ico" type="image/x-icon" />
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/focus.css">
   <link rel="stylesheet" href="/static/stone.css">
@@ -29,7 +30,7 @@
     <!-- Persistent Moss & Stone Sidebar (extends seamlessly to window top edge) -->
     <aside class="sidebar" aria-label="主导航">
       <div class="brand-header" data-window-drag="true">
-        <div class="brand-badge"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 13h5l3-9 4 16 3-10 2 3h3"/></svg></div>
+        <div class="brand-badge"><img class="brand-badge-img" src="/static/agent-bench-icon.png" alt="Agent Bench" /></div>
         <div class="brand-copy">
           <div class="brand-title">Agent Bench</div>
           
@@ -91,7 +92,7 @@
         </div>
         <div class="topbar-right" data-window-drag="true">
           <button id="btn-topbar-refresh" class="action-chip" type="button">
-            <svg class="chip-spin-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <svg class="chip-spin-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 10a6.5 6.5 0 0 1-11.2 4.5M3.5 10a6.5 6.5 0 0 1 11.2-4.5"/><path d="M14.7 2.8v2.7H12M5.3 17.2v-2.7H8"/></svg>
             <span class="action-chip-label">立即刷新</span>
           </button>
           <span id="topbar-clock" class="clock-text">更新于 --:--:--</span>
@@ -121,11 +122,17 @@
         <section id="page-monitor" class="page-view scroll-fade-y" data-page="monitor" data-active="true">
           <div class="source-bar-card">
             <div class="source-bar-label">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="10" cy="5" rx="6.5" ry="2.6" fill="currentColor" fill-opacity="0.14"/><path d="M3.5 5v10c0 1.44 2.91 2.6 6.5 2.6s6.5-1.16 6.5-2.6V5"/><path d="M3.5 10c0 1.44 2.91 2.6 6.5 2.6s6.5-1.16 6.5-2.6"/></svg>
               <span>数据源</span>
             </div>
             <div class="source-divider"></div>
             <div aria-label="数据源" id="monitor-source-rail" class="sliding-rail" role="tablist"></div>
+            <button id="source-error-pill" type="button" class="source-error-pill hidden" aria-live="polite" title="查看报错详情">
+              <span class="source-error-dot" aria-hidden="true"></span>
+              <span class="source-error-item">模型调用错误 <strong id="mon-model-errors" class="num">0</strong></span>
+              <span class="source-error-sep" aria-hidden="true">·</span>
+              <span class="source-error-item">工具调用错误 <strong id="mon-tool-errors" class="num">0</strong></span>
+            </button>
             <button id="source-toggle" type="button" aria-expanded="false" aria-controls="monitor-source-rail" class="soft-btn">全部来源</button>
           </div>
 
@@ -143,30 +150,51 @@
           <button id="health-alert" type="button" class="hidden" aria-live="polite"><strong></strong><span>查看详情 →</span></button>
           <div class="card session-banner">
             <div class="session-banner-top">
-              <div id="session-logo" aria-hidden="true"></div>
-              <div class="session-copy">
-                <div class="session-identity">
-                  <span id="mon-agent-name" class="session-agent"></span>
-                  <span id="mon-status-pill" class="soft-pill"></span>
-                  <span id="mon-model-name" class="session-model"></span>
+              <div class="session-slide-viewport">
+                <div id="session-top-stage" class="session-slide-stage">
+                  <div class="session-left">
+                    <div id="session-logo" aria-hidden="true"></div>
+                    <div class="session-copy">
+                      <div class="session-identity">
+                        <span id="mon-agent-name" class="session-agent"></span>
+                        <span id="mon-status-pill" class="soft-pill"></span>
+                        <span id="mon-model-name" class="session-model"></span>
+                      </div>
+                      <span id="mon-session-title" class="session-title"></span>
+                    </div>
+                  </div>
                 </div>
-                <span id="mon-session-title" class="session-title"></span>
               </div>
               <div class="session-controls">
-                <button id="btn-prev-session" class="mini-round-btn" type="button" aria-label="上一会话">‹</button>
-                <label class="session-picker"><span id="mon-session-counter"></span>
-                  <select id="session-select" aria-label="按标题切换会话"></select></label>
-                <button id="btn-next-session" class="mini-round-btn" type="button" aria-label="下一会话">›</button>
+                <div class="session-nav-group">
+                  <button id="btn-prev-session" class="mini-round-btn" type="button" aria-label="上一会话">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5L5.5 8L10 12.5"/></svg>
+                  </button>
+                  <span class="session-nav-sep" aria-hidden="true"></span>
+                  <label class="session-picker">
+                    <span class="session-counter-clip"><span id="mon-session-counter" class="session-counter-text"></span></span>
+                    <svg class="session-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 6.25L8 10L11.75 6.25"/></svg>
+                    <select id="session-select" aria-label="按标题切换会话"></select>
+                  </label>
+                  <span class="session-nav-sep" aria-hidden="true"></span>
+                  <button id="btn-next-session" class="mini-round-btn" type="button" aria-label="下一会话">
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8L6 12.5"/></svg>
+                  </button>
+                </div>
                 <button id="session-detail" type="button" class="soft-btn primary">会话详情</button>
               </div>
             </div>
-            <div class="session-banner-meta">
-              <span>会话时长 <strong id="mon-duration" class="num">--:--</strong></span>
-              <span class="meta-sep"></span>
-              <span>最后活动 <strong id="mon-last-active" class="num">--:--</strong></span>
-              <span class="meta-sep"></span>
-              <span class="cwd">位置 <strong id="mon-cwd"></strong></span>
-              <span id="monitor-freshness" class="num"></span>
+            <div class="session-meta-viewport">
+              <div id="session-meta-stage" class="session-slide-stage">
+                <div class="session-banner-meta">
+                  <span>会话时长 <strong id="mon-duration" class="num">--:--</strong></span>
+                  <span class="meta-sep"></span>
+                  <span>最后活动 <strong id="mon-last-active" class="num">--:--</strong></span>
+                  <span class="meta-sep"></span>
+                  <span class="cwd">位置 <strong id="mon-cwd"></strong></span>
+                  <span id="monitor-freshness" class="num"></span>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -263,7 +291,6 @@
         <section id="page-agent" class="page-view scroll-fade-y" data-page="agent" data-active="false">
           <div class="agent-control-bar">
             <div class="scope-pick">
-              <div id="agent-scope-rail" class="sliding-rail joined-rail" role="tablist" aria-label="观测类型"></div>
               <select id="scope-select" class="soft-btn" aria-label="筛选 Agent"></select>
             </div>
             <div class="agent-toolbar-row">
@@ -285,7 +312,7 @@
 
           <div class="overview-grid" id="agent-overview">
             <div class="card ov-card">
-              <div class="ov-card-head"><span class="ov-icon">⏱</span><span class="card-title">时间效率</span></div>
+              <div class="ov-card-head"><span class="ov-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h10M5 17h10"/><path d="M6.2 3v2.4c0 1.5.9 2.9 2.3 3.7L10 10l1.5-.9c1.4-.8 2.3-2.2 2.3-3.7V3" fill="currentColor" fill-opacity="0.15"/><path d="M6.2 17v-2.4c0-1.5.9-2.9 2.3-3.7L10 10l1.5.9c1.4.8 2.3 2.2 2.3 3.7V17" fill="currentColor" fill-opacity="0.15"/></svg></span><span class="card-title">时间效率</span></div>
               <div class="ov-sub">首次响应延迟 · 中位数</div>
               <div id="ov-first" class="ov-big num">—</div>
               <div id="ov-first-range" class="ov-range num">—</div>
@@ -297,7 +324,7 @@
             </div>
 
             <div class="card ov-card">
-              <div class="ov-card-head"><span class="ov-icon">〰</span><span class="card-title">Token 与成本速度</span></div>
+              <div class="ov-card-head"><span class="ov-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 10.5h3.2l2.1-5.5 3.4 10 2.2-4.5h4.1"/></svg></span><span class="card-title">Token 与成本速度</span></div>
               <div class="ov-dual-nums">
                 <div>
                   <div class="ov-sub">Token/s</div>
@@ -316,7 +343,7 @@
             </div>
 
             <div class="card ov-card">
-              <div class="ov-card-head"><span class="ov-icon">⌘</span><span class="card-title">工具调用</span></div>
+              <div class="ov-card-head"><span class="ov-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="3.8" width="14.4" height="12.4" rx="2.8" fill="currentColor" fill-opacity="0.12"/><path d="m6.4 8.2 2.4 2.1-2.4 2.1M10.8 12.4h3"/></svg></span><span class="card-title">工具调用</span></div>
               <div class="ov-metrics-2x3">
                 <div><span class="ov-sub">调用次数</span><strong id="ov-tool-total" class="ov-mid num">—</strong></div>
                 <div><span class="ov-sub">成功率</span><strong id="ov-tool-succ" class="ov-mid num success">—</strong></div>
@@ -329,7 +356,7 @@
             </div>
 
             <div class="card ov-card">
-              <div class="ov-card-head"><span class="ov-icon">🛡</span><span class="card-title">运行健康</span></div>
+              <div class="ov-card-head"><span class="ov-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.6 4 5.1v4.6c0 3.7 2.5 6.6 6 7.7 3.5-1.1 6-4 6-7.7V5.1L10 2.6Z" fill="currentColor" fill-opacity="0.14"/><path d="m7.3 10.1 1.9 1.9 3.6-3.7"/></svg></span><span class="card-title">运行健康</span></div>
               <div class="ov-metrics-2x3">
                 <div><span class="ov-sub">无进展时长</span><strong id="ov-noprog" class="ov-mid num">—</strong></div>
                 <div><span class="ov-sub">错误率</span><strong id="ov-err-rate" class="ov-mid num error">—</strong></div>
@@ -352,7 +379,8 @@
               <button id="btn-reset-filters" class="soft-btn hidden" type="button">重置筛选</button>
             </div>
             <div aria-label="状态筛选" id="agent-status-rail" class="sliding-rail" role="tablist"></div>
-            <div class="table-wrap">
+            <div class="table-wrap task-table-wrap">
+              <div id="agent-task-pill" class="task-sliding-pill" aria-hidden="true"></div>
               <table class="task-table">
                 <thead>
                   <tr>
@@ -389,8 +417,8 @@
             <div aria-label="模型筛选" id="models-filter-rail" class="sliding-rail" role="tablist"></div>
             <label class="search-pill"><input type="search" id="model-search" aria-label="查找模型或 Agent" placeholder="搜索 Agent、模型或上游" autocomplete="off"></label>
           </div>
-          <div class="empty-state hidden" id="model-empty">未找到匹配项。<button id="model-reset" class="soft-btn">清除筛选</button></div>
-          <div id="models-card-grid" class="models-grid"></div>
+          <div class="empty-state hidden" id="model-empty"><span id="model-empty-text">未找到匹配项。</span><button id="model-reset" class="soft-btn">清除筛选</button></div>
+          <div id="models-card-grid" class="models-sections"></div>
         </section>
 
         <!-- PAGE 6: 模型指纹与运行识别 -->
@@ -402,7 +430,10 @@
                   <button type="button" id="fp-provider-toggle" aria-expanded="false" aria-controls="fp-provider-drawer" aria-label="切换自定义 API 配置，当前未配置">
                     <span class="fp-provider-icon" aria-hidden="true">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M3 7l9-4 9 4-9 4-9-4Zm0 5 9 4 9-4m-18 5 9 4 9-4"/>
+                        <circle cx="6.5" cy="12" r="2.7" fill="currentColor" fill-opacity="0.16"/>
+                        <circle cx="17.5" cy="6.5" r="2.5" fill="currentColor" fill-opacity="0.16"/>
+                        <circle cx="17.5" cy="17.5" r="2.5" fill="currentColor" fill-opacity="0.16"/>
+                        <path d="M9 10.7 15.2 7.6M9 13.3l6.2 3.1"/>
                       </svg>
                     </span>
                     <span class="fp-provider-meta">
@@ -411,9 +442,10 @@
                     </span>
                   </button>
                   <button type="button" id="fp-provider-settings-btn" class="fp-provider-settings-btn" title="设置接口地址、端口与 API Key" aria-label="设置自定义接口">
-                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <circle cx="10" cy="10" r="2.7"/>
-                      <path d="M16.2 10c0-.33-.03-.66-.08-.98l1.62-1.26-1.5-2.6-1.94.78a6.3 6.3 0 0 0-1.7-.98L12.3 2.9h-3l-.3 2.06a6.3 6.3 0 0 0-1.7.98l-1.94-.78-1.5 2.6 1.62 1.26a6.2 6.2 0 0 0 0 1.96l-1.62 1.26 1.5 2.6 1.94-.78c.52.42 1.1.75 1.7.98l.3 2.06h3l.3-2.06c.6-.23 1.18-.56 1.7-.98l1.94.78 1.5-2.6-1.62-1.26c.05-.32.08-.65.08-.98Z"/>
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3.5 6.5h4.2M12.3 6.5h4.2M3.5 13.5h6.2M14.3 13.5h2.2"/>
+                      <circle cx="10" cy="6.5" r="2.1" fill="currentColor" fill-opacity="0.16"/>
+                      <circle cx="12" cy="13.5" r="2.1" fill="currentColor" fill-opacity="0.16"/>
                     </svg>
                     <span>设置</span>
                   </button>
@@ -436,7 +468,7 @@
               <div class="fp-kpi-card">
                 <span class="fp-kpi-label">模型指纹参考库</span>
                 <strong id="fp-kpi-baselines" class="fp-kpi-val num">237 型号 · 280 分词</strong>
-                <span id="fp-kpi-bank-sub" class="fp-kpi-sub">Dubias 2026-12 (83 旗舰) + Pamela 161 + 本机自收录</span>
+                <span id="fp-kpi-bank-sub" class="fp-kpi-sub">Dubias 2026-12 + Pamela 161</span>
               </div>
             </div>
 
@@ -780,6 +812,7 @@
                 </div>
               </div>
               <div class="fp-table-wrap fp-matrix-wrap">
+                <div id="fp-matrix-pill" class="fp-matrix-sliding-pill" aria-hidden="true"></div>
                 <table class="fp-table" aria-label="Agent 会话健康与标识">
                   <thead>
                     <tr>
@@ -883,7 +916,11 @@
           <div class="drawer-title">任务详情</div>
           <div id="drawer-subtitle" class="drawer-subtitle">选择任务查看真实运行指标</div>
         </div>
-        <button id="btn-drawer-close" class="soft-btn" type="button">关闭 ×</button>
+        <button id="btn-drawer-close" class="drawer-close-btn" type="button" aria-label="关闭详情" title="关闭 (Esc)">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
       </div>
       <div id="drawer-body" class="drawer-body scroll-fade-y"></div>
     </aside>

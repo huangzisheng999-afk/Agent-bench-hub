@@ -49,15 +49,13 @@ def is_abnormal_session(agent, now=None):
 
 
 def is_live_monitor_eligible(agent, now=None):
-    """Only active, non-ended, non-abnormal sessions appear in Live Monitor."""
+    """Any active, non-ended session stays visible in Live Monitor (even with errors or stalls)."""
     if not isinstance(agent, dict):
         return False
     if not bool(agent.get('running')):
         return False
     status = str(agent.get('status') or '').strip().lower()
     if status in ENDED_STATUSES:
-        return False
-    if is_abnormal_session(agent, now=now):
         return False
     return True
 
@@ -74,7 +72,8 @@ def ordered_agents(snapshot):
 def select_agent(snapshot, key='auto', session_id=None, now=None):
     """Resolve a selector key (``auto``, adapter key or full agent id) and optional session.
 
-    Only currently running, non-abnormal sessions are eligible for Live Monitor.
+    Any currently running, non-ended session remains eligible for Live Monitor
+    so transient errors or pauses never terminate monitoring prematurely.
     Returns ``None`` when the selected agent (or all agents in ``auto``) has no
     eligible running conversation.
     """

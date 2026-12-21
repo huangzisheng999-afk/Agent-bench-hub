@@ -12,9 +12,12 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
+
+import presentation as PR
 
 from degradation_detector import (
     CusumDetector,
@@ -296,7 +299,7 @@ class PassiveFingerprintEngine:
             is_demo=self.is_demo,
         )
         result['fingerprintKey'] = key
-        result['declaredModel'] = req_model or cfg_default or obs_model or '未配置'
+        result['declaredModel'] = req_model or obs_model or '未指定'
         result['observedModel'] = obs_model or '未上报'
         result['identityMatched'] = _models_match(req_model, obs_model) if req_model and obs_model else None
         return result
@@ -324,6 +327,30 @@ class PassiveFingerprintEngine:
 
         for card in cards:
             agent = str(card.get('agent') or '')
+            has_explicit_channel = ('hasDesktop' in card) or ('hasCli' in card)
+            is_installed = bool(card.get('installed')) if 'installed' in card else True
+            if not is_installed:
+                continue
+            if has_explicit_channel:
+                has_desktop = bool(card.get('hasDesktop'))
+                has_cli = bool(card.get('hasCli'))
+                if not (has_desktop or has_cli):
+                    continue
+                channels: list[str] = []
+                if has_desktop:
+                    channels.append('desktop')
+                if has_cli:
+                    channels.append('cli')
+            else:
+                kind_low = str(card.get('kind') or 'CLI').lower()
+                has_desktop = ('desktop' in kind_low) or ('桌面' in kind_low)
+                has_cli = ('cli' in kind_low) or not has_desktop
+                channels = []
+                if has_desktop:
+                    channels.append('desktop')
+                if has_cli:
+                    channels.append('cli')
+
             sessions = by_agent.get(agent) or []
             sessions.sort(key=lambda s: (bool(s.get('running')), float(s.get('last_event_at') or 0)), reverse=True)
             primary = sessions[0] if sessions else None
@@ -424,16 +451,17 @@ class PassiveFingerprintEngine:
                 'window': ctx_window,
             }) if (observed or declared) else '—'
 
-            rows.append({
+            base_row = {
                 'agent': agent,
                 'name': card.get('name') or agent,
-                'kind': card.get('kind') or 'CLI',
-                'installed': bool(card.get('installed')),
+                'installed': is_installed,
+                'hasDesktop': has_desktop,
+                'hasCli': has_cli,
                 'runtimeActive': bool(card.get('runtimeActive')),
                 'sessionCount': len(sessions),
                 'primarySessionId': (primary or {}).get('session_id') or '',
                 'primaryTitle': (primary or {}).get('title') or '',
-                'declaredModel': declared or '未配置',
+                'declaredModel': session_req or (observed if primary else '') or '未指定',
                 'observedModel': observed or '未上报',
                 'observedModels': observed_models,
                 'provider': provider,
@@ -462,15 +490,48 @@ class PassiveFingerprintEngine:
                 'confounders': deg['confounders'],
                 'drift': ph_hist if ph_hist['samples'] >= deg['drift'].get('samples', 0) else deg['drift'],
                 'cusum': cusum_hist if cusum_hist['samples'] >= deg['cusum'].get('samples', 0) else deg['cusum'],
-            })
+            }
+            for channel in channels:
+                raw_card_name = str(card.get('name') or '').strip()
+                if channel == 'desktop':
+                    ch_name = (
+                        card.get('desktopName')
+                        or (re.sub(r'\s+cli$', '', raw_card_name, flags=re.IGNORECASE).strip() if raw_card_name else '')
+                        or PR.agent_channel_name(agent, 'desktop')
+                    )
+                else:
+                    ch_name = (
+                        card.get('cliName')
+                        or (PR.agent_channel_name(agent, 'cli') if agent in ('claude', 'gemini') else '')
+                        or raw_card_name
+                        or PR.agent_channel_name(agent, 'cli')
+                    )
+                if channel == 'desktop' and 'desktopRuntimeActive' in card:
+                    ch_active = bool(card.get('desktopRuntimeActive'))
+                elif channel == 'cli' and 'cliRuntimeActive' in card:
+                    ch_active = bool(card.get('cliRuntimeActive'))
+                else:
+                    ch_active = bool(base_row['runtimeActive'])
+                rows.append({
+                    **base_row,
+                    'name': ch_name,
+                    'channel': channel,
+                    'rowKey': f'{agent}:{channel}',
+                    'kind': '桌面端' if channel == 'desktop' else 'CLI',
+                    'hasDesktop': channel == 'desktop',
+                    'hasCli': channel == 'cli',
+                    'runtimeActive': ch_active,
+                })
 
-        # Sort: alerts & mismatches first, then active observed, then alphabetical
+        # Sort: alerts & mismatches first, then active observed, then alphabetical, desktop before CLI
         order_rank = {'degraded': 0, 'watch': 1, 'normal': 2, 'insufficient': 3}
+        channel_rank = {'desktop': 0, 'cli': 1}
         rows.sort(key=lambda r: (
             0 if r['identityState'] == 'mismatch' else 1,
             order_rank.get(r['riskLevel'], 4),
             0 if r['runtimeActive'] else 1,
             r['name'].lower(),
+            channel_rank.get(r.get('channel'), 2),
         ))
 
         probe_runs = self.list_probe_runs()

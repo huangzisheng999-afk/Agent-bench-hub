@@ -28,6 +28,7 @@ import http.client
 import json
 import math
 import operator
+import os
 from pathlib import Path
 import random
 import re
@@ -1203,116 +1204,261 @@ class ModelIdentifier:
                 'bankStatus': st,
             }
 
-        headers = {'User-Agent': 'AgentBench-BankUpdater/1.0', 'Accept': 'application/vnd.github+json'}
+        base_headers = {'User-Agent': 'AgentBench-BankUpdater/1.0', 'Accept': 'application/vnd.github+json'}
+        gh_token = (os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN') or '').strip()
+        api_headers = dict(base_headers)
+        if gh_token and not is_loopback:
+            api_headers['Authorization'] = f'Bearer {gh_token}'
 
-        def _fetch_bytes(url: str, max_bytes: int = 32 * 1024 * 1024) -> bytes:
-            req = urllib.request.Request(url, headers=headers, method='GET')
+        def _format_http_error(exc: urllib.error.HTTPError) -> str:
+            detail_parts: list[str] = []
+            try:
+                raw_body = exc.read(4096).decode('utf-8', errors='replace').strip()
+            except Exception:
+                raw_body = ''
+            api_msg = ''
+            if raw_body.startswith('{'):
+                try:
+                    parsed = json.loads(raw_body)
+                    api_msg = str(parsed.get('message') or '').strip()
+                except Exception:
+                    api_msg = ''
+            headers_obj = getattr(exc, 'headers', None)
+            rem = headers_obj.get('X-RateLimit-Remaining') if headers_obj else None
+            reset_raw = headers_obj.get('X-RateLimit-Reset') if headers_obj else None
+            retry_after = headers_obj.get('Retry-After') if headers_obj else None
+
+            if exc.code in (403, 429) and (rem == '0' or 'rate limit' in api_msg.lower()):
+                hint = 'GitHub API 触发匿名/频控限流'
+                if reset_raw and str(reset_raw).isdigit():
+                    reset_str = time.strftime('%H:%M:%S', time.localtime(int(reset_raw)))
+                    hint += f'（预计 {reset_str} 恢复）'
+                elif retry_after:
+                    hint += f'（请 {retry_after}s 后重试）'
+                return f'HTTP {exc.code}：{hint}'
+            if api_msg:
+                detail_parts.append(api_msg[:120])
+            elif raw_body and not raw_body.lstrip().startswith('<'):
+                detail_parts.append(raw_body[:100])
+            if rem is not None:
+                detail_parts.append(f'remaining={rem}')
+            suffix = f'（{"；".join(detail_parts)}）' if detail_parts else '（可能为网络出口/代理拦截或仓库访问受限）'
+            return f'上游直连返回 HTTP {exc.code}{suffix}'
+
+        def _fetch_bytes(
+            url: str,
+            max_bytes: int = 32 * 1024 * 1024,
+            *,
+            extra_headers: dict[str, str] | None = None,
+            use_api_headers: bool = False,
+            allow_not_modified: bool = False,
+        ) -> tuple[bytes | None, dict[str, str]]:
+            req_headers = dict(api_headers if use_api_headers else base_headers)
+            if extra_headers:
+                req_headers.update(extra_headers)
+            req = urllib.request.Request(url, headers=req_headers, method='GET')
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = resp.read(max_bytes + 1)
                     if len(data) > max_bytes:
                         raise RuntimeError('上游文件超过安全体积上限，已中止更新')
-                    return data
+                    resp_etag = str(resp.headers.get('ETag') or '').strip() if getattr(resp, 'headers', None) else ''
+                    return data, {'etag': resp_etag}
             except urllib.error.HTTPError as exc:
-                raise RuntimeError(f'上游直连返回 HTTP {exc.code}（官方源暂不可达或触发频控）') from None
+                if allow_not_modified and exc.code == 304:
+                    return None, {'not_modified': '1'}
+                err = RuntimeError(_format_http_error(exc))
+                err.http_code = exc.code  # type: ignore[attr-defined]
+                raise err from None
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 raise RuntimeError(f'无法直连官方源 github.com：{exc}') from None
 
-        commit_obj = json.loads(_fetch_bytes(f'{api_base.rstrip("/")}/commits/main', 512 * 1024).decode('utf-8'))
-        commit_sha = str(commit_obj.get('sha') or '').strip()
-        if not commit_sha:
-            raise RuntimeError('未能读取上游最新 commit 信息')
-
-        tree_obj = json.loads(_fetch_bytes(f'{api_base.rstrip("/")}/git/trees/{commit_sha}?recursive=1', 2 * 1024 * 1024).decode('utf-8'))
-        tree_items = {str(it.get('path') or ''): it for it in (tree_obj.get('tree') or []) if isinstance(it, dict)}
-        det_meta = tree_items.get('data/shared_detector.bin')
-        tok_meta = tree_items.get('data/tokenizer_bank.json')
-        if not det_meta or not det_meta.get('sha'):
-            raise RuntimeError('上游仓库缺少 data/shared_detector.bin 校验元数据')
-
-        expected_det_blob = str(det_meta['sha']).lower()
-        expected_tok_blob = str((tok_meta or {}).get('sha') or '').lower()
-
         with self._lock:
+            saved_etag = str(self.bank_update_state.get('commitEtag') or '').strip()
             cur_det_sha256, cur_det_blob = self._file_digests(self.dubias.detector_path)
             cur_tok_path = Path((self.bank_update_state.get('active') or {}).get('tokenizerPath') or self._bundled_tokenizer_path)
             if not cur_tok_path.is_file():
                 cur_tok_path = self._bundled_tokenizer_path
-            _, cur_tok_blob = self._file_digests(cur_tok_path)
+            cur_tok_sha256, cur_tok_blob = self._file_digests(cur_tok_path)
 
-        det_changed = expected_det_blob != cur_det_blob
-        tok_changed = bool(expected_tok_blob) and expected_tok_blob != cur_tok_blob
-        if not det_changed and not tok_changed:
-            st = self.dubias_bank_status()
-            return {
-                'updated': False,
-                'upToDate': True,
-                'simulated': False,
-                'commit': commit_sha,
-                'message': f'已是最新官方指纹库（commit {commit_sha[:8]} · {st["modelsCount"]} 旗舰 · SHA {st["shortSha"]}）',
-                'bankStatus': st,
-            }
+        commit_url = f'{api_base.rstrip("/")}/commits/main'
+        raw_prefix = f'{raw_base.rstrip("/")}/main'
+        use_raw_fallback = False
+        api_error_msg = ''
+        commit_sha = ''
+        new_etag = saved_etag
+        expected_det_blob = ''
+        expected_tok_blob = ''
+
+        try:
+            extra = {'If-None-Match': saved_etag} if saved_etag else None
+            commit_bytes, meta = _fetch_bytes(
+                commit_url,
+                512 * 1024,
+                extra_headers=extra,
+                use_api_headers=True,
+                allow_not_modified=bool(saved_etag),
+            )
+            if meta.get('not_modified') == '1' or commit_bytes is None:
+                st = self.dubias_bank_status()
+                return {
+                    'updated': False,
+                    'upToDate': True,
+                    'simulated': False,
+                    'commit': st.get('commit') or '',
+                    'message': f'已是最新官方指纹库（ETag 未变更 · {st["modelsCount"]} 旗舰 · SHA {st["shortSha"]}）',
+                    'bankStatus': st,
+                }
+            if meta.get('etag'):
+                new_etag = meta['etag']
+            commit_obj = json.loads(commit_bytes.decode('utf-8'))
+            commit_sha = str(commit_obj.get('sha') or '').strip()
+            if not commit_sha:
+                raise RuntimeError('未能读取上游最新 commit 信息')
+
+            tree_bytes, _ = _fetch_bytes(
+                f'{api_base.rstrip("/")}/git/trees/{commit_sha}?recursive=1',
+                2 * 1024 * 1024,
+                use_api_headers=True,
+            )
+            tree_obj = json.loads((tree_bytes or b'{}').decode('utf-8'))
+            tree_items = {str(it.get('path') or ''): it for it in (tree_obj.get('tree') or []) if isinstance(it, dict)}
+            det_meta = tree_items.get('data/shared_detector.bin')
+            tok_meta = tree_items.get('data/tokenizer_bank.json')
+            if not det_meta or not det_meta.get('sha'):
+                raise RuntimeError('上游仓库缺少 data/shared_detector.bin 校验元数据')
+
+            expected_det_blob = str(det_meta['sha']).lower()
+            expected_tok_blob = str((tok_meta or {}).get('sha') or '').lower()
+            raw_prefix = f'{raw_base.rstrip("/")}/{commit_sha}'
+        except RuntimeError as exc:
+            code = getattr(exc, 'http_code', None)
+            if code in (403, 429):
+                use_raw_fallback = True
+                api_error_msg = str(exc)
+            else:
+                raise
+
+        if not use_raw_fallback:
+            det_changed = expected_det_blob != cur_det_blob
+            tok_changed = bool(expected_tok_blob) and expected_tok_blob != cur_tok_blob
+            if not det_changed and not tok_changed:
+                with self._lock:
+                    if new_etag and new_etag != self.bank_update_state.get('commitEtag'):
+                        self.bank_update_state['commitEtag'] = new_etag
+                        self._save_bank_update_state()
+                st = self.dubias_bank_status()
+                return {
+                    'updated': False,
+                    'upToDate': True,
+                    'simulated': False,
+                    'commit': commit_sha,
+                    'message': f'已是最新官方指纹库（commit {commit_sha[:8]} · {st["modelsCount"]} 旗舰 · SHA {st["shortSha"]}）',
+                    'bankStatus': st,
+                }
+        else:
+            det_changed = True
+            tok_changed = True
 
         self.bank_updates_dir.mkdir(parents=True, exist_ok=True)
         new_det_path = self.dubias.detector_path
         new_det_sha256 = cur_det_sha256
         new_det_obj: DD.DubiasDetector | None = None
+        det_actually_updated = False
 
         if det_changed:
-            det_bytes = _fetch_bytes(f'{raw_base.rstrip("/")}/{commit_sha}/data/shared_detector.bin', 32 * 1024 * 1024)
-            actual_blob = hashlib.sha1(f'blob {len(det_bytes)}\0'.encode('ascii') + det_bytes).hexdigest()
-            if actual_blob != expected_det_blob:
-                raise RuntimeError(f'shared_detector.bin 完整性校验失败（预期 {expected_det_blob[:10]}，实得 {actual_blob[:10]}）')
-            new_det_sha256 = hashlib.sha256(det_bytes).hexdigest()
-            staged_det = self.bank_updates_dir / f'shared_detector-{new_det_sha256[:12]}.bin'
-            tmp_det = staged_det.with_suffix('.tmp')
-            tmp_det.write_bytes(det_bytes)
-            tmp_det.replace(staged_det)
             try:
-                candidate = DD.DubiasDetector(detector_path=staged_det)
-                candidate._ensure_loaded()
-                if len(candidate.model_ids) < 20:
-                    raise ValueError('模型数量异常偏少')
-            except Exception as exc:
-                staged_det.unlink(missing_ok=True)
-                raise RuntimeError(f'下载的新指纹库结构校验失败，已安全丢弃：{exc}') from None
-            new_det_path = staged_det
-            new_det_obj = candidate
+                det_bytes, _ = _fetch_bytes(f'{raw_prefix}/data/shared_detector.bin', 32 * 1024 * 1024)
+            except RuntimeError as raw_exc:
+                if use_raw_fallback:
+                    raise RuntimeError(f'{api_error_msg}；回退 raw 直连亦失败：{raw_exc}') from None
+                raise
+            det_bytes = det_bytes or b''
+            if expected_det_blob:
+                actual_blob = hashlib.sha1(f'blob {len(det_bytes)}\0'.encode('ascii') + det_bytes).hexdigest()
+                if actual_blob != expected_det_blob:
+                    raise RuntimeError(f'shared_detector.bin 完整性校验失败（预期 {expected_det_blob[:10]}，实得 {actual_blob[:10]}）')
+            fetched_det_sha256 = hashlib.sha256(det_bytes).hexdigest()
+            if not use_raw_fallback or fetched_det_sha256 != cur_det_sha256:
+                staged_det = self.bank_updates_dir / f'shared_detector-{fetched_det_sha256[:12]}.bin'
+                tmp_det = staged_det.with_suffix('.tmp')
+                tmp_det.write_bytes(det_bytes)
+                tmp_det.replace(staged_det)
+                try:
+                    candidate = DD.DubiasDetector(detector_path=staged_det)
+                    candidate._ensure_loaded()
+                    if len(candidate.model_ids) < 20:
+                        raise ValueError('模型数量异常偏少')
+                except Exception as exc:
+                    staged_det.unlink(missing_ok=True)
+                    raise RuntimeError(f'下载的新指纹库结构校验失败，已安全丢弃：{exc}') from None
+                new_det_sha256 = fetched_det_sha256
+                new_det_path = staged_det
+                new_det_obj = candidate
+                det_actually_updated = True
 
         new_tok_path = cur_tok_path
         new_tok_raw = None
         new_tok_prepared = None
+        tok_actually_updated = False
         if tok_changed:
-            tok_bytes = _fetch_bytes(f'{raw_base.rstrip("/")}/{commit_sha}/data/tokenizer_bank.json', 8 * 1024 * 1024)
-            actual_tok_blob = hashlib.sha1(f'blob {len(tok_bytes)}\0'.encode('ascii') + tok_bytes).hexdigest()
-            if actual_tok_blob != expected_tok_blob:
-                raise RuntimeError('tokenizer_bank.json 完整性校验失败，已中止更新')
-            tok_sha256 = hashlib.sha256(tok_bytes).hexdigest()
             try:
-                tok_parsed = json.loads(tok_bytes.decode('utf-8'))
-                tok_prep = _PreparedTokenizerBank(tok_parsed)
-                if len(tok_prep.classes) < 20:
-                    raise ValueError('分词器词表类目异常')
-            except Exception as exc:
-                raise RuntimeError(f'下载的分词器库校验失败：{exc}') from None
-            staged_tok = self.bank_updates_dir / f'tokenizer_bank-{tok_sha256[:12]}.json'
-            tmp_tok = staged_tok.with_suffix('.tmp')
-            tmp_tok.write_bytes(tok_bytes)
-            tmp_tok.replace(staged_tok)
-            new_tok_path = staged_tok
-            new_tok_raw = tok_parsed
-            new_tok_prepared = tok_prep
+                tok_bytes, _ = _fetch_bytes(f'{raw_prefix}/data/tokenizer_bank.json', 8 * 1024 * 1024)
+            except RuntimeError as raw_exc:
+                if use_raw_fallback:
+                    raise RuntimeError(f'{api_error_msg}；回退 raw 直连亦失败：{raw_exc}') from None
+                raise
+            tok_bytes = tok_bytes or b''
+            if expected_tok_blob:
+                actual_tok_blob = hashlib.sha1(f'blob {len(tok_bytes)}\0'.encode('ascii') + tok_bytes).hexdigest()
+                if actual_tok_blob != expected_tok_blob:
+                    raise RuntimeError('tokenizer_bank.json 完整性校验失败，已中止更新')
+            tok_sha256 = hashlib.sha256(tok_bytes).hexdigest()
+            if not use_raw_fallback or tok_sha256 != cur_tok_sha256:
+                try:
+                    tok_parsed = json.loads(tok_bytes.decode('utf-8'))
+                    tok_prep = _PreparedTokenizerBank(tok_parsed)
+                    if len(tok_prep.classes) < 20:
+                        raise ValueError('分词器词表类目异常')
+                except Exception as exc:
+                    raise RuntimeError(f'下载的分词器库校验失败：{exc}') from None
+                staged_tok = self.bank_updates_dir / f'tokenizer_bank-{tok_sha256[:12]}.json'
+                tmp_tok = staged_tok.with_suffix('.tmp')
+                tmp_tok.write_bytes(tok_bytes)
+                tmp_tok.replace(staged_tok)
+                new_tok_path = staged_tok
+                new_tok_raw = tok_parsed
+                new_tok_prepared = tok_prep
+                tok_actually_updated = True
 
+        if use_raw_fallback and not det_actually_updated and not tok_actually_updated:
+            st = self.dubias_bank_status()
+            return {
+                'updated': False,
+                'upToDate': True,
+                'simulated': False,
+                'fallbackRaw': True,
+                'commit': st.get('commit') or '',
+                'message': f'已通过 raw 直连校验，当前已是最新官方指纹库（{st["modelsCount"]} 旗舰 · SHA {st["shortSha"]}）',
+                'bankStatus': st,
+            }
+
+        label_commit = commit_sha[:8] if commit_sha else 'raw-main'
         with self._lock:
             prev_active = self.bank_update_state.get('active')
             new_entry = {
-                'commit': commit_sha,
+                'commit': commit_sha or 'raw-main',
                 'updatedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
                 'sha256': new_det_sha256,
                 'detectorPath': str(new_det_path),
                 'tokenizerPath': str(new_tok_path),
             }
-            self.bank_update_state = {'active': new_entry, 'previous': prev_active}
+            next_state: dict[str, Any] = {'active': new_entry, 'previous': prev_active}
+            if new_etag and not use_raw_fallback:
+                next_state['commitEtag'] = new_etag
+            elif saved_etag:
+                next_state['commitEtag'] = saved_etag
+            self.bank_update_state = next_state
             if new_det_obj is not None:
                 self.dubias = new_det_obj
             if new_tok_raw is not None and new_tok_prepared is not None:
@@ -1321,12 +1467,14 @@ class ModelIdentifier:
             self._save_bank_update_state()
             st = self.dubias_bank_status()
 
+        via_note = '（API 限流，已自动通过 raw 直连完成）' if use_raw_fallback else ''
         return {
             'updated': True,
             'upToDate': True,
             'simulated': False,
-            'commit': commit_sha,
-            'message': f'已同步并校验官方 Dubias 指纹库：{st["modelsCount"]} 旗舰（commit {commit_sha[:8]} · SHA {st["shortSha"]}），可随时一键回退。',
+            'fallbackRaw': use_raw_fallback,
+            'commit': commit_sha or 'raw-main',
+            'message': f'已同步并校验官方 Dubias 指纹库{via_note}：{st["modelsCount"]} 旗舰（{label_commit} · SHA {st["shortSha"]}），可随时一键回退。',
             'bankStatus': st,
         }
 
@@ -2401,7 +2549,7 @@ class ModelIdentifier:
             if not claimed_model:
                 raise ValueError('HTTP 端点盲测需要填写请求用的模型名（如 deepseek-flash / deepseek-v4.1-flash-1214 / gpt-6.3-astra）')
         else:
-            if cli_agent not in PB.ALLOWED_CLI_AGENTS:
+            if cli_agent not in PB.allowed_cli_agents():
                 raise ValueError(f'不支持的本机 CLI：{cli_agent}')
 
         t0 = time.perf_counter()
@@ -2649,7 +2797,7 @@ class ModelIdentifier:
             if not claimed_model:
                 raise ValueError('HTTP 端点盲测需要填写请求用的模型名（可以是中转站对外标称的任意模型名）')
         else:
-            if cli_agent not in PB.ALLOWED_CLI_AGENTS:
+            if cli_agent not in PB.allowed_cli_agents():
                 raise ValueError(f'不支持的本机 CLI：{cli_agent}')
 
         t0 = time.perf_counter()

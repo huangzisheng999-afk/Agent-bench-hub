@@ -17,7 +17,7 @@ A local Windows dashboard for AI coding agents and a model evaluation workbench.
 ## 下载安装包 · Download
 
 - **Windows 安装包（免装 Python，推荐）**：在 [GitHub Releases](https://github.com/huangzisheng999-afk/Agent-bench-hub/releases/latest) 下载 `AgentBench-Setup-<版本>-win-x64.exe`；同一页面提供便携版 ZIP（`AgentBench-<版本>-win-x64.zip`）与 `SHA256SUMS.txt` 校验值。
-- 自 `1.1.2` 起，安装包与便携版 ZIP 已直接内置官方 **Python 3.14 x64 嵌入式运行时**与全部预装依赖，**新用户电脑无需提前安装 Python**。双击安装包即可在几秒内安装到当前用户目录（默认 `%LOCALAPPDATA%\Programs\AgentBench`）并创建桌面快捷方式，之后直接双击桌面图标即可启动。
+- 自 `1.1.2` 起，安装包与便携版 ZIP 已直接内置官方 **Python 3.14 x64 嵌入式运行时**与全部预装依赖，**新用户电脑无需提前安装 Python**。双击安装包会弹出图形化安装向导，支持一键切换系统盘/非系统盘（如 `D:\AgentBench`）或浏览自定义目录，默认自动创建桌面快捷方式并立即刷新桌面图标，之后直接双击桌面图标即可启动。
 - 安装仅需 Windows 10/11 x64（原生桌面窗口需系统自带 WebView2 Runtime；未找到原生宿主时自动回退浏览器）。安装前会检查目标路径及所有上级目录：任何符号链接、junction 或重解析点都会被拒绝，已有普通文件作为目标也会被拒绝。非空目录一律视为已有数据，不探测或复用其中的已有文件或环境；安装程序会安全隔离到同级唯一的新目录 `<原目录>-isolated-<时间>`，保留原目录逐字节不变并让桌面快捷方式指向新目录。快捷方式目录、其上级和最终 `.lnk` 目标同样拒绝链接/junction、与安装目录重叠，并且不覆盖任何已存在的同名 `.lnk` 文件。
 - 也可以在应用左下角点击「下载安装包」：本地 `dist/` 有构建产物时直接下载，否则打开 Releases 页面；点击「创建桌面快捷方式」可随时重新创建桌面图标。
 - 从源码本地构建自带嵌入式 Python 的安装包（输出到已被 Git 忽略的 `dist/`）：

@@ -262,9 +262,153 @@ def test_claude_exe_path_distinguishes_desktop_from_cli():
     ]) == ('both', 'Claude', 'Desktop + CLI')
 
 
+def test_uninstall_registry_discovery_and_verified_cli_flags():
+    import desktop_probe as DP
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        home = root / 'home'
+        local_app = root / 'localapp'
+        roaming = root / 'roaming'
+        custom = root / 'custom-apps'
+        for d in (home, local_app, roaming, custom):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Apps installed outside %LOCALAPPDATA%\Programs, discovered via Uninstall entries
+        minimax_dir = custom / 'MiniMaxCode'
+        minimax_dir.mkdir()
+        minimax_exe = minimax_dir / 'MiniMax Code.exe'
+        minimax_exe.write_bytes(b'exe')
+
+        phanthy_dir = custom / 'PhanthyWork'
+        phanthy_dir.mkdir()
+        phanthy_exe = phanthy_dir / 'PhanthyWork.exe'
+        phanthy_exe.write_bytes(b'exe')
+        phanthy_cli = phanthy_dir / 'phanthy-codeo.exe'
+        phanthy_cli.write_bytes(b'cli')
+
+        yan_dir = custom / 'YanAgent'
+        yan_dir.mkdir()
+        yan_exe = yan_dir / 'Yan Agent.exe'
+        yan_exe.write_bytes(b'exe')
+
+        dsh_dir = custom / 'DSH Tauri'
+        dsh_dir.mkdir()
+        dsh_exe = dsh_dir / 'deepseek-harness-desktop.exe'
+        dsh_exe.write_bytes(b'exe')
+
+        kimi_cli = home / '.kimi-code' / 'bin' / 'kimi.exe'
+        kimi_cli.parent.mkdir(parents=True)
+        kimi_cli.write_bytes(b'cli')
+        (home / '.kimi-code' / 'config.toml').write_text(
+            'default_model = "kimi-code/kimi-for-coding"\n'
+            '[models."kimi-code/kimi-for-coding"]\n'
+            'max_context_size = 1048576\n'
+            'default_effort = "max"\n',
+            encoding='utf-8',
+        )
+
+        step_cli = home / '.stepcode' / 'bin' / 'step.exe'
+        step_cli.parent.mkdir(parents=True)
+        step_cli.write_bytes(b'cli')
+        (home / '.stepcode' / 'config.toml').write_text(
+            'defaultProvider = "step"\ndefaultModel = "step-5"\n',
+            encoding='utf-8',
+        )
+
+        mcode_cmd = roaming / 'npm' / 'mcode.cmd'
+        mcode_cmd.parent.mkdir(parents=True)
+        mcode_cmd.write_text('@echo 0.8.8\r\n', encoding='utf-8')
+        (home / '.minimax').mkdir(parents=True)
+        (home / '.minimax' / 'config.yaml').write_text(
+            'provider:\n  minimax:\n    models:\n      MiniMax-M3:\n        limit:\n          context: 512000\n          output: 128000\n',
+            encoding='utf-8',
+        )
+
+        (home / '.phanthy-code').mkdir(parents=True)
+        (home / '.phanthy-code' / 'settings.json').write_text(
+            json.dumps({'lastUsedModel': {'providerId': None, 'modelId': 'phanthy/Phano-6.3a'}}),
+            encoding='utf-8',
+        )
+
+        uninstall_entries = [
+            {'DisplayName': 'MiniMax Code 3.1.24', 'UninstallString': f'"{minimax_dir / "Uninstall MiniMax Code.exe"}" /currentuser'},
+            {'DisplayName': 'PhanthyWork', 'InstallLocation': f'"{phanthy_dir}"', 'DisplayIcon': f'"{phanthy_exe}"'},
+            {'DisplayName': 'Yan Agent 2.0.0', 'DisplayIcon': f'{yan_exe},0'},
+            {'DisplayName': 'DSH Tauri', 'InstallLocation': f'"{dsh_dir}"', 'DisplayIcon': f'"{dsh_exe}"'},
+        ]
+
+        found = AR.discover_agents(
+            scan_host=True,
+            home=home,
+            local_app=local_app,
+            roaming=roaming,
+            manifest_dirs=[],
+            which=lambda _: None,
+            package_check=lambda _: False,
+            uninstall_entries=uninstall_entries,
+        )
+
+        assert found['kimi'].has_cli and '--print' not in found['kimi'].run_args
+        assert found['kimi'].data_root == home / '.kimi-code'
+        assert found['step'].has_cli and found['step'].run_args == ('-p', '--mode', 'json', '--no-session', '{prompt}')
+        assert found['step'].no_tools_args == ('-nt',)
+        assert found['minimax'].has_desktop and found['minimax'].has_cli
+        assert found['minimax'].desktop_exe == minimax_exe
+        assert found['minimax'].run_args == ('exec', '{prompt}')
+        assert found['phanthy'].has_desktop and found['phanthy'].has_cli
+        assert found['phanthy'].cli_exe == phanthy_cli
+        assert found['phanthy'].data_root == home / '.phanthy-code'
+        assert found['phanthy'].run_args == ('run', '--format', 'json', '{prompt}')
+        assert found['yan-agent'].has_desktop and found['yan-agent'].desktop_exe == yan_exe
+        assert found['dsh-tauri'].has_desktop and found['dsh-tauri'].desktop_exe == dsh_exe
+
+        prev = AR.get_discovered()
+        try:
+            AR.set_discovered_for_test(found)
+            # Dynamic desktop harvest client list includes discovered desktop agents
+            dclients = {c['key'] for c in DP.desktop_clients()}
+            assert {'minimax', 'phanthy', 'yan-agent', 'dsh-tauri', 'generic'} <= dclients
+            # Config parsing reads Kimi TOML, Step TOML, MiniMax YAML, Phanthy JSON
+            ksnap = BC.model_snapshot('kimi', with_hash=False)
+            assert ksnap['request_model'] == 'kimi-code/kimi-for-coding'
+            assert ksnap['context_window'] == 1048576
+            ssnap = BC.model_snapshot('step', with_hash=False)
+            assert ssnap['request_model'] == 'step-5'
+            assert ssnap['provider'] == 'step'
+            msnap = BC.model_snapshot('minimax', with_hash=False)
+            assert msnap['request_model'] == 'MiniMax-M3'
+            assert msnap['context_window'] == 512000
+            psnap = BC.model_snapshot('phanthy', with_hash=False)
+            assert psnap['request_model'] == 'phanthy/Phano-6.3a'
+            # probe_runner accepts & resolves dynamic CLI agents via spec.run_args
+            mock_cli = root / 'mock_sub.cmd'
+            mock_cli.write_text('@echo off\r\necho SUB:%~1:%~2:%~3\r\n', encoding='utf-8')
+            custom_spec = AR.AgentSpec(
+                key='custom-sub',
+                label='Custom Sub',
+                kind='CLI',
+                source='manifest',
+                cli_exe=mock_cli,
+                has_cli=True,
+                data_root=root / '.custom-sub',
+                run_args=('exec', '{prompt}'),
+                no_tools_args=('--no-tools',),
+                output_format='text',
+            )
+            AR.set_discovered_for_test({'custom-sub': custom_spec})
+            assert 'custom-sub' in PB.allowed_cli_agents()
+            assert PB._resolve_cli_exe('custom-sub') == str(mock_cli)
+            res = PB._cli_call(cli_agent='custom-sub', model='', prompt='hi-probe', timeout=10)
+            assert 'SUB:exec:hi-probe:--no-tools' in res['text']
+        finally:
+            AR.set_discovered_for_test(prev)
+
+
 if __name__ == '__main__':
     test_discover_catalog_manifest_and_heuristic()
     test_generic_live_session_parser_and_adapter_sync()
     test_bench_core_generic_snapshot_and_runner_execution()
     test_claude_exe_path_distinguishes_desktop_from_cli()
+    test_uninstall_registry_discovery_and_verified_cli_flags()
     print('ALL AGENT DISCOVERY TESTS PASSED')

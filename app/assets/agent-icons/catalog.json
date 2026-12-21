@@ -329,5 +329,189 @@
     "cli": {
       "fallback": "desktop"
     }
+  },
+  "dsh-tauri": {
+    "label": "DSH Tauri",
+    "desktop": {
+      "file": "dsh.png",
+      "source": "deepseek-harness-desktop.exe · embedded Windows icon",
+      "sha256": "a647fc23373b280676e8eaee2aee25681de808fc4b2d82c6ad03cf2145691948"
+    },
+    "commands": [],
+    "aliases": [
+      "deepseek-harness-desktop"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "dsh-tui": {
+    "label": "DSH TUI",
+    "desktop": {
+      "file": "dsh.png",
+      "source": "deepseek-harness-desktop.exe · embedded Windows icon",
+      "sha256": "a647fc23373b280676e8eaee2aee25681de808fc4b2d82c6ad03cf2145691948"
+    },
+    "commands": [
+      "dsh-tui",
+      "dst"
+    ],
+    "aliases": [
+      "dsh-tui",
+      "dst"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "doubao": {
+    "label": "豆包",
+    "desktop": {
+      "file": "doubao.png",
+      "source": "@lobehub/icons-static-png · light/doubao-color.png",
+      "sha256": "e2a9ade3d125e2965ed06bb1910223b8723a2a9402ad608eb49f540272209847"
+    },
+    "commands": [],
+    "aliases": [
+      "doubao"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "qwen": {
+    "label": "Qwen Code",
+    "desktop": {
+      "file": "qwen.png",
+      "source": "@lobehub/icons-static-png · light/qwen-color.png",
+      "sha256": "50f7672cff425da125586b4d737b41d13c758411a976937b00020168b63f5add"
+    },
+    "commands": [
+      "qwen"
+    ],
+    "aliases": [
+      "qwen-code"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "goose": {
+    "label": "Goose",
+    "desktop": {
+      "file": "goose.png",
+      "source": "@lobehub/icons-static-png · light/goose.png",
+      "sha256": "7f99544fa3579ac9df1ffdca0272976fdb1639af5b590ac53081752e42146d1a"
+    },
+    "commands": [
+      "goose"
+    ],
+    "aliases": [
+      "block-goose"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "cline": {
+    "label": "Cline CLI",
+    "desktop": {
+      "file": "cline.png",
+      "source": "@lobehub/icons-static-png · light/cline.png",
+      "sha256": "129a9431855f4fd24321ae0ef9b393b85d13ac62c755715d1bf2be0064d42df3"
+    },
+    "commands": [
+      "cline"
+    ],
+    "aliases": [
+      "cline-cli"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "amp": {
+    "label": "Amp",
+    "desktop": {
+      "file": "amp.png",
+      "source": "@lobehub/icons-static-png · light/amp-color.png",
+      "sha256": "b8eb270dc3fb0abe606b2efa041b21a7934c604f6af97758a8dcdab5e5bb4a84"
+    },
+    "commands": [
+      "amp"
+    ],
+    "aliases": [
+      "sourcegraph-amp"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "windsurf": {
+    "label": "Windsurf",
+    "desktop": {
+      "file": "windsurf.png",
+      "source": "@lobehub/icons-static-png · light/windsurf.png",
+      "sha256": "3041bfebe0558a3d1a22c99e12d05085ffda6d9b28aa70e2658f1a8e3fa9c770"
+    },
+    "commands": [
+      "windsurf"
+    ],
+    "aliases": [
+      "codeium-windsurf"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "copilot": {
+    "label": "GitHub Copilot CLI",
+    "desktop": {
+      "file": "copilot.png",
+      "source": "@lobehub/icons-static-png · light/githubcopilot.png",
+      "sha256": "984fc3fb2708c83fcc870eabfb2a9a4cd4a2a059ac18f78200119dc37f95ce8c"
+    },
+    "commands": [
+      "copilot"
+    ],
+    "aliases": [
+      "github-copilot"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "kiro": {
+    "label": "Kiro",
+    "desktop": {
+      "file": "kiro.png",
+      "source": "@lobehub/icons-static-png · light/kiro-color.png",
+      "sha256": "98922033d598cf8eb280c0deb7088ecd04608517909d7e15e1f5c1ba5a22896b"
+    },
+    "commands": [
+      "kiro-cli",
+      "kiro"
+    ],
+    "aliases": [
+      "kiro-cli"
+    ],
+    "cli": {
+      "fallback": "desktop"
+    }
+  },
+  "openclaw": {
+    "label": "OpenClaw",
+    "desktop": {
+      "file": "openclaw.png",
+      "source": "@lobehub/icons-static-png · light/openclaw-color.png",
+      "sha256": "c6b3eaf0a8f21c343e9af8fa20b8d75523308b01917a5c5775420f8b118b6251"
+    },
+    "commands": [
+      "openclaw"
+    ],
+    "aliases": [],
+    "cli": {
+      "fallback": "desktop"
+    }
   }
 }
