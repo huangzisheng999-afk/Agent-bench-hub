@@ -32,6 +32,7 @@ import urllib.request
 import uuid
 
 import bench_tasks as BT
+import tls_http as TLS
 from typing import Any, Callable
 
 
@@ -44,6 +45,10 @@ def _token_count(value: Any) -> int | None:
 
 def _meter_usage(usage: dict[str, Any], protocol: str) -> tuple[int | None, int | None, int | None]:
     """Return inclusive input, cache read, and cache creation token counts."""
+    if protocol == 'gemini':
+        total = _token_count(usage.get('promptTokenCount'))
+        read = _token_count(usage.get('cachedContentTokenCount'))
+        return total, read, None
     if protocol == 'anthropic':
         raw = _token_count(usage.get('input_tokens'))
         read = _token_count(usage.get('cache_read_input_tokens'))
@@ -63,6 +68,32 @@ def _meter_usage(usage: dict[str, Any], protocol: str) -> tuple[int | None, int 
         if key in usage:
             return total, _token_count(usage[key]), write
     return total, None, write
+
+
+def _modality_tokens(usage: dict[str, Any], protocol: str) -> dict[str, int]:
+    """Extract per-modality input token counts when reported by provider."""
+    out: dict[str, int] = {}
+    if not isinstance(usage, dict):
+        return out
+    if protocol == 'gemini':
+        details = usage.get('promptTokensDetails')
+        if isinstance(details, list):
+            for entry in details:
+                if not isinstance(entry, dict):
+                    continue
+                mod = str(entry.get('modality') or '').strip().lower()
+                cnt = _token_count(entry.get('tokenCount'))
+                if mod and cnt is not None:
+                    out[mod] = out.get(mod, 0) + cnt
+        return out
+    for key in ('input_tokens_details', 'prompt_tokens_details'):
+        details = usage.get(key)
+        if isinstance(details, dict):
+            for field, mod in (('audio_tokens', 'audio'), ('image_tokens', 'image'), ('video_tokens', 'video'), ('text_tokens', 'text')):
+                cnt = _token_count(details.get(field))
+                if cnt is not None:
+                    out[mod] = cnt
+    return out
 
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -173,7 +204,8 @@ def _redact(text: str, secret: str = '') -> str:
     out = str(text or '')
     if secret and len(secret) >= 4:
         out = out.replace(secret, '***REDACTED***')
-    out = re.sub(r'(sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,})', '***REDACTED***', out)
+    out = re.sub(r'(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._-]{8,})', '***REDACTED***', out)
+    out = re.sub(r'([?&]key=)[^&\s"\']+', r'\1***REDACTED***', out, flags=re.IGNORECASE)
     return out[:280]
 
 
@@ -197,7 +229,7 @@ def _new_opencode_session_id() -> str:
     return f'ses_ab_{uuid.uuid4().hex[:16]}'
 
 
-def _validate_http_url(url: str, *, protocol: str = '') -> str:
+def _validate_http_url(url: str, *, protocol: str = '', model: str = '') -> str:
     clean = str(url or '').strip()
     parsed = urllib.parse.urlparse(clean)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
@@ -207,6 +239,34 @@ def _validate_http_url(url: str, *, protocol: str = '') -> str:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError('地址中不能包含凭据')
     proto = str(protocol or '').strip().lower()
+    if proto == 'gemini':
+        # Never embed API keys in Gemini URL queries; always strip query and pass x-goog-api-key header.
+        path = parsed.path.rstrip('/')
+        low = path.lower()
+        if low.endswith(':streamgeneratecontent'):
+            path = path[:-len(':streamgeneratecontent')] + ':generateContent'
+            return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, '', '', ''))
+        if low.endswith(':generatecontent'):
+            return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, '', '', ''))
+        for suffix in ('/chat/completions', '/completions', '/responses', '/messages'):
+            if low.endswith(suffix):
+                path = path[:-len(suffix)]
+                low = path.lower()
+                break
+        if not path:
+            path = '/v1beta'
+        elif low == '/v1':
+            path = '/v1beta'
+        clean_model = str(model or '').strip()
+        if clean_model.startswith('models/'):
+            clean_model = clean_model[len('models/'):]
+        if clean_model:
+            safe_model = urllib.parse.quote(clean_model, safe='-_.')
+            if path.lower().endswith('/models'):
+                path = f'{path}/{safe_model}:generateContent'
+            else:
+                path = f'{path}/models/{safe_model}:generateContent'
+        return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, '', '', ''))
     if proto == 'responses':
         path = parsed.path.rstrip('/')
         for suffix in ('/chat/completions', '/completions', '/messages'):
@@ -237,11 +297,22 @@ def _validate_http_url(url: str, *, protocol: str = '') -> str:
 
 
 def _resolve_models_url(url: str, *, protocol: str = 'openai') -> str:
-    """Derive the GET /v1/models endpoint from either a Base URL or full chat/messages URL."""
+    """Derive the GET /v1/models (or /v1beta/models for Gemini) endpoint."""
+    proto = str(protocol or 'openai').strip().lower()
     clean = _validate_http_url(url)
     parsed = urllib.parse.urlparse(clean)
     path = parsed.path.rstrip('/')
     low = path.lower()
+    if proto == 'gemini':
+        idx = low.find('/models/')
+        if idx >= 0:
+            path = path[:idx] + '/models'
+        elif not low.endswith('/models'):
+            if not path or low == '/v1':
+                path = '/v1beta/models'
+            else:
+                path = f'{path}/models'
+        return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, '', '', ''))
     for suffix in ('/chat/completions', '/completions', '/responses', '/messages'):
         if low.endswith(suffix):
             path = path[: len(path) - len(suffix)]
@@ -252,6 +323,22 @@ def _resolve_models_url(url: str, *, protocol: str = 'openai') -> str:
             path = '/v1/models'
         else:
             path = f'{path}/models'
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, '', '', ''))
+
+
+def _resolve_files_url(url: str) -> str:
+    """Derive the OpenAI /v1/files endpoint from a Base, chat/completions, or responses URL."""
+    clean = _validate_http_url(url)
+    parsed = urllib.parse.urlparse(clean)
+    path = parsed.path.rstrip('/')
+    low = path.lower()
+    for suffix in ('/chat/completions', '/completions', '/responses', '/messages', '/models'):
+        if low.endswith(suffix):
+            path = path[: len(path) - len(suffix)]
+            low = path.lower()
+            break
+    if not low.endswith('/files'):
+        path = '/v1/files' if not path else f'{path}/files'
     return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, '', '', ''))
 
 
@@ -324,12 +411,93 @@ def _curl_get_text(
 
 def _provider_request(url, headers, **options):
     # Credentials only go to the requested host. Do not copy them onto redirects.
-    auth = {'x-api-key','authorization'}
+    auth = {'x-api-key', 'authorization', 'x-goog-api-key'}
     req = urllib.request.Request(url, headers={k:v for k,v in headers.items() if k.lower() not in auth}, **options)
     for k,v in headers.items():
         if k.lower() in auth:
             req.add_unredirected_header(k,v)
     return req
+
+
+def upload_temp_file(
+    *,
+    endpoint: str,
+    api_key: str,
+    filename: str,
+    data: bytes,
+    mime_type: str = 'application/octet-stream',
+    purpose: str = 'user_data',
+    timeout: float = 25.0,
+) -> str:
+    """Upload a temporary micro-media file to POST /v1/files (only on explicit user opt-in)."""
+    files_url = _resolve_files_url(endpoint)
+    boundary = f'----AgentBenchBoundary{uuid.uuid4().hex}'
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="purpose"\r\n\r\n{purpose}\r\n'.encode('utf-8'),
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f'Content-Type: {mime_type}\r\n\r\n'
+        ).encode('utf-8')
+        + data
+        + b'\r\n',
+        f'--{boundary}--\r\n'.encode('utf-8'),
+    ]
+    body = b''.join(parts)
+    headers = {
+        'Content-Type': f'multipart/form-data; boundary={boundary}',
+        'User-Agent': 'AgentBench-Probe/1.0',
+    }
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    req = _provider_request(files_url, headers, data=body, method='POST')
+    try:
+        with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
+            raw = _response_bytes(resp, time.monotonic() + timeout)
+    except TLS.TlsCertificateError as exc:
+        raise ProbeTlsError(_redact(str(exc), api_key)) from None
+    except urllib.error.HTTPError as exc:
+        err_body = ''
+        try:
+            err_body = exc.read(1024).decode('utf-8', errors='replace')
+        except Exception:
+            pass
+        raise ProbeHttpError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}', status_code=exc.code) from None
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        if TLS.is_tls_cert_error(exc):
+            raise ProbeTlsError(_redact(TLS.format_tls_error(exc), api_key)) from None
+        raise ProbeTransportError(_redact(str(exc), api_key)) from None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise ProbeProtocolError('Files API 返回非 JSON 载荷') from None
+    file_id = str((parsed or {}).get('id') or '').strip() if isinstance(parsed, dict) else ''
+    if not file_id:
+        raise ProbeProtocolError('Files API 未返回有效 file_id')
+    return file_id
+
+
+def delete_temp_file(
+    *,
+    endpoint: str,
+    api_key: str,
+    file_id: str,
+    timeout: float = 15.0,
+) -> bool:
+    """Delete a temporary file previously uploaded via upload_temp_file."""
+    fid = str(file_id or '').strip()
+    if not fid:
+        return False
+    files_url = _resolve_files_url(endpoint).rstrip('/') + '/' + urllib.parse.quote(fid, safe='')
+    headers = {'User-Agent': 'AgentBench-Probe/1.0'}
+    if api_key:
+        headers['Authorization'] = f'Bearer {api_key}'
+    req = _provider_request(files_url, headers, method='DELETE')
+    try:
+        with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
+            _ = resp.read(2048)
+            return 200 <= getattr(resp, 'status', 200) < 300
+    except Exception:
+        return False
 
 
 def fetch_endpoint_models(
@@ -340,13 +508,14 @@ def fetch_endpoint_models(
     allow_network: bool = False,
     timeout: float = 4.0,
 ) -> dict[str, Any]:
-    """Fetch available model IDs via GET /v1/models using the transient in-memory API key."""
+    """Fetch available model IDs via GET /v1/models (or /v1beta/models for Gemini)."""
     proto = str(protocol or 'openai').strip().lower()
-    if proto not in ('openai', 'anthropic'):
+    if proto not in ('openai', 'anthropic', 'gemini', 'responses'):
         proto = 'openai'
     is_loopback = _is_loopback_url(endpoint)
     if not allow_network and not is_loopback:
-        demo_url = _resolve_models_url(endpoint or 'https://api.deepseek.com/v1', protocol=proto) if endpoint else 'https://api.deepseek.com/v1/models'
+        demo_default = 'https://generativelanguage.googleapis.com/v1beta' if proto == 'gemini' else 'https://api.deepseek.com/v1'
+        demo_url = _resolve_models_url(endpoint or demo_default, protocol=proto) if endpoint else _resolve_models_url(demo_default, protocol=proto)
         return {
             'models': [
                 'deepseek-v4.1-flash-1214',
@@ -368,6 +537,9 @@ def fetch_endpoint_models(
         if api_key:
             headers['x-api-key'] = api_key
         headers['anthropic-version'] = '2023-06-01'
+    elif proto == 'gemini':
+        if api_key:
+            headers['x-goog-api-key'] = api_key
     else:
         if api_key:
             headers['Authorization'] = f'Bearer {api_key}'
@@ -377,9 +549,11 @@ def fetch_endpoint_models(
     for attempt in range(2):
         req = _provider_request(models_url, headers, method='GET')
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
                 raw = _response_bytes(resp, deadline)
                 break
+        except TLS.TlsCertificateError as exc:
+            raise ProbeTlsError(_redact(str(exc), api_key)) from None
         except urllib.error.HTTPError as exc:
             err_body = ''
             try:
@@ -390,7 +564,7 @@ def fetch_endpoint_models(
             if exc.code in (429, 502, 503, 504) and attempt == 0:
                 time.sleep(0.5)
                 continue
-            raise RuntimeError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}') from None
+            raise ProbeHttpError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}', status_code=exc.code) from None
         except http.client.IncompleteRead as exc:
             try:
                 raw = _curl_get_text(models_url, headers, timeout=timeout, api_key=api_key)
@@ -399,13 +573,15 @@ def fetch_endpoint_models(
                 if http_exc.code in (429, 502, 503, 504) and attempt == 0:
                     time.sleep(0.5)
                     continue
-                raise RuntimeError(str(http_exc)) from None
+                raise ProbeHttpError(str(http_exc), status_code=http_exc.code) from None
             except Exception:
                 if attempt == 0:
                     time.sleep(0.5)
                     continue
                 raise RuntimeError(f'拉取模型列表失败：{_redact(str(exc), api_key)}') from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            if TLS.is_tls_cert_error(exc):
+                raise ProbeTlsError(_redact(TLS.format_tls_error(exc), api_key)) from None
             if attempt == 0:
                 time.sleep(0.5)
                 continue
@@ -413,10 +589,13 @@ def fetch_endpoint_models(
                 raise RuntimeError('拉取模型列表超时，请检查地址后重试') from None
             raise RuntimeError(f'拉取模型列表失败：{_redact(str(exc), api_key)}') from None
 
+    stripped_raw = str(raw or '').lstrip()
+    if stripped_raw.lower().startswith(('<!doctype', '<html')):
+        raise ProbeProtocolError('模型列表接口返回 HTML 页面而非 JSON 载荷') from None
     try:
         parsed = json.loads(raw)
     except ValueError:
-        raise RuntimeError('模型列表接口返回非 JSON 载荷') from None
+        raise ProbeProtocolError('模型列表接口返回非 JSON 载荷') from None
 
     items = []
     if isinstance(parsed, dict):
@@ -432,6 +611,8 @@ def fetch_endpoint_models(
             mid = item.strip()
         elif isinstance(item, dict):
             mid = str(item.get('id') or item.get('name') or item.get('model') or '').strip()
+        if proto == 'gemini' and mid.startswith('models/'):
+            mid = mid[len('models/'):]
         if mid and mid not in seen:
             seen.add(mid)
             models.append(mid)
@@ -455,9 +636,12 @@ _generate_dynamic_tasks = BT.generate
 
 
 def probe_protocol(protocol, endpoint):
-    if protocol == 'openai' and urllib.parse.urlparse(endpoint).path.rstrip('/').lower().endswith('/responses'):
+    low_path = urllib.parse.urlparse(str(endpoint or '')).path.rstrip('/').lower()
+    if protocol == 'openai' and low_path.endswith('/responses'):
         return 'responses'
-    if protocol not in ('openai', 'responses', 'anthropic'):
+    if protocol == 'openai' and ':generatecontent' in low_path:
+        return 'gemini'
+    if protocol not in ('openai', 'responses', 'anthropic', 'gemini'):
         raise ValueError('未知的探针协议')
     return protocol
 
@@ -501,6 +685,26 @@ class ProbeTransportError(RuntimeError):
     """Transport failed after potentially sending the body. Do not silently replay."""
 
 
+class ProbeTlsError(TLS.TlsCertificateError):
+    """Strict TLS certificate verification failed."""
+
+
+class ProbeHttpError(RuntimeError):
+    """Upstream returned a non-2xx HTTP status."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ProbeProtocolError(RuntimeError):
+    """Upstream returned malformed JSON, HTML, error payload, or incomplete stream."""
+
+
+class ProbeInvalidResponseError(RuntimeError):
+    """Upstream returned HTTP 200 with empty choices/output or blank content."""
+
+
 def _response_bytes(response, deadline):
     """Bound a probe body and recheck the sampling deadline after socket reads."""
     limit = 2 * 1024 * 1024
@@ -531,13 +735,99 @@ def _parts(value):
     return value
 
 
+def _encode_content_parts(
+    protocol: str,
+    content_parts: list[dict[str, Any]],
+    *,
+    wire_variant: str = 'default',
+) -> tuple[list[dict[str, Any]], str]:
+    """Translate normalized internal media parts into protocol-native wire parts."""
+    wire: list[dict[str, Any]] = []
+    tags: list[str] = []
+    for part in content_parts:
+        ptype = str(part.get('type') or 'text').lower()
+        if ptype == 'text':
+            txt = str(part.get('text') or '')
+            if protocol == 'gemini':
+                wire.append({'text': txt})
+            elif protocol == 'responses':
+                wire.append({'type': 'input_text', 'text': txt})
+            else:
+                wire.append({'type': 'text', 'text': txt})
+            continue
+        mime = str(part.get('mime') or 'application/octet-stream')
+        b64 = str(part.get('b64') or '')
+        file_id = str(part.get('file_id') or '').strip()
+        filename = str(part.get('filename') or f'probe.{ptype}')
+        if protocol == 'gemini':
+            wire.append({'inline_data': {'mime_type': mime, 'data': b64}})
+            tags.append(f'gemini:inline_data:{ptype}')
+        elif protocol == 'anthropic':
+            if ptype == 'image':
+                wire.append({'type': 'image', 'source': {'type': 'base64', 'media_type': mime, 'data': b64}})
+                tags.append('anthropic:image_b64')
+            else:
+                wire.append({'type': 'document', 'source': {'type': 'base64', 'media_type': mime, 'data': b64}})
+                tags.append(f'anthropic:document_{ptype}')
+        elif protocol == 'responses':
+            if ptype == 'image':
+                wire.append({'type': 'input_image', 'image_url': f'data:{mime};base64,{b64}'})
+                tags.append('responses:input_image_b64')
+            elif ptype == 'audio':
+                if file_id:
+                    wire.append({'type': 'input_audio', 'file_id': file_id})
+                    tags.append('responses:file_id+input_audio')
+                elif wire_variant == 'nested_input_audio':
+                    fmt = str(part.get('format') or ('wav' if 'wav' in mime else 'mp3'))
+                    wire.append({'type': 'input_audio', 'input_audio': {'data': b64, 'format': fmt}})
+                    tags.append('responses:nested_input_audio_b64')
+                else:
+                    wire.append({'type': 'input_audio', 'audio_url': f'data:{mime};base64,{b64}'})
+                    tags.append('responses:input_audio_url_b64')
+            elif ptype == 'video':
+                if file_id:
+                    wire.append({'type': 'input_video_reference', 'execution': 'server', 'file_id': file_id})
+                    tags.append('responses:file_id+input_video_reference')
+                else:
+                    wire.append({'type': 'input_file', 'filename': filename, 'file_data': f'data:{mime};base64,{b64}'})
+                    tags.append('responses:input_file_video_b64')
+            elif ptype == 'pdf':
+                if file_id:
+                    wire.append({'type': 'input_file', 'file_id': file_id})
+                    tags.append('responses:file_id_pdf')
+                else:
+                    wire.append({'type': 'input_file', 'filename': filename, 'file_data': f'data:{mime};base64,{b64}'})
+                    tags.append('responses:input_file_pdf_b64')
+        else:
+            # OpenAI Chat Completions & compatible relays
+            if ptype == 'image':
+                wire.append({'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{b64}'}})
+                tags.append('openai:image_url_b64')
+            elif ptype == 'audio':
+                if wire_variant == 'audio_url':
+                    wire.append({'type': 'audio_url', 'audio_url': {'url': f'data:{mime};base64,{b64}'}})
+                    tags.append('openai:audio_url_b64')
+                else:
+                    fmt = str(part.get('format') or ('wav' if 'wav' in mime else 'mp3'))
+                    wire.append({'type': 'input_audio', 'input_audio': {'data': b64, 'format': fmt}})
+                    tags.append('openai:input_audio')
+            elif ptype == 'video':
+                wire.append({'type': 'video_url', 'video_url': {'url': f'data:{mime};base64,{b64}'}})
+                tags.append('openai:video_url_b64')
+            elif ptype == 'pdf':
+                wire.append({'type': 'file', 'file': {'filename': filename, 'file_data': f'data:{mime};base64,{b64}'}})
+                tags.append('openai:file_data_b64')
+    wire_format = '+'.join(dict.fromkeys(tags)) or f'{protocol}:text'
+    return wire, wire_format
+
+
 def _http_call(
     *,
     protocol: str,
     endpoint: str,
     model: str,
     api_key: str,
-    prompt: str,
+    prompt: str = '',
     system: str = '',
     max_tokens: int = 64,
     temperature: float | None = 0.0,
@@ -546,24 +836,92 @@ def _http_call(
     deadline: float | None = None,
     replay_transient: bool = True,
     tools: list[dict] | None = None,
+    extra_tools: list[dict] | None = None,
+    messages: list[dict[str, Any]] | None = None,
+    content_parts: list[dict[str, Any]] | None = None,
+    wire_variant: str = 'default',
+    capture_unrequested_tools: bool = False,
     single_attempt: bool = False,
     session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Execute one OpenAI-compatible or Anthropic Messages HTTP call using stdlib."""
+    """Execute one OpenAI-compatible, Responses, Anthropic Messages, or Gemini Native HTTP call."""
     protocol = probe_protocol(protocol, endpoint)
-    url = _validate_http_url(endpoint, protocol=protocol)
+    url = _validate_http_url(endpoint, protocol=protocol, model=model if protocol == 'gemini' else '')
     headers = {'Content-Type': 'application/json', 'User-Agent': 'AgentBench-Probe/1.0'}
     if _is_opencode_url(url):
         headers['x-opencode-session'] = str(session_id or _new_opencode_session_id())
 
-    if protocol == 'anthropic':
+    wire_format = f'{protocol}:text'
+    encoded_parts: list[dict[str, Any]] | None = None
+    if content_parts:
+        encoded_parts, wire_format = _encode_content_parts(protocol, content_parts, wire_variant=wire_variant)
+
+    if protocol == 'gemini':
+        if api_key:
+            headers['x-goog-api-key'] = api_key
+        contents: list[dict[str, Any]] = []
+        if messages:
+            for m in messages:
+                role = str(m.get('role') or 'user').lower()
+                if role == 'system':
+                    if not system:
+                        system = str(m.get('content') or '')
+                    continue
+                g_role = 'model' if role in ('assistant', 'model') else 'user'
+                c_val = m.get('content')
+                if isinstance(c_val, list):
+                    p_list, wf = _encode_content_parts('gemini', c_val, wire_variant=wire_variant)
+                    wire_format = wf
+                    contents.append({'role': g_role, 'parts': p_list})
+                else:
+                    contents.append({'role': g_role, 'parts': [{'text': str(c_val or '')}]})
+        else:
+            parts_payload = encoded_parts if encoded_parts is not None else [{'text': prompt}]
+            contents.append({'role': 'user', 'parts': parts_payload})
+        gen_cfg: dict[str, Any] = {'maxOutputTokens': max(16, int(max_tokens))}
+        if temperature is not None:
+            gen_cfg['temperature'] = temperature
+        if reasoning_effort:
+            lvl_map = {'low': 'LOW', 'medium': 'MEDIUM', 'high': 'HIGH', 'max': 'HIGH'}
+            gen_cfg['thinkingConfig'] = {'thinkingLevel': lvl_map.get(str(reasoning_effort).lower(), 'MEDIUM')}
+        body: dict[str, Any] = {'contents': contents, 'generationConfig': gen_cfg}
+        if system:
+            body['systemInstruction'] = {'parts': [{'text': system}]}
+        if tools:
+            body['tools'] = [{
+                'functionDeclarations': [
+                    {'name': t['name'], 'description': t.get('description', ''), 'parameters': t.get('parameters', {})}
+                    for t in tools
+                ]
+            }]
+        if extra_tools:
+            body.setdefault('tools', []).extend(extra_tools)
+    elif protocol == 'anthropic':
         if api_key:
             headers['x-api-key'] = api_key
         headers['anthropic-version'] = '2023-06-01'
-        body: dict[str, Any] = {
+        if messages:
+            a_msgs: list[dict[str, Any]] = []
+            for m in messages:
+                role = str(m.get('role') or 'user').lower()
+                if role == 'system':
+                    if not system:
+                        system = str(m.get('content') or '')
+                    continue
+                c_val = m.get('content')
+                if isinstance(c_val, list):
+                    p_list, wf = _encode_content_parts('anthropic', c_val, wire_variant=wire_variant)
+                    wire_format = wf
+                    a_msgs.append({'role': role, 'content': p_list})
+                else:
+                    a_msgs.append({'role': role, 'content': str(c_val or '')})
+        else:
+            user_content: Any = encoded_parts if encoded_parts is not None else prompt
+            a_msgs = [{'role': 'user', 'content': user_content}]
+        body = {
             'model': model,
             'max_tokens': max_tokens,
-            'messages': [{'role': 'user', 'content': prompt}],
+            'messages': a_msgs,
         }
         if temperature is not None:
             body['temperature'] = temperature
@@ -576,17 +934,31 @@ def _http_call(
     else:
         if api_key:
             headers['Authorization'] = f'Bearer {api_key}'
-        msgs: list[dict[str, str]] = []
-        if system:
-            msgs.append({'role': 'system', 'content': system})
-        msgs.append({'role': 'user', 'content': prompt})
+        msgs: list[dict[str, Any]] = []
+        if messages:
+            if system and not any(str(m.get('role') or '').lower() == 'system' for m in messages):
+                msgs.append({'role': 'system', 'content': system})
+            for m in messages:
+                role = str(m.get('role') or 'user').lower()
+                c_val = m.get('content')
+                if isinstance(c_val, list):
+                    p_list, wf = _encode_content_parts(protocol, c_val, wire_variant=wire_variant)
+                    wire_format = wf
+                    msgs.append({'role': role, 'content': p_list})
+                else:
+                    msgs.append({'role': role, 'content': str(c_val or '')})
+        else:
+            if system:
+                msgs.append({'role': 'system', 'content': system})
+            user_content = encoded_parts if encoded_parts is not None else prompt
+            msgs.append({'role': 'user', 'content': user_content})
         body = {
             'model': model,
             'messages': msgs,
             'max_tokens': max_tokens,
         }
         if protocol == 'responses':
-            body = dict(model=model, input=msgs, store=False, max_output_tokens=max(16,max_tokens))
+            body = dict(model=model, input=msgs, store=False, max_output_tokens=max(16, max_tokens))
             if reasoning_effort:
                 body['reasoning'] = {'effort': reasoning_effort}
             elif temperature is not None:
@@ -596,15 +968,20 @@ def _http_call(
         elif temperature is not None:
             body['temperature'] = temperature
 
-    if tools:
-        if protocol == "anthropic":
-            body["tools"] = [dict(name=t["name"],description=t["description"],input_schema=t["parameters"]) for t in tools]
-        elif protocol == "responses":
-            body["tools"] = [dict(type="function", **t) for t in tools]
+    if tools and protocol != 'gemini':
+        if protocol == 'anthropic':
+            body['tools'] = [dict(name=t['name'], description=t['description'], input_schema=t['parameters']) for t in tools]
+        elif protocol == 'responses':
+            body['tools'] = [dict(type='function', **t) for t in tools]
         else:
-            body["tools"] = [dict(type="function",function=t) for t in tools]
+            body['tools'] = [dict(type='function', function=t) for t in tools]
+    if extra_tools and protocol != 'gemini':
+        body.setdefault('tools', []).extend(extra_tools)
+        if any(isinstance(t, dict) and t.get('type') == 'video_read' for t in extra_tools):
+            wire_format = wire_format + '+video_read'
+
     data = json.dumps(body, ensure_ascii=False).encode('utf-8')
-    raw = '' 
+    raw = ''
     elapsed_ms = 0.0
     resp_headers: dict[str, str] = {}
     max_attempts = 1 if single_attempt else 3
@@ -618,11 +995,13 @@ def _http_call(
         req = _provider_request(url, headers, data=data, method='POST')
         t0 = time.perf_counter()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
                 raw = _response_bytes(resp, deadline)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 break
+        except TLS.TlsCertificateError as exc:
+            raise ProbeTlsError(_redact(str(exc), api_key)) from None
         except urllib.error.HTTPError as exc:
             err_body = ''
             try:
@@ -630,7 +1009,7 @@ def _http_call(
             except Exception:
                 pass
             # Auto-adapt once for OpenAI reasoning models rejecting `max_tokens` or `temperature`
-            if exc.code == 400 and protocol != 'anthropic' and not compat_adapted and attempt < max_attempts - 1:
+            if exc.code == 400 and protocol not in ('anthropic', 'gemini') and not compat_adapted and attempt < max_attempts - 1:
                 low_err = err_body.lower()
                 mutated = False
                 if 'max_completion_tokens' in low_err and 'max_tokens' in body:
@@ -649,8 +1028,10 @@ def _http_call(
             if replay_transient and exc.code in (429, 502, 503, 504) and attempt < max_attempts - 1:
                 time.sleep(0.6 * (attempt + 1))
                 continue
-            raise RuntimeError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}') from None
+            raise ProbeHttpError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}', status_code=exc.code) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            if TLS.is_tls_cert_error(exc):
+                raise ProbeTlsError(_redact(TLS.format_tls_error(exc), api_key)) from None
             if (deadline is not None and time.monotonic() >= deadline) or isinstance(getattr(exc, 'reason', exc), TimeoutError):
                 raise TimeoutError('探针请求超时') from None
             if replay_transient and attempt < max_attempts - 1:
@@ -658,30 +1039,79 @@ def _http_call(
                 continue
             raise ProbeTransportError('网络连接中断') from None
 
+    ctype = str(resp_headers.get('content-type') or '').lower()
+    stripped_raw = str(raw or '').lstrip()
+    if 'text/html' in ctype or stripped_raw.lower().startswith(('<!doctype', '<html')):
+        raise ProbeProtocolError('端点返回 HTML 页面而非 API JSON 响应') from None
+    if 'text/event-stream' in ctype or stripped_raw.startswith('data:'):
+        raise ProbeProtocolError('端点返回不完整的流式响应，未能解析有效结果') from None
     try:
         parsed = json.loads(raw)
     except ValueError:
-        raise RuntimeError('端点返回非 JSON 载荷') from None
+        raise ProbeProtocolError('端点返回非 JSON 载荷') from None
 
     if not isinstance(parsed, dict) or parsed.get('error'):
-        raise RuntimeError('服务端未返回有效推理结果')
-    usage = parsed.get('usage') or {}
+        err_val = parsed.get('error') if isinstance(parsed, dict) else None
+        if isinstance(err_val, dict):
+            err_msg = str(err_val.get('message') or err_val.get('code') or '').strip()
+        else:
+            err_msg = str(err_val or '').strip()
+        if err_msg:
+            raise ProbeProtocolError(f'服务端返回错误对象：{_redact(err_msg, api_key)}')
+        raise ProbeProtocolError('服务端未返回有效推理结果')
+
+    usage = (parsed.get('usageMetadata') if protocol == 'gemini' else parsed.get('usage')) or {}
     if not isinstance(usage, dict):
         usage = {}
     prompt_tokens, cache_read, cache_write = _meter_usage(usage, protocol)
-    limit_field = next(k for k in ('max_output_tokens','max_completion_tokens','max_tokens') if k in body)
-    reported_output = _token_count(usage.get('output_tokens') if protocol != 'openai'
-                                   else usage.get('completion_tokens', usage.get('output_tokens')))
+    modality_tokens = _modality_tokens(usage, protocol)
+    if protocol == 'gemini':
+        limit_field = 'maxOutputTokens'
+        output_limit = body['generationConfig']['maxOutputTokens']
+        reported_output = _token_count(usage.get('candidatesTokenCount'))
+    else:
+        limit_field = next(k for k in ('max_output_tokens', 'max_completion_tokens', 'max_tokens') if k in body)
+        output_limit = body[limit_field]
+        reported_output = _token_count(usage.get('output_tokens') if protocol != 'openai'
+                                       else usage.get('completion_tokens', usage.get('output_tokens')))
+
     truncated = False
-    if protocol == 'responses':
+    blocks: list[dict[str, Any]] = []
+    msg: dict[str, Any] = {}
+    gemini_parts: list[dict[str, Any]] = []
+    server_tool_calls: list[dict[str, Any]] = []
+    thinking_meta: dict[str, Any] | None = None
+    response_model = str(parsed.get('modelVersion') or parsed.get('model') or '')
+
+    if protocol == 'gemini':
+        cands = _parts(parsed.get('candidates'))
+        if not cands:
+            raise ProbeInvalidResponseError('HTTP 200 但 Gemini candidates 为空，未返回有效响应')
+        cand0 = cands[0]
+        truncated = str(cand0.get('finishReason') or '').upper() == 'MAX_TOKENS'
+        content_obj = cand0.get('content') if isinstance(cand0.get('content'), dict) else {}
+        gemini_parts = _parts(content_obj.get('parts'))
+        text_parts = [str(p.get('text') or '') for p in gemini_parts if not p.get('thought') and isinstance(p.get('text'), str)]
+        thought_parts = [str(p.get('text') or '') for p in gemini_parts if p.get('thought') and isinstance(p.get('text'), str)]
+        text = '\n'.join(text_parts).strip()
+        reasoning_text = '\n'.join(thought_parts).strip()
+        reasoning_tokens = _token_count(usage.get('thoughtsTokenCount'))
+        completion_tokens = reported_output or 0
+    elif protocol == 'responses':
         status = parsed.get('status')
         if status not in (None, 'completed', 'incomplete'):
-            raise RuntimeError('Responses 未完成，不能判卷')
+            raise ProbeProtocolError('Responses 未完成，不能判卷')
         truncated = status == 'incomplete'
+        out_items = _parts(parsed.get('output'))
+        # Track server-executed built-in tool calls (e.g. video_read_call / video_read)
+        for item in out_items:
+            itype = str(item.get('type') or '')
+            if itype in ('video_read_call', 'video_read') or (itype.endswith('_call') and itype != 'function_call'):
+                server_tool_calls.append({'type': itype, 'status': str(item.get('status') or '')})
         # Parse only assistant output_text. Never grade tool calls or summaries.
-        parts = [part['text'] for item in _parts(parsed.get('output'))
-                 if isinstance(item, dict) and item.get('type') == 'message' and item.get('role','assistant') == 'assistant'
-                 for part in _parts(item.get('content')) if isinstance(part,dict)
+        parts = [part['text'] for item in out_items
+                 if isinstance(item, dict) and item.get('type') == 'message' and item.get('role', 'assistant') == 'assistant'
+                 for part in _parts(item.get('content')) if isinstance(part, dict)
                  and part.get('type') == 'output_text' and isinstance(part.get('text'), str)]
         text = '\n'.join(parts).strip()
         if not parsed.get('output') and isinstance(parsed.get('output_text'), str):
@@ -694,66 +1124,110 @@ def _http_call(
         truncated = parsed.get('stop_reason') == 'max_tokens'
         blocks = _parts(parsed.get('content'))
         text_parts = [str(b.get('text') or '') for b in blocks if isinstance(b, dict) and b.get('type') == 'text']
-        thinking_parts = [
-            str(b.get('thinking') or b.get('text') or '')
-            for b in blocks if isinstance(b, dict) and b.get('type') in ('thinking', 'reasoning')
-        ]
+        thinking_blocks_raw = [b for b in blocks if isinstance(b, dict) and b.get('type') in ('thinking', 'reasoning')]
+        if thinking_blocks_raw:
+            thinking_meta = {
+                'count': len(thinking_blocks_raw),
+                'hasSignature': any(bool(b.get('signature')) for b in thinking_blocks_raw),
+            }
+        thinking_parts = [str(b.get('thinking') or b.get('text') or '') for b in thinking_blocks_raw]
         text = '\n'.join(text_parts).strip()
+        if not text and 'content' not in parsed and isinstance(parsed.get('output'), list):
+            parts = [part['text'] for item in _parts(parsed.get('output'))
+                     if isinstance(item, dict) and item.get('type') == 'message' and item.get('role', 'assistant') == 'assistant'
+                     for part in _parts(item.get('content')) if isinstance(part, dict)
+                     and part.get('type') == 'output_text' and isinstance(part.get('text'), str)]
+            text = '\n'.join(parts).strip()
         reasoning_text = '\n'.join(thinking_parts).strip()
         completion_tokens = reported_output or 0
         reasoning_tokens = _token_count(usage.get('thinking_tokens'))
     else:
-        choices = _parts(parsed.get('choices'))
-        truncated = bool(choices and isinstance(choices[0],dict) and choices[0].get('finish_reason') == 'length')
-        msg = (choices[0].get('message') or {}) if choices and isinstance(choices[0], dict) else {}
-        if not isinstance(msg,dict):
-            raise RuntimeError('消息结构异常')
-        raw_content = msg.get('content')
-        if raw_content is not None and not isinstance(raw_content,(str,list)):
-            raise RuntimeError('回答内容结构异常')
-        if isinstance(raw_content, list):
-            text = '\n'.join(
-                str(part.get('text') or '')
-                for part in raw_content
-                if isinstance(part, dict) and part.get('type') in (None, 'text', 'output_text')
-            ).strip()
+        if 'choices' not in parsed and isinstance(parsed.get('output'), list):
+            parts = [part['text'] for item in _parts(parsed.get('output'))
+                     if isinstance(item, dict) and item.get('type') == 'message' and item.get('role', 'assistant') == 'assistant'
+                     for part in _parts(item.get('content')) if isinstance(part, dict)
+                     and part.get('type') == 'output_text' and isinstance(part.get('text'), str)]
+            text = '\n'.join(parts).strip()
+            reasoning_text = ''
+            completion_tokens = reported_output or 0
+            ct_details = usage.get('completion_tokens_details')
+            reasoning_tokens = _token_count(ct_details.get('reasoning_tokens')) if isinstance(ct_details, dict) else None
         else:
-            text = str(raw_content or '').strip()
-        reasoning_text = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
-        completion_tokens = reported_output or 0
-        ct_details = usage.get('completion_tokens_details')
-        reasoning_tokens = _token_count(ct_details.get('reasoning_tokens')) if isinstance(ct_details,dict) else None
+            if 'choices' not in parsed or not isinstance(parsed.get('choices'), list):
+                raise ProbeProtocolError('响应缺少 choices 列表')
+            choices = _parts(parsed.get('choices'))
+            if not choices:
+                raise ProbeInvalidResponseError('HTTP 200 但 choices 为空，未返回有效响应')
+            truncated = bool(isinstance(choices[0], dict) and choices[0].get('finish_reason') == 'length')
+            raw_msg = choices[0].get('message') if isinstance(choices[0], dict) else None
+            if not isinstance(raw_msg, dict):
+                raise ProbeProtocolError('消息结构异常')
+            msg = raw_msg
+            raw_content = msg.get('content')
+            if raw_content is not None and not isinstance(raw_content, (str, list)):
+                raise ProbeProtocolError('回答内容结构异常')
+            if isinstance(raw_content, list):
+                text = '\n'.join(
+                    str(part.get('text') or '')
+                    for part in raw_content
+                    if isinstance(part, dict) and part.get('type') in (None, 'text', 'output_text')
+                ).strip()
+            else:
+                text = str(raw_content or '').strip()
+            reasoning_text = str(msg.get('reasoning_content') or msg.get('reasoning') or '').strip()
+            completion_tokens = reported_output or 0
+            ct_details = usage.get('completion_tokens_details')
+            reasoning_tokens = _token_count(ct_details.get('reasoning_tokens')) if isinstance(ct_details, dict) else None
 
+    # Parse function/tool calls (also when capture_unrequested_tools=True for C4 protocol-level proof!)
     calls = []
-    if tools:
-        if protocol == 'responses':
-            candidates = (x for x in _parts(parsed.get('output')) if isinstance(x,dict) and x.get('type')=='function_call')
+    if tools or capture_unrequested_tools:
+        if protocol == 'gemini':
+            candidates = (p.get('functionCall') for p in gemini_parts if isinstance(p, dict) and isinstance(p.get('functionCall'), dict))
+        elif protocol == 'responses':
+            candidates = (x for x in _parts(parsed.get('output')) if isinstance(x, dict) and x.get('type') == 'function_call')
         elif protocol == 'anthropic':
-            candidates = (x for x in blocks if isinstance(x,dict) and x.get('type')=='tool_use')
+            candidates = (x for x in blocks if isinstance(x, dict) and x.get('type') == 'tool_use')
         else:
-            candidates = (x.get('function') if isinstance(x,dict) else None for x in _parts(msg.get('tool_calls')))
+            candidates = (x.get('function') if isinstance(x, dict) else None for x in _parts(msg.get('tool_calls')))
         for call in candidates:
-            call = call if isinstance(call,dict) else {}
-            args = call.get('input' if protocol == 'anthropic' else 'arguments')
-            if isinstance(args,str):
+            call = call if isinstance(call, dict) else {}
+            if not call.get('name'):
+                continue
+            args = call.get('args' if protocol == 'gemini' else ('input' if protocol == 'anthropic' else 'arguments'))
+            if isinstance(args, str):
                 try:
                     args = json.loads(args)
                 except ValueError:
                     args = None
-            calls.append(dict(name=call.get("name"), args=args))
+            calls.append(dict(name=call.get('name'), args=args))
+
+    has_valid_tool_call = bool((tools or capture_unrequested_tools) and any(isinstance(c, dict) and c.get('name') for c in calls))
+    if not text and not has_valid_tool_call and not truncated:
+        raise ProbeInvalidResponseError('HTTP 200 但返回内容为空或仅包含空白字符')
     return {
-        **({'toolCalls':calls} if tools else {}),
+        **({'toolCalls': calls} if tools else {}),
+        **({'unrequestedToolCalls': calls} if (capture_unrequested_tools and not tools and calls) else {}),
+        **({'serverToolCalls': server_tool_calls} if server_tool_calls else {}),
+        **({'thinkingBlocks': thinking_meta} if thinking_meta else {}),
+        **({'modalityTokens': modality_tokens} if modality_tokens else {}),
+        'wireFormat': wire_format,
         'text': text,
         'reasoningText': reasoning_text,
-        'responseModel': str(parsed.get('model') or ''),
+        'responseModel': response_model,
         'systemFingerprint': str(parsed.get('system_fingerprint') or ''),
         'promptTokens': prompt_tokens or 0,
         'promptTokensEstimated': not prompt_tokens,
         'cacheWriteTokens': cache_write,
-        'effortSent': bool(body.get('reasoning_effort') or body.get('reasoning') or (protocol == 'anthropic' and reasoning_effort)),
+        'effortSent': bool(
+            body.get('reasoning_effort')
+            or body.get('reasoning')
+            or (protocol == 'anthropic' and reasoning_effort)
+            or (protocol == 'gemini' and reasoning_effort)
+        ),
         'truncated': truncated,
         'limitField': limit_field,
-        'outputLimit': body[limit_field],
+        'outputLimit': output_limit,
         'reportedOutput': reported_output,
         'attempts': attempt + 1,
         'completionTokens': completion_tokens,
@@ -776,22 +1250,55 @@ def _resolve_cli_exe(cli_agent: str) -> str | None:
         'pi': ('pi', 'pi.cmd', 'pi.exe'),
         'codebuddy': ('codebuddy', 'codebuddy.cmd', 'codebuddy.exe'),
     }.get(cli_agent, ())
+    try:
+        import bench_core as _BC
+        import agent_registry as _AR
+        inst = _AR.get_installation(cli_agent) if hasattr(_AR, 'get_installation') else None
+        inv = _BC.resolve_agent_invocation(cli_agent, 'cli', purpose='probe', require_current_validation=True)
+        # Authoritative non-fallback boundary: if config is unreadable OR manual lock is active
+        # OR discovery is initialized OR sources are disabled, NEVER fall back to legacy PATH / shutil.which!
+        if (
+            inv.failure_code.startswith('CONFIG_')
+            or inv.manual_override
+            or inst is not None
+            or inv.failure_code == 'DISCOVERY_SOURCE_DISABLED'
+        ):
+            if inv.failure_code or not inv.target:
+                return None
+            return str(inv.target)
+        if inv.target and not inv.failure_code:
+            return str(inv.target)
+    except Exception:
+        pass
+    try:
+        import agent_registry as _AR
+        spec = _AR.get_spec(cli_agent)
+        extra_cmds = list(candidates)
+        extra_paths = []
+        proc_names = []
+        if spec is not None:
+            if spec.cli_exe and spec.cli_exe.is_file():
+                extra_paths.append(spec.cli_exe)
+            for name in spec.commands:
+                if name not in extra_cmds:
+                    extra_cmds.append(name)
+            proc_names.extend(spec.process_names)
+        resolved, src = _AR.resolve_cli_executable(
+            cli_agent,
+            extra_cmds or (cli_agent,),
+            candidates=extra_paths,
+            process_names=proc_names,
+        )
+        if src == 'manual_invalid':
+            return None
+        if resolved is not None:
+            return str(resolved)
+    except Exception:
+        pass
     for name in candidates:
         found = shutil.which(name)
         if found:
             return found
-    try:
-        import agent_registry as _AR
-        spec = _AR.get_spec(cli_agent)
-        if spec is not None:
-            if spec.cli_exe and spec.cli_exe.is_file():
-                return str(spec.cli_exe)
-            for name in spec.commands:
-                found = shutil.which(name)
-                if found:
-                    return found
-    except Exception:
-        pass
     return None
 
 
@@ -814,6 +1321,19 @@ def _cli_call(
     if not exe:
         raise RuntimeError(f'本机未找到 {cli_agent} 可执行文件（已检查 PATH）')
 
+    argv_prefix: list[str] = [exe]
+    try:
+        import bench_core as _BC
+        inv = _BC.resolve_agent_invocation(cli_agent, 'cli', purpose='probe', require_current_validation=True)
+        if inv.argv_prefix and not inv.failure_code:
+            argv_prefix = list(inv.argv_prefix)
+        elif exe:
+            _e, _pref, _rt, _ok = _BC._build_cli_argv_prefix(Path(exe))
+            if _ok and _pref:
+                argv_prefix = list(_pref)
+    except Exception:
+        pass
+
     spec = None
     try:
         import agent_registry as _AR
@@ -824,12 +1344,12 @@ def _cli_call(
     use_stdin = False
     extra_env: dict[str, str] = {}
     if cli_agent == 'claude':
-        cmd = [exe, '-p', prompt, '--output-format', 'json']
+        cmd = [*argv_prefix, '-p', prompt, '--output-format', 'json']
         if model:
             cmd.extend(['--model', model])
     elif cli_agent == 'codex':
         cmd = [
-            exe, 'exec', '--json', '--ephemeral', '--ignore-user-config',
+            *argv_prefix, 'exec', '--json', '--ephemeral', '--ignore-user-config',
             '--ignore-rules', '--skip-git-repo-check', '-s', 'read-only',
         ]
         if model:
@@ -837,17 +1357,22 @@ def _cli_call(
         if reasoning_effort:
             cmd.extend(['-c', f'model_reasoning_effort="{reasoning_effort}"'])
         cmd.append(prompt)
+    elif cli_agent == 'opencode':
+        cmd = [*argv_prefix, 'run', '--format', 'json']
+        if model:
+            cmd.extend(['--model', model])
+        cmd.append(prompt)
     elif cli_agent == 'dsh':
-        cmd = [exe, '--profile', 'headless', '--json', '--approval-policy', 'never', prompt]
+        cmd = [*argv_prefix, '--profile', 'headless', '--json', '--approval-policy', 'never', prompt]
     elif cli_agent == 'ollama':
         if not model:
             raise ValueError('Ollama CLI 探针需要指定本地模型名（例如 qwen2.5:7b）')
-        cmd = [exe, 'run', model, prompt]
+        cmd = [*argv_prefix, 'run', model, prompt]
     elif spec is not None and (spec.run_args or spec.stdin_prompt):
         use_stdin = bool(spec.stdin_prompt)
         extra_env = dict(spec.extra_env)
         template = list(spec.run_args) if spec.run_args else ([] if use_stdin else ['-p', '{prompt}'])
-        cmd = [exe]
+        cmd = list(argv_prefix)
         for tok in template:
             cmd.append(tok.replace('{prompt}', prompt).replace('{session}', uuid.uuid4().hex[:12]))
         if spec.no_tools_args:
@@ -855,7 +1380,7 @@ def _cli_call(
         if model and not any(flag in cmd for flag in ('-m', '--model')) and spec.key not in ('dsh-tui',):
             cmd.extend(['--model', model])
     else:
-        cmd = [exe, '-p', prompt]
+        cmd = [*argv_prefix, '-p', prompt]
         if model:
             cmd.extend(['--model', model])
 
@@ -923,8 +1448,35 @@ def _cli_call(
             item = obj.get('item')
             if isinstance(item, dict) and isinstance(item.get('text'), str):
                 collected_text.append(item['text'])
+            # OpenCode `run --format json` events: {"type":"text","part":{"type":"text","text":"..."}},
+            # {"type":"step_finish","part":{"tokens":{"input":...,"output":...,"reasoning":...,"cache":{"read":...}}}}
+            part = obj.get('part')
+            if isinstance(part, dict):
+                if part.get('type') == 'text' and isinstance(part.get('text'), str) and part['text'].strip():
+                    collected_text.append(part['text'])
+                if isinstance(part.get('model'), dict) and part['model'].get('id'):
+                    response_model = str(part['model']['id'])
+                p_toks = part.get('tokens')
+                if isinstance(p_toks, dict) and p_toks:
+                    p_cache = p_toks.get('cache') if isinstance(p_toks.get('cache'), dict) else {}
+                    p_cr = _token_count(p_cache.get('read'))
+                    p_cw = _token_count(p_cache.get('write')) or 0
+                    p_in = (_token_count(p_toks.get('input')) or 0) + (p_cr or 0) + p_cw
+                    p_out = (_token_count(p_toks.get('output')) or 0) + (_token_count(p_toks.get('reasoning')) or 0)
+                    if p_in > 0:
+                        prompt_tokens = p_in
+                    if p_out > 0:
+                        completion_tokens = p_out
+                    if p_cr is not None:
+                        cache_read = p_cr
+                    p_reas = _token_count(p_toks.get('reasoning'))
+                    if p_reas is not None:
+                        reasoning_tokens = p_reas
             if obj.get('model'):
-                response_model = str(obj['model'])
+                if isinstance(obj['model'], dict) and obj['model'].get('id'):
+                    response_model = str(obj['model']['id'])
+                elif isinstance(obj['model'], str):
+                    response_model = obj['model']
             usage = obj.get('usage') or {}
             if isinstance(usage, dict) and usage:
                 prompt_tokens = int(usage.get('input_tokens') or usage.get('prompt_tokens') or prompt_tokens)
@@ -1220,24 +1772,37 @@ def run_probe_suite(
                 stage += ' · 预算耗尽，未发送'
             else:
                 res = dispatch(prompt, **kwargs)
-        except ProbeTransportError:
-            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='network')
+        except ProbeTlsError as exc:
+            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='tls', errorDetail=str(exc))
+            stage += ' · TLS 证书校验失败'
+        except ProbeTransportError as exc:
+            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='network', errorDetail=str(exc))
             stage += ' · 网络中断'
         except TimeoutError as exc:
             if not deadline and mode != 'http':
                 raise RuntimeError(str(exc) or '探针超时') from None
-            res = dict(text='', promptTokens=0, promptTokensEstimated=True, timedOut=True, failure='timeout')
+            res = dict(text='', promptTokens=0, promptTokensEstimated=True, timedOut=True, failure='timeout', errorDetail=str(exc))
             stage += ' · 超时或预算耗尽'
+        except ProbeInvalidResponseError as exc:
+            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='invalid_response', errorDetail=str(exc))
+            stage += ' · 无效响应'
+        except ProbeProtocolError as exc:
+            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='protocol', errorDetail=str(exc))
+            stage += ' · 协议响应异常'
+        except ProbeHttpError as exc:
+            prefix = f'HTTP {exc.status_code}' if exc.status_code else 'HTTP 错误'
+            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='http', httpStatus=exc.status_code, errorDetail=str(exc))
+            stage += ' · ' + prefix
         except RuntimeError as exc:
             if mode != 'http' or (cancel_event and cancel_event.is_set()):
                 raise
             prefix = re.match(r'HTTP [0-9]{3}', str(exc))
             stage += ' · ' + (prefix[0] if prefix else '接口响应异常')
-            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='http')
+            res = dict(text='', promptTokens=0, promptTokensEstimated=True, failure='http' if prefix else 'protocol', errorDetail=str(exc))
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError('用户已取消本次探测')
         if use_sim and mode == 'http':
-            res['limitField'] = {'responses':'max_output_tokens','openai':'max_tokens','anthropic':'max_tokens'}[protocol]
+            res['limitField'] = {'responses':'max_output_tokens','openai':'max_tokens','anthropic':'max_tokens','gemini':'maxOutputTokens'}[protocol]
             res['outputLimit'] = kwargs.get('max_tokens',64)
             res['reportedOutput'] = res.get('completionTokens')
             if simulate_scenario == 'budget_over' and kwargs.get('reasoning_effort') == 'high':
@@ -1259,6 +1824,8 @@ def run_probe_suite(
     t_start = time.perf_counter()
     deadline = time.monotonic() + 120 if suite == 'quick' else None
     timeouts = 0
+    valid_response_steps = 0
+    executed_steps = 0
     failures, checks = [], []
     probes_out: list[dict[str, Any]] = []
     latencies: list[float] = []
@@ -1268,10 +1835,21 @@ def run_probe_suite(
     safety_flags: list[str] = []
 
     def track(res: dict[str, Any]) -> None:
-        nonlocal timeouts
+        nonlocal timeouts, valid_response_steps, executed_steps
+        if res.get('skipped'):
+            return
         timeouts += int(bool(res.get('timedOut')))
+        if res.get('failure') != 'deadline':
+            executed_steps += 1
         if res.get('failure'):
-            failures.append(dict(stage=res['probeStage'], reason=res['failure']))
+            entry = dict(stage=res['probeStage'], reason=res['failure'])
+            if res.get('httpStatus') is not None:
+                entry['httpStatus'] = res['httpStatus']
+            if res.get('errorDetail'):
+                entry['detail'] = str(res['errorDetail'])[:200]
+            failures.append(entry)
+        else:
+            valid_response_steps += 1
         if res.get('outputLimit') is not None:
             checks.append(dict(stage=res['probeStage'], field=res['limitField'],
                                limit=res['outputLimit'], reported=res.get('reportedOutput'),
@@ -1446,8 +2024,27 @@ def run_probe_suite(
 
     # Legacy numeric field is now an alias of the capability score only, never an average.
     overall_score = cap_score
-    if failures:
+    failure_breakdown = Counter(f['reason'] for f in failures)
+    cap_passed = sum(1 for v in item_results.values() if v is True)
+    cap_failed = sum(1 for v in item_results.values() if v is False)
+    cap_inconclusive = sum(1 for v in item_results.values() if v is None)
+    if cap_failed:
+        failure_breakdown['capability_failed'] = cap_failed
+    if cap_inconclusive and not failures:
+        failure_breakdown['inconclusive'] = cap_inconclusive
+    non_deadline_failures = sum(1 for f in failures if f['reason'] != 'deadline')
+    passed_steps = max(0, valid_response_steps - cap_failed)
+    failed_steps = non_deadline_failures + cap_failed
+    unexecuted_steps = max(0, total_steps - executed_steps)
+
+    if any(f['reason'] == 'tls' for f in failures):
+        authenticity, verdict_label = 'watch', 'TLS 证书校验失败，未完成检测'
+    elif any(f['reason'] in ('invalid_response', 'protocol') for f in failures):
+        authenticity, verdict_label = 'watch', '接口返回无效或异常响应，无法判定'
+    elif failures:
         authenticity, verdict_label = 'watch', '采样不完整，未完成项不计错'
+    elif valid_response_steps == 0:
+        authenticity, verdict_label = 'watch', '未获得有效模型响应'
     elif unique_resp_models and not model_consistent:
         authenticity, verdict_label = 'mismatch', '响应标识不同，需核对别名'
     elif baseline_diff and baseline_diff['tokenizerMatched'] is False:
@@ -1474,8 +2071,22 @@ def run_probe_suite(
         'durationSeconds': duration_s,
         'timeoutCount': timeouts,
         'transportFailures': failures,
+        'failureBreakdown': dict(failure_breakdown),
         'budgetAudit': budget,
         'completedSteps': completed_steps,
+        'executedSteps': executed_steps,
+        'validResponseSteps': valid_response_steps,
+        'passedSteps': passed_steps,
+        'failedSteps': failed_steps,
+        'unexecutedSteps': unexecuted_steps,
+        'stepSummary': {
+            'total': total_steps,
+            'executed': executed_steps,
+            'validResponses': valid_response_steps,
+            'passed': passed_steps,
+            'failed': failed_steps,
+            'unexecuted': unexecuted_steps,
+        },
         'notStarted': total_steps - completed_steps + sum(f['reason'] == 'deadline' for f in failures),
         'totalSteps': total_steps,
         'simulated': use_sim,

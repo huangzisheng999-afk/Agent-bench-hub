@@ -1,11 +1,11 @@
-"""Pure-Python Stdlib Port of Ikaleio/dubias `shared-detector-v2` (2026-12-14, 83 Flagship Models).
+"""Pure-Python Stdlib Port of Ikaleio/dubias `shared-detector-v2` (2026-12-22, 89 Flagship Models).
 
 Covers the latest Dec-2026 checkpoints including:
 - DeepSeek V4.1 Flash 1214 (`deepseek-v4.1-flash-1214` / `ds1214`), 1017, V4 Flash/Pro, V3.2
 - GPT-6.3 Astra (`gpt-6.3-astra`), GPT-6.2 Astra/Sol, GPT-6.1 Terra, GPT-6 Luna/Sol/Astra, GPT-5.x
-- Gemini 4 Neon / Hydrogen / Carbon / Argon, Gemini 3.5–3.8
-- Claude Opus/Sonnet/Haiku 5.5, Opus/Sonnet 5, Fable 5.2, Opus 4.8/4.7/4.6
-- Qwen 4 Max / 35B-A3B, GLM-5.4, MiniMax M4, Step 5, Kimi K3.1 Pro, Hy4, Muse Ember 1.1, SWE-2.1
+- Gemini 4 Neon / Hydrogen / Carbon / Argon, Gemini Helium (`gemini-helium`), Gemini 3.5–3.8
+- Claude Opus/Sonnet 5.6, Opus/Sonnet/Haiku 5.5, Opus/Sonnet 5, Fable 5.2, Opus 4.8/4.7/4.6
+- Qwen 4 Max / 35B-A3B, GLM-5.4, MiniMax M4, Step 5, Kimi K3.2 Flash / K3.1 Pro, Mistral 5 Flash/Nano, Hy4, Muse Ember 1.1, SWE-2.1
 
 Requires ONLY 3 independent integer-choice challenges (`[1..355]`) for calibrated closed-set
 probability (and supports 1–2 answers in partial ranking mode).
@@ -56,7 +56,7 @@ def out_of_range_exceeded(out_count: int, raw_total: int) -> bool:
         return True
     return raw_total > 0 and (out_count / raw_total) > MAX_OUT_OF_RANGE_SHARE
 
-# Family metadata for all 83 identities inside shared_detector.bin
+# Family metadata for all 89 identities inside shared_detector.bin
 _FAMILY_RULES: tuple[tuple[str, str, str], ...] = (
     ('deepseek', 'deepseek', 'DeepSeek'),
     ('gpt-', 'openai', 'OpenAI'),
@@ -65,6 +65,7 @@ _FAMILY_RULES: tuple[tuple[str, str, str], ...] = (
     ('qwen', 'qwen', 'Alibaba Qwen'),
     ('glm', 'zhipu', 'Zhipu AI (Z.ai)'),
     ('kimi', 'moonshot', 'Moonshot AI'),
+    ('mistral', 'mistral', 'Mistral AI'),
     ('minimax', 'minimax', 'MiniMax'),
     ('grok', 'xai', 'xAI'),
     ('seed', 'bytedance', 'ByteDance Seed'),
@@ -88,10 +89,16 @@ _DISPLAY_OVERRIDES: dict[str, str] = {
     'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
     'gemini-4-carbon': 'Gemini 4 Carbon',
     'gemini-4-argon': 'Gemini 4 Argon',
+    'gemini-helium': 'Gemini Helium',
+    'claude-opus-5.6': 'Claude Opus 5.6',
+    'claude-sonnet-5.6': 'Claude Sonnet 5.6',
     'claude-opus-5.5': 'Claude Opus 5.5',
     'claude-opus-5': 'Claude Opus 5',
     'claude-sonnet-5.5': 'Claude Sonnet 5.5',
     'claude-sonnet-5': 'Claude Sonnet 5',
+    'kimi-k3.2-flash': 'Kimi K3.2 Flash',
+    'mistral-5-flash': 'Mistral 5 Flash',
+    'mistral-5-nano': 'Mistral 5 Nano',
 }
 
 # Shorthand & official rolling alias map -> canonical Dubias model ID
@@ -108,6 +115,7 @@ DUBIAS_MODEL_ALIASES: dict[str, str] = {
     '6.3-astra': 'gpt-6.3-astra',
     'gpt6.3-astra': 'gpt-6.3-astra',
     'gpt-6.3-astra-20261211': 'gpt-6.3-astra',
+    'gemini-4-helium': 'gemini-helium',
 }
 
 # Exact challenge templates from Ikaleio/dubias (shared/challenge-browser.js)
@@ -571,7 +579,7 @@ def _sequence_shape(numbers_list: list[list[int]]) -> dict[str, Any]:
 
 
 class DubiasDetector:
-    """Thread-safe wrapper around `shared_detector.bin` (83 flagship models, 2026-12-14)."""
+    """Thread-safe wrapper around `shared_detector.bin` (89 flagship models, 2026-12-22)."""
 
     def __init__(self, detector_path: Path = SHARED_DETECTOR_PATH):
         self.detector_path = Path(detector_path)

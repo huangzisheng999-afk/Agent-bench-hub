@@ -14,9 +14,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 
@@ -26,6 +32,8 @@ SHORTCUT_NAME = f'{APP_NAME}.lnk'
 ROOT = Path(__file__).resolve().parent
 LOCAL_DIST_DIR = ROOT / 'dist'
 _SHA_CACHE: dict[tuple[str, int, int], str] = {}
+_UPDATE_CACHE_TTL_SEC = 300.0
+_UPDATE_CACHE: dict[str, object] | None = None
 
 
 def release_asset_name(version: str = APP_VERSION) -> str:
@@ -38,6 +46,24 @@ def portable_asset_name(version: str = APP_VERSION) -> str:
 
 def release_page_url() -> str:
     return f'https://github.com/{RELEASE_REPO}/releases/latest'
+
+
+def release_api_url() -> str:
+    return f'https://api.github.com/repos/{RELEASE_REPO}/releases/latest'
+
+
+def is_allowed_release_url(url: str | None) -> bool:
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme != 'https':
+        return False
+    host = (parsed.hostname or '').lower()
+    if host != 'github.com':
+        return False
+    repo_prefix = f'/{RELEASE_REPO}/releases'.lower()
+    path = parsed.path.lower()
+    return path == repo_prefix or path.startswith(repo_prefix + '/')
 
 
 def find_local_installer(root: Path | None = None) -> Path | None:
@@ -263,6 +289,18 @@ def _python_launcher(root: Path | None = None) -> Path:
                     continue
                 if _is_regular_file_no_reparse(candidate):
                     return candidate
+        info = _read_install_info_json(root)
+        if isinstance(info, dict):
+            lt = info.get('launchTarget')
+            if isinstance(lt, str) and lt.strip() and os.path.isabs(lt.strip()):
+                lt_path = Path(os.path.abspath(lt.strip()))
+                if lt_path.name.lower() in ('pythonw.exe', 'python.exe'):
+                    try:
+                        _ensure_path_chain_no_reparse(lt_path)
+                        if _is_regular_file_no_reparse(lt_path):
+                            return lt_path
+                    except OSError:
+                        pass
     exe = Path(os.path.abspath(sys.executable))
     if sys.platform == 'win32':
         sibling = exe.with_name('pythonw.exe')
@@ -276,10 +314,13 @@ def launcher_command(root: Path | None = None) -> dict[str, str]:
     target = _python_launcher(base)
     run_demo = base / 'run_demo.py'
     arguments = f'-E -s -X utf8 "{run_demo}" --installed'
-    icon = base / 'AgentBench.ico'
-    if not _is_regular_file_no_reparse(icon):
-        host_exe = base / 'host' / 'BenchWebViewHost.exe'
-        icon = host_exe if _is_regular_file_no_reparse(host_exe) else target
+    icon_candidates = (
+        base / 'AgentBench.ico',
+        base / 'installer' / 'AgentBench.ico',
+        base / 'app' / 'agent-bench.ico',
+        base / 'host' / 'BenchWebViewHost.exe',
+    )
+    icon = next((candidate for candidate in icon_candidates if _is_regular_file_no_reparse(candidate)), target)
     return {
         'target': str(target),
         'arguments': arguments,
@@ -570,8 +611,169 @@ def read_shortcut(path: str | os.PathLike[str]) -> dict[str, str]:
     }
 
 
+def _normalize_version(raw: str | None) -> str:
+    text = str(raw or '').strip()
+    if text.startswith(('v', 'V')):
+        text = text[1:].strip()
+    return text
+
+
+def _parse_version_parts(raw: str | None) -> tuple[tuple[int, ...], str]:
+    text = _normalize_version(raw)
+    if not text:
+        return (), ''
+    no_build = text.split('+', 1)[0]
+    core, _, prerelease = no_build.partition('-')
+    nums = tuple(int(part) for part in re.findall(r'\d+', core))
+    return nums, prerelease.strip().lower()
+
+
+def is_newer_version(latest: str | None, current: str | None = APP_VERSION) -> bool:
+    latest_nums, latest_pre = _parse_version_parts(latest)
+    current_nums, current_pre = _parse_version_parts(current)
+    if not latest_nums or not current_nums:
+        return False
+    width = max(len(latest_nums), len(current_nums))
+    padded_latest = latest_nums + (0,) * (width - len(latest_nums))
+    padded_current = current_nums + (0,) * (width - len(current_nums))
+    if padded_latest != padded_current:
+        return padded_latest > padded_current
+    if current_pre and not latest_pre:
+        return True
+    if not current_pre and latest_pre:
+        return False
+    return latest_pre > current_pre
+
+
+def _select_windows_installer_asset(assets: object, latest_version: str) -> tuple[str | None, str | None]:
+    if not isinstance(assets, list):
+        return None, None
+    expected = release_asset_name(latest_version).lower() if latest_version else ''
+    prefix = f'{RELEASE_ASSET_PREFIX}-'.lower()
+    valid_assets: list[tuple[str, str]] = []
+    for item in assets:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get('name') or '').strip()
+        url = str(item.get('browser_download_url') or '').strip()
+        if name and is_allowed_release_url(url):
+            valid_assets.append((name, url))
+    for name, url in valid_assets:
+        if expected and name.lower() == expected:
+            return name, url
+    for name, url in valid_assets:
+        lower = name.lower()
+        if lower.startswith(prefix) and lower.endswith('.exe'):
+            return name, url
+    for name, url in valid_assets:
+        if name.lower().endswith('.exe'):
+            return name, url
+    return None, None
+
+
+def _fetch_latest_release(timeout: float = 8.0, current_version: str = APP_VERSION) -> dict[str, object]:
+    request = urllib.request.Request(  # noqa: S310 - fixed HTTPS GitHub API endpoint
+        release_api_url(),
+        headers={
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': f'{APP_NAME.replace(" ", "")}/{current_version}',
+        },
+    )
+    try:
+        from app import tls_http as _TLS
+        opener = lambda r, timeout=timeout: _TLS.urlopen_secure(r, timeout=timeout, urlopen_fn=urllib.request.urlopen)
+    except Exception:
+        opener = urllib.request.urlopen
+    with opener(request, timeout=timeout) as response:
+        raw = response.read().decode('utf-8')
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError('GitHub Release 响应格式异常')
+    return data
+
+
+def clear_update_cache() -> None:
+    global _UPDATE_CACHE
+    _UPDATE_CACHE = None
+
+
+def check_for_updates(force: bool = False, timeout: float = 8.0,
+                      current_version: str = APP_VERSION) -> dict[str, object]:
+    global _UPDATE_CACHE
+    now = time.monotonic()
+    if (not force and isinstance(_UPDATE_CACHE, dict)
+            and _UPDATE_CACHE.get('currentVersion') == current_version
+            and (now - float(_UPDATE_CACHE.get('_monotonic', 0.0))) < _UPDATE_CACHE_TTL_SEC):
+        cached_payload = dict(_UPDATE_CACHE['payload'])  # type: ignore[arg-type]
+        cached_payload['cached'] = True
+        return cached_payload
+
+    checked_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
+    try:
+        release = _fetch_latest_release(timeout=timeout, current_version=current_version)
+    except urllib.error.HTTPError as exc:
+        return {
+            'ok': False,
+            'currentVersion': current_version,
+            'latestVersion': None,
+            'hasUpdate': False,
+            'assetName': None,
+            'downloadUrl': None,
+            'releaseUrl': release_page_url(),
+            'directInstaller': False,
+            'checkedAt': checked_at,
+            'cached': False,
+            'error': f'检查更新失败（HTTP {exc.code}）',
+        }
+    except Exception as exc:
+        return {
+            'ok': False,
+            'currentVersion': current_version,
+            'latestVersion': None,
+            'hasUpdate': False,
+            'assetName': None,
+            'downloadUrl': None,
+            'releaseUrl': release_page_url(),
+            'directInstaller': False,
+            'checkedAt': checked_at,
+            'cached': False,
+            'error': f'检查更新失败：{exc}',
+        }
+
+    raw_tag = str(release.get('tag_name') or release.get('name') or '').strip()
+    latest_version = _normalize_version(raw_tag)
+    raw_release_url = str(release.get('html_url') or '').strip()
+    release_url = raw_release_url if is_allowed_release_url(raw_release_url) else release_page_url()
+    asset_name, asset_url = _select_windows_installer_asset(release.get('assets'), latest_version)
+    has_update = bool(latest_version) and is_newer_version(latest_version, current_version)
+    payload: dict[str, object] = {
+        'ok': True,
+        'currentVersion': current_version,
+        'latestVersion': latest_version or current_version,
+        'hasUpdate': has_update,
+        'assetName': asset_name,
+        'downloadUrl': asset_url or release_url,
+        'releaseUrl': release_url,
+        'directInstaller': bool(asset_url),
+        'checkedAt': checked_at,
+        'cached': False,
+    }
+    _UPDATE_CACHE = {
+        'currentVersion': current_version,
+        '_monotonic': now,
+        'payload': dict(payload),
+    }
+    return payload
+
+
 def open_release_page(url: str | None = None) -> str:
-    destination = url or release_page_url()
+    if url is not None:
+        candidate = url.strip()
+        if not is_allowed_release_url(candidate):
+            raise ValueError('仅允许打开当前项目 GitHub Releases 下载地址。')
+        destination = candidate
+    else:
+        destination = release_page_url()
     try:
         opened = webbrowser.open(destination)
     except Exception as exc:
@@ -579,3 +781,179 @@ def open_release_page(url: str | None = None) -> str:
     if not opened:
         raise OSError('系统浏览器未能打开安装包下载页。')
     return destination
+
+
+def _is_safe_removable_dir(path: Path) -> bool:
+    try:
+        resolved = Path(os.path.abspath(os.path.expandvars(os.fspath(path))))
+        if resolved == resolved.parent:
+            return False
+        home = Path(os.path.abspath(os.path.expanduser('~')))
+        if os.path.normcase(str(resolved)) == os.path.normcase(str(home)):
+            return False
+        if (resolved / '.git').exists():
+            return False
+        _ensure_path_chain_no_reparse(resolved)
+        return True
+    except Exception:
+        return False
+
+
+def _read_install_info_json(base: Path) -> dict[str, object] | None:
+    info_path = base / 'install-info.json'
+    try:
+        if not _is_regular_file_no_reparse(info_path):
+            return None
+        _ensure_path_chain_no_reparse(info_path)
+        data = json.loads(info_path.read_text('utf-8'))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def uninstall_info(root: Path | None = None,
+                   data_dir: Path | None = None) -> dict[str, object]:
+    base = _app_root(root)
+    info = _read_install_info_json(base)
+    can_uninstall = True
+    reason = ''
+    if (base / '.git').exists():
+        can_uninstall = False
+        reason = '当前正从源码目录运行，为防止误删开发仓库，仅支持卸载通过安装包部署的实例。'
+    elif info is None:
+        can_uninstall = False
+        reason = '当前目录未检测到安装记录（install-info.json），不支持自动卸载。'
+    elif not _is_safe_removable_dir(base):
+        can_uninstall = False
+        reason = '当前安装目录不满足安全卸载校验条件，已中止卸载。'
+
+    shortcut_path = ''
+    shortcut_exists = False
+    if info and isinstance(info.get('shortcut'), str) and info['shortcut'].strip():
+        candidate = Path(os.path.abspath(os.path.expandvars(info['shortcut'].strip())))
+        if candidate.suffix.lower() == '.lnk':
+            shortcut_path = str(candidate)
+            shortcut_exists = os.path.lexists(candidate)
+    if not shortcut_exists:
+        try:
+            st = shortcut_status(base)
+            if st.get('exists') and isinstance(st.get('path'), str):
+                shortcut_path = st['path']
+                shortcut_exists = True
+        except Exception:
+            pass
+
+    data_path_str = ''
+    data_exists = False
+    if data_dir is not None:
+        resolved_data = Path(os.path.abspath(os.path.expandvars(os.fspath(data_dir))))
+        if (os.path.normcase(str(resolved_data)) != os.path.normcase(str(base))
+                and _is_safe_removable_dir(resolved_data)):
+            data_path_str = str(resolved_data)
+            data_exists = resolved_data.exists()
+
+    return {
+        'ok': True,
+        'canUninstall': can_uninstall,
+        'reason': reason,
+        'installDir': str(base),
+        'shortcutPath': shortcut_path,
+        'shortcutExists': shortcut_exists,
+        'dataDir': data_path_str,
+        'dataDirExists': data_exists,
+    }
+
+
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def trigger_uninstall(root: Path | None = None,
+                      data_dir: Path | None = None,
+                      remove_data: bool = False) -> dict[str, object]:
+    if sys.platform != 'win32':
+        raise RuntimeError('自动卸载仅支持 Windows 平台。')
+    details = uninstall_info(root, data_dir)
+    if not details.get('canUninstall'):
+        raise ValueError(str(details.get('reason') or '当前实例不支持自动卸载。'))
+
+    install_dir = Path(str(details['installDir']))
+    removed_shortcut = ''
+    shortcut_raw = str(details.get('shortcutPath') or '').strip()
+    if shortcut_raw:
+        sc = Path(shortcut_raw)
+        try:
+            if sc.suffix.lower() == '.lnk' and os.path.lexists(sc) and not sc.is_dir():
+                sc.unlink()
+                removed_shortcut = str(sc)
+        except OSError:
+            pass
+
+    target_data_dir = ''
+    if remove_data and details.get('dataDir'):
+        candidate_data = Path(str(details['dataDir']))
+        if _is_safe_removable_dir(candidate_data):
+            target_data_dir = str(candidate_data)
+
+    install_prefix = str(install_dir).rstrip('\\/') + '\\'
+    pid = os.getpid()
+    script_path = Path(tempfile.gettempdir()) / f'agent-bench-uninstall-{pid}.ps1'
+    ps_lines = [
+        '$ErrorActionPreference = "SilentlyContinue"',
+        f'$backendPid = {pid}',
+        f'$installDir = {_ps_single_quote(str(install_dir))}',
+        f'$installPrefix = {_ps_single_quote(install_prefix)}',
+        f'$dataDir = {_ps_single_quote(target_data_dir)}',
+        'for ($i = 0; $i -lt 40; $i++) {',
+        '  $alive = Get-Process -Id $backendPid -ErrorAction SilentlyContinue',
+        '  if (-not $alive) { break }',
+        '  Start-Sleep -Milliseconds 250',
+        '}',
+        '$hosts = Get-Process -Name "BenchWebViewHost" -ErrorAction SilentlyContinue',
+        'foreach ($h in $hosts) {',
+        '  try {',
+        '    if ($h.Path -and $h.Path.StartsWith($installPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {',
+        '      Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue',
+        '    }',
+        '  } catch {}',
+        '}',
+        'Start-Sleep -Milliseconds 400',
+        'for ($r = 0; $r -lt 20; $r++) {',
+        '  if (-not (Test-Path -LiteralPath $installDir)) { break }',
+        '  Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue',
+        '  if (-not (Test-Path -LiteralPath $installDir)) { break }',
+        '  Start-Sleep -Milliseconds 500',
+        '}',
+        'if ($dataDir -and (Test-Path -LiteralPath $dataDir)) {',
+        '  for ($d = 0; $d -lt 10; $d++) {',
+        '    Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue',
+        '    if (-not (Test-Path -LiteralPath $dataDir)) { break }',
+        '    Start-Sleep -Milliseconds 400',
+        '  }',
+        '}',
+        'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue',
+    ]
+    script_path.write_text('\r\n'.join(ps_lines) + '\r\n', encoding='utf-8-sig')
+
+    ps_candidate = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
+    powershell_exe = str(ps_candidate) if ps_candidate.is_file() else 'powershell.exe'
+    # Do not combine DETACHED_PROCESS (0x8) with CREATE_NO_WINDOW (0x08000000);
+    # on Windows that combination prevents PowerShell from running the script.
+    creation_flags = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    subprocess.Popen(
+        [powershell_exe, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+         '-File', str(script_path)],
+        cwd=tempfile.gettempdir(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=creation_flags,
+    )
+    return {
+        'ok': True,
+        'installDir': str(install_dir),
+        'removedShortcut': removed_shortcut,
+        'removeData': bool(target_data_dir),
+        'dataDir': target_data_dir,
+    }

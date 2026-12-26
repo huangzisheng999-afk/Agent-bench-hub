@@ -25,6 +25,7 @@
     page: 'monitor',
     season: 'spring',
     weather: 'snowy',
+    snowChristmas: true,
     autoWeather: true,
     geoSyncing: false,
     geoSnapshot: null,
@@ -75,6 +76,7 @@
   let dials = {};
   let instrumentPreview = {}, windowPaused = false;
   const pairedWeather = () => ['clear-day','cloudy','rainy','snowy'].includes(state.weather);
+  const isSnowChristmas = () => state.weather === 'snowy' && state.snowChristmas;
   const motionHeld = () => state.reducedMotion || (pairedWeather() && windowPaused);
   let ws = null;
   let wsHasOpened = false;
@@ -125,7 +127,11 @@
   function currentTheme() {
     if (!state.boot || !state.boot.themes) return null;
     const s = state.boot.themes[state.season] || state.boot.themes.spring;
-    return s[state.weather] || s.snowy || Object.values(s)[0];
+    const base = s[state.weather] || s.snowy || Object.values(s)[0];
+    if (isSnowChristmas() && window.BenchSnow?.christmasTheme) {
+      return window.BenchSnow.christmasTheme(base, state.season);
+    }
+    return base;
   }
 
   function mixHex(a, b, weight) {
@@ -145,8 +151,9 @@
   function applyThemeVars(theme) {
     if (!theme) return;
     const r = document.documentElement.style;
+    const xmas = isSnowChristmas();
     const instrument = window.BenchInstruments.resolve(state.boot.instruments, state.weather,
-      state.cloudVariant, design, instrumentPreview, state.rainIntensity, state.season);
+      state.cloudVariant, design, instrumentPreview, state.rainIntensity, state.season, xmas);
     const air = instrument?.style?.canvas || '';
     const cardColor = instrument?.style?.speed?.card?.color || air;
     const cardBorder = instrument?.style?.speed?.card?.border || '';
@@ -229,12 +236,20 @@
       '--selected': selected,
       '--white':theme.white, '--danger-pressed':theme.dangerPressed,
       '--sky':theme.sky, '--source-pressed':theme.sourceChipPressed,
+      '--xmas-berry':theme.berry || '#c43c3a',
+      '--xmas-berry-deep':theme.berryDeep || '#922423',
+      '--xmas-berry-soft':theme.berrySoft || '#faecea',
+      '--xmas-berry-border':theme.berryBorder || '#e0b4af',
+      '--xmas-gold':theme.gold || '#e6ae3c',
+      '--xmas-gold-deep':theme.goldDeep || '#af7617',
+      '--xmas-gold-light':theme.goldLight || '#fff4cc',
     };
     for (const [k, v] of Object.entries(map)) {
       if (v) r.setProperty(k, v);
     }
     document.documentElement.toggleAttribute('data-instruments', Boolean(instrument));
     document.documentElement.toggleAttribute('data-card-rain', state.weather === 'rainy' || state.weather === 'snowy');
+    document.documentElement.toggleAttribute('data-snow-christmas', xmas);
     if (instrument) {
       r.setProperty('--dial-air', instrument.style.canvas);
       for (const mode of ['speed','context']) {
@@ -254,13 +269,13 @@
     const seasonMeta = (state.boot.seasons || []).find((x) => x.key === state.season);
     const weatherMeta = (state.boot.weathers || []).find((x) => x.key === state.weather);
     const seasonShort = seasonMeta ? (seasonMeta.short || seasonMeta.name.split('·')[0].trim()) : state.season;
-    const weatherShort = weatherMeta ? weatherMeta.title.split('·')[0].trim() : state.weather;
+    const weatherShort = xmas ? '瑞雪 · 圣诞' : (weatherMeta ? weatherMeta.title.split('·')[0].trim() : state.weather);
     const title = `Agent Bench · ${seasonShort} · ${weatherShort}`;
     document.title = title;
     const themeChipText = $('topbar-theme-text');
     const weatherDot = $('topbar-weather-dot');
     if (themeChipText) themeChipText.textContent = `${seasonShort} · ${weatherShort}`;
-    if (weatherDot) weatherDot.style.background = theme.sky;
+    if (weatherDot) weatherDot.style.background = xmas ? (theme.berry || theme.sky) : theme.sky;
     postHost({ type: 'theme', bg, ink: theme.ink, border, title });
   }
 
@@ -355,6 +370,10 @@
     if (immediate) {
       void pill.offsetHeight;
       pill.style.transition = '';
+    } else if (!state.reducedMotion) {
+      pill.classList.remove('is-stretching');
+      void pill.offsetWidth;
+      pill.classList.add('is-stretching');
     }
   }
 
@@ -804,7 +823,9 @@
     if (state.page === 'monitor' && state.monitor?.view) {
       const pair = dials.monSpeed.theme?.instrument?.style;
       window.BenchGauges.drawSparkline($('spark-speed'), state.monitor.speedSeries, pair?.speed.progress.color || theme.gaugePrimary);
-      window.BenchGauges.drawSparkline($('spark-ctx'), state.monitor.ctxSeries, pair?.context.progress.color || theme.accent, { min: 0, max: 100, refLine: 80,warning:theme.warning });
+      window.BenchGauges.drawSparkline($('spark-ctx'), state.monitor.ctxSeries,
+        isSnowChristmas() ? (theme.berry || theme.accent) : (pair?.context.progress.color || theme.accent),
+        { min: 0, max: 100, refLine: 80,warning:theme.warning });
     }
     if (state.page === 'agent' && state.agentMonitor?.overview && !$('agent-overview').classList.contains('hidden')) {
       const ov = state.agentMonitor.overview;
@@ -1330,7 +1351,7 @@
         runtimeState: rtState,
       };
       if (!rtActive) {
-        entry.modelSource = 'default';
+        entry.modelSource = c.defaultModel ? 'default' : 'none';
         entry.activeModel = c.defaultModel || '未配置';
         entry.contextRatio = null;
         entry.liveTps = null;
@@ -1441,6 +1462,7 @@
           </div>
           <div class="agent-card-foot">
             ${c.liveSessions > 0 ? `<button class="soft-btn primary" data-monitor-agent="${escHtml(c.agent)}" type="button">监控</button>` : ''}
+            <button class="soft-btn" type="button" data-discovery-agent="${escHtml(c.agent)}">路径与详情</button>
             <button class="soft-btn" type="button" data-refresh-agent="${escHtml(c.agent)}" ${c.loading ? 'disabled' : ''}>${c.loading ? '刷新中…' : '重新读取'}</button>
           </div>
         </div>
@@ -1495,8 +1517,9 @@
     if (card?.dataset.entryKey || card?.dataset.agent) selectAgentCard(card.dataset.entryKey || card.dataset.agent);
     const btn = event.target.closest('button');
     if (!btn) return;
-    const {monitorAgent,refreshAgent,openAgent} = btn.dataset;
+    const {monitorAgent,refreshAgent,openAgent,discoveryAgent} = btn.dataset;
     if (monitorAgent) return chooseSource(monitorAgent,true);
+    if (discoveryAgent) return window.AgentDiscoveryUI?.openDetail(discoveryAgent);
     try {
       if (refreshAgent) {
         await fetchJson('/api/models/refresh', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -1508,23 +1531,35 @@
     } catch (_) { showToast(refreshAgent ? '触发重新读取失败' : '打开配置目录失败'); }
   }
 
+  window.__abToast = showToast;
+  window.__abApplyModels = (models) => { if (models) { state.models = models; renderModels(); } };
+
   // -------------------- PAGE 5: PERSONALIZE --------------------
   function renderPersonalize() {
     if (!state.boot) return;
     const sMeta = state.boot.seasons.find((s) => s.key === state.season);
     const wMeta = state.boot.weathers.find((w) => w.key === state.weather);
-    $('pers-active-title').textContent = `${sMeta ? sMeta.name : state.season} / ${wMeta ? wMeta.title : state.weather}`;
-
-
     const isSnow = state.weather === 'snowy';
+    const xmas = isSnowChristmas();
+    const wTitle = xmas ? '瑞雪 · 圣诞冬霁' : (wMeta ? wMeta.title : state.weather);
+    $('pers-active-title').textContent = `${sMeta ? sMeta.name : state.season} / ${wTitle}`;
+    $('pers-xmas-pill')?.classList.toggle('hidden', !xmas);
+
     $('rain-intensity').classList.toggle('hidden', state.weather !== 'rainy' && !isSnow);
-    $('rain-intensity').setAttribute('aria-label', isSnow ? '降雪强度' : '降水强度');
+    $('rain-intensity').setAttribute('aria-label', isSnow ? '降雪强度与圣诞装扮' : '降水强度');
     const precipTitle = $('rain-intensity').querySelector('.cloud-layout-title');
     if (precipTitle) precipTitle.textContent = isSnow ? '降雪强度' : '降水强度';
     const precipNames = isSnow ? {light:'小雪',moderate:'中雪',heavy:'大雪'} : {light:'小雨',moderate:'中雨',heavy:'大雨'};
     for (const button of $('rain-intensity').querySelectorAll('[data-rain]')) {
       button.textContent = precipNames[button.dataset.rain] || button.textContent;
       button.setAttribute('aria-pressed', String(button.dataset.rain === state.rainIntensity));
+    }
+    $('snow-xmas-sep')?.classList.toggle('hidden', !isSnow);
+    const xmasBtn = $('btn-snow-christmas');
+    if (xmasBtn) {
+      xmasBtn.classList.toggle('hidden', !isSnow);
+      xmasBtn.setAttribute('aria-pressed', String(state.snowChristmas));
+      xmasBtn.title = state.snowChristmas ? '已启用圣诞装扮，点击可取消' : '点击启用雪天圣诞装扮';
     }
     $('cloud-layout').classList.toggle('hidden', state.weather !== 'cloudy');
     for (const button of $('cloud-layout').querySelectorAll('[data-cloud]')) {
@@ -1558,8 +1593,12 @@
         swatches.push(['告警',dials.persCtx.theme.instrument.style.context.alert.color]);
       }
       if (state.weather==='snowy' && dialColors) {
-        for (const [label,k] of [['雪粒','flake'],['冰晶','crystal'],['积雪','drift'],['雪影','shade'],['星芒','sparkle'],['高光','glint']])
-          swatches.push([label,dialColors[k].color]);
+        if (xmas) {
+          swatches.push(['松绿', th.accent], ['冬青红', th.berry], ['星光金', th.gold], ['雪冠', dialColors.drift.color]);
+        } else {
+          for (const [label,k] of [['雪粒','flake'],['冰晶','crystal'],['积雪','drift'],['雪影','shade'],['星芒','sparkle'],['高光','glint']])
+            swatches.push([label,dialColors[k].color]);
+        }
         swatches.push(['告警',dials.persCtx.theme.instrument.style.context.alert.color]);
       }
       while (drawer.childElementCount > swatches.length) drawer.lastChild.remove();
@@ -1673,10 +1712,15 @@
       card.dataset.selected=String(chosen);
       card.setAttribute('aria-pressed',String(chosen));
       if(card.dataset.season){
+        const xPal = xmas && window.BenchSnow?.CHRISTMAS_THEMES?.[card.dataset.season];
         const th=state.boot.themes[card.dataset.season][state.weather];
         card.querySelectorAll('.swatch-chip').forEach((chip,i)=>{
-          chip.style.background=th[['surface','sidebar','primary','accent','accentText'][i]];
+          chip.style.background=xPal ? xPal.swatches[i] : th[['surface','sidebar','primary','accent','accentText'][i]];
         });
+      }
+      if (card.dataset.weather === 'snowy') {
+        const titleEl = card.querySelector('.card-title');
+        if (titleEl) titleEl.textContent = state.snowChristmas ? '瑞雪 · 圣诞冬霁' : '瑞雪 · 霜蓝冬霁';
       }
     }
   }
@@ -2151,6 +2195,10 @@
     '.agent-card',
     '.theme-card',
     '.fp-group-model-row',
+    '.fp-spec-check-row:not(:has(input:disabled))',
+    '.uninstall-check-row:not(:has(input:disabled))',
+    '.disc-toggle-row:not(:has(input:disabled))',
+    '.disc-toggle-inline:not(:has(input:disabled))',
     '.task-table tbody tr',
     '.task-table th',
     '.fp-matrix-wrap tbody tr',
@@ -2224,6 +2272,7 @@
     const reach = Math.hypot(Math.max(x, box.width - x), Math.max(y, box.height - y));
     const size = Math.max(reach * 2, 24);
     const isLight = target.matches('button.soft-btn.primary, #health-alert');
+    const isDanger = target.matches('.uninstall-check-row');
     const isCard = target.matches('.agent-card, .theme-card, .fp-group-model-row');
 
     const wave = document.createElement('span');
@@ -2235,6 +2284,8 @@
 
     if (isLight) {
       wave.style.background = 'radial-gradient(circle, rgba(255,255,255,0.24) 0%, rgba(255,255,255,0.09) 70%, transparent 100%)';
+    } else if (isDanger) {
+      wave.style.background = 'radial-gradient(circle, color-mix(in srgb, var(--error) 14%, transparent) 0%, color-mix(in srgb, var(--error) 5%, transparent) 72%, transparent 100%)';
     } else if (isCard) {
       wave.style.background = 'radial-gradient(circle, color-mix(in srgb, var(--accent-text) 9%, transparent) 0%, color-mix(in srgb, var(--accent-text) 3%, transparent) 72%, transparent 100%)';
     } else {
@@ -2293,11 +2344,16 @@
       }
       if (pairedWeather()) {lastFrameMs=performance.now();ensureAnimLoop();}
     });
+    const KEYBOARD_NAV_KEYS = new Set([
+      'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown',
+    ]);
     window.addEventListener('keydown',e=>{
       cancelPressWave();
-      const isNavKey = !e.ctrlKey && !e.altKey && !e.metaKey && !['Control','Shift','Alt','Meta'].includes(e.key);
+      const inEditable = Boolean(e.target?.closest?.('input, textarea, select, [contenteditable="true"]'));
+      const isNavKey = !e.ctrlKey && !e.altKey && !e.metaKey && KEYBOARD_NAV_KEYS.has(e.key)
+        && (!inEditable || e.key === 'Tab');
       if (isNavKey) inputMode(true);
-      if(!e.key.startsWith('Arrow')||!e.target.matches('.nav-item,.rail-tab,.theme-card'))return;
+      if(!e.key.startsWith('Arrow')||!e.target.matches('.nav-item,.rail-tab,.theme-card,.disc-tab,.disc-chan-btn'))return;
       const group=[...e.target.parentElement.querySelectorAll('button:enabled')];
       const delta=['ArrowRight','ArrowDown'].includes(e.key)?1:-1;
       const next=group[(group.indexOf(e.target)+group.length+delta)%group.length];
@@ -2317,8 +2373,8 @@
       if (!hidden) renderSparklines();
     };
     $('startup-retry').onclick = () => location.reload();
-    $('btn-installer').title = '下载 Windows 安装包';
-    $('btn-installer').setAttribute('aria-label','下载 Windows 安装包');
+    $('btn-installer').title = '检查更新';
+    $('btn-installer').setAttribute('aria-label', '检查更新');
     $('btn-desktop-shortcut').title = '在当前用户桌面创建快捷方式';
     $('btn-desktop-shortcut').setAttribute('aria-label','创建桌面快捷方式');
     $('btn-open-data').title = '打开数据目录';
@@ -2377,6 +2433,32 @@
     }).observe(document.querySelector('.hero-stage-right'));
     $('focus-file').onchange = previewDesign;
     $('rain-intensity').addEventListener('click', async e => {
+      if (e.target.closest('#btn-snow-christmas')) {
+        state.snowChristmas = !state.snowChristmas;
+        const applyToggle = () => {
+          applyThemeVars(currentTheme());
+          renderPersonalize();
+          renderSparklines();
+          ensureAnimLoop();
+          window.dispatchEvent(new CustomEvent('ab:theme-changed'));
+        };
+        if (!keyboard && !state.reducedMotion && document.startViewTransition && state.startupDone) {
+          const root = document.documentElement;
+          root.dataset.qoderThemeTransition = 'fade';
+          const vt = document.startViewTransition(applyToggle);
+          vt.ready.catch(() => {});
+          vt.finished.finally(() => { delete root.dataset.qoderThemeTransition; });
+        } else {
+          applyToggle();
+        }
+        try {
+          const snowChristmas = state.snowChristmas;
+          await (themeSave=themeSave.catch(()=>{}).then(()=>fetchJson('/api/theme', {
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({snowChristmas})
+          })));
+        } catch (_) { showToast('圣诞装扮仅在当前窗口生效'); }
+        return;
+      }
       const rainIntensity=e.target.closest('[data-rain]')?.dataset.rain;
       if (!rainIntensity || rainIntensity === state.rainIntensity) return;
       state.rainIntensity=rainIntensity;
@@ -2426,56 +2508,8 @@
         await fetchJson('/api/refresh',{method:'POST'});
       }catch(_){setRefreshingUi(false);showToast('刷新失败');}
     };
-    $('btn-installer')?.addEventListener('click', async () => {
-      const fallback = $('installer-fallback-link');
-      const hideFallback = () => {
-        if (!fallback) return;
-        fallback.classList.add('hidden');
-        fallback.removeAttribute('href');
-        fallback.dataset.ready = 'false';
-      };
-      const showFallback = (href, text) => {
-        if (!fallback || !href) return;
-        fallback.href = href;
-        fallback.textContent = text || '打开安装包下载页';
-        fallback.dataset.ready = 'true';
-        fallback.classList.remove('hidden');
-      };
-      try {
-        const meta = await fetchJson('/api/installer');
-        if (meta.localArtifact) {
-          hideFallback();
-          const link = document.createElement('a');
-          link.href = meta.downloadUrl || '/api/installer/download';
-          link.download = meta.artifactName || meta.assetName || '';
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          showToast('开始下载安装包');
-        } else {
-          let data = null;
-          try {
-            const res = await fetch('/api/action/open-installer-release', { method: 'POST' });
-            try { data = await res.json(); } catch (_) { data = null; }
-            if (!res.ok || !data || !data.ok) {
-              const fallbackUrl = (data && (data.downloadUrl || data.url)) || meta.releaseUrl || '/api/installer/download';
-              showFallback(fallbackUrl, '浏览器未能自动打开，点击手动下载');
-              showToast((data && data.error) || '无法自动打开下载页，请使用手动下载链接');
-              return;
-            }
-          } catch (_) {
-            showFallback(meta.releaseUrl || '/api/installer/download', '浏览器未能自动打开，点击手动下载');
-            showToast('无法自动打开下载页，请使用手动下载链接');
-            return;
-          }
-          hideFallback();
-          showToast('已打开安装包下载页');
-        }
-      } catch (_) {
-        showFallback('/api/installer/download');
-        showToast('获取安装包信息失败，请重试或点击手动下载');
-      }
-    });
+    $('btn-installer')?.addEventListener('click', () => { checkForUpdates({ manual: true }); });
+    $('btn-update-download')?.addEventListener('click', () => { downloadLatestUpdate(); });
     $('btn-desktop-shortcut')?.addEventListener('click', async () => {
       try {
         const data = await fetchJson('/api/installer/shortcut', { method: 'POST' });
@@ -2491,6 +2525,123 @@
         if (!data.ok && data.error) showToast(data.error);
       } catch (_) {
         showToast('打开数据目录失败');
+      }
+    });
+
+    // Uninstall modal & flow
+    const uninstallModal = $('uninstall-modal');
+    const uninstallCloseBtn = $('uninstall-modal-close');
+    const uninstallCancelBtn = $('uninstall-cancel-btn');
+    const uninstallConfirmBtn = $('uninstall-confirm-btn');
+    const uninstallRemoveDataCb = $('uninstall-remove-data');
+    const uninstallBlockedEl = $('uninstall-blocked');
+    const uninstallInstallDirEl = $('uninstall-install-dir');
+    const uninstallShortcutEl = $('uninstall-shortcut-path');
+    const uninstallDataDirEl = $('uninstall-data-dir');
+    const uninstallNoteEl = $('uninstall-note');
+    let uninstallBusy = false;
+
+    function closeUninstallModal() {
+      if (!uninstallModal || uninstallBusy) return;
+      uninstallModal.hidden = true;
+    }
+
+    function syncUninstallNote() {
+      if (!uninstallNoteEl || !uninstallRemoveDataCb) return;
+      uninstallNoteEl.textContent = uninstallRemoveDataCb.checked
+        ? '已勾选同时删除本地数据目录，卸载后历史评测与本地配置将无法恢复。'
+        : '默认仅卸载应用本体，保留历史评测与本地配置数据。';
+    }
+
+    async function openUninstallModal() {
+      if (!uninstallModal) return;
+      uninstallBusy = false;
+      if (uninstallRemoveDataCb) {
+        uninstallRemoveDataCb.checked = false;
+        uninstallRemoveDataCb.disabled = true;
+      }
+      syncUninstallNote();
+      if (uninstallBlockedEl) {
+        uninstallBlockedEl.textContent = '';
+        uninstallBlockedEl.classList.add('hidden');
+      }
+      if (uninstallInstallDirEl) uninstallInstallDirEl.textContent = '正在检查…';
+      if (uninstallShortcutEl) uninstallShortcutEl.textContent = '正在检查…';
+      if (uninstallDataDirEl) uninstallDataDirEl.textContent = '正在检查…';
+      if (uninstallConfirmBtn) {
+        uninstallConfirmBtn.disabled = true;
+        uninstallConfirmBtn.textContent = '确认卸载';
+      }
+      uninstallModal.hidden = false;
+      try {
+        const info = await fetchJson('/api/installer/uninstall-info');
+        if (uninstallInstallDirEl) uninstallInstallDirEl.textContent = info.installDir || '—';
+        if (uninstallShortcutEl) {
+          uninstallShortcutEl.textContent = info.shortcutExists
+            ? (info.shortcutPath || '桌面快捷方式')
+            : `${info.shortcutPath || '桌面快捷方式'}（当前不存在）`;
+        }
+        if (uninstallDataDirEl) uninstallDataDirEl.textContent = info.dataDir || '—';
+        if (info.canUninstall) {
+          if (uninstallBlockedEl) uninstallBlockedEl.classList.add('hidden');
+          if (uninstallRemoveDataCb) uninstallRemoveDataCb.disabled = !info.dataDir;
+          if (uninstallConfirmBtn) uninstallConfirmBtn.disabled = false;
+        } else {
+          if (uninstallBlockedEl) {
+            uninstallBlockedEl.textContent = info.reason || '当前运行环境不支持应用内卸载。';
+            uninstallBlockedEl.classList.remove('hidden');
+          }
+          if (uninstallRemoveDataCb) uninstallRemoveDataCb.disabled = true;
+          if (uninstallConfirmBtn) uninstallConfirmBtn.disabled = true;
+        }
+      } catch (_) {
+        if (uninstallBlockedEl) {
+          uninstallBlockedEl.textContent = '无法读取卸载信息，请稍后重试。';
+          uninstallBlockedEl.classList.remove('hidden');
+        }
+        if (uninstallConfirmBtn) uninstallConfirmBtn.disabled = true;
+      }
+    }
+
+    $('btn-uninstall-app')?.addEventListener('click', openUninstallModal);
+    uninstallCloseBtn?.addEventListener('click', closeUninstallModal);
+    uninstallCancelBtn?.addEventListener('click', closeUninstallModal);
+    uninstallRemoveDataCb?.addEventListener('change', syncUninstallNote);
+    uninstallModal?.addEventListener('click', (e) => {
+      if (e.target === uninstallModal) closeUninstallModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && uninstallModal && !uninstallModal.hidden) closeUninstallModal();
+    });
+    uninstallConfirmBtn?.addEventListener('click', async () => {
+      if (uninstallBusy || uninstallConfirmBtn.disabled) return;
+      uninstallBusy = true;
+      uninstallConfirmBtn.disabled = true;
+      uninstallConfirmBtn.textContent = '正在卸载…';
+      if (uninstallCancelBtn) uninstallCancelBtn.disabled = true;
+      if (uninstallCloseBtn) uninstallCloseBtn.disabled = true;
+      try {
+        const res = await fetch('/api/installer/uninstall', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ removeData: !!(uninstallRemoveDataCb && uninstallRemoveDataCb.checked) }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || '卸载启动失败');
+        }
+        showToast('正在卸载并退出…');
+        setTimeout(() => {
+          postHost({ type: 'window-action', action: 'close' });
+          try { window.close(); } catch (_) {}
+        }, 120);
+      } catch (err) {
+        uninstallBusy = false;
+        uninstallConfirmBtn.disabled = false;
+        uninstallConfirmBtn.textContent = '确认卸载';
+        if (uninstallCancelBtn) uninstallCancelBtn.disabled = false;
+        if (uninstallCloseBtn) uninstallCloseBtn.disabled = false;
+        showToast(err?.message || '卸载启动失败');
       }
     });
     $('btn-models-refresh').addEventListener('click', () => {
@@ -2816,6 +2967,7 @@
     state.weather = boot.weather;
     state.rainIntensity = boot.rainIntensity || 'moderate';
     state.cloudVariant = boot.cloudVariant || 'c';
+    state.snowChristmas = boot.snowChristmas !== false;
     state.autoWeather = boot.autoWeather;
     state.geoSyncing = boot.geoSyncing;
     state.geoSnapshot = boot.geoSnapshot;
@@ -2843,6 +2995,112 @@
 
     connectWs();
     ensureAnimLoop();
+    if (!boot.isCapture) {
+      setTimeout(() => { checkForUpdates({ manual: false }); }, 600);
+    }
+  }
+
+  let updateChecking = false;
+  function hideInstallerFallback() {
+    const fallback = $('installer-fallback-link');
+    if (!fallback) return;
+    fallback.classList.add('hidden');
+    fallback.removeAttribute('href');
+    fallback.dataset.ready = 'false';
+  }
+  function showInstallerFallback(href, text) {
+    const fallback = $('installer-fallback-link');
+    if (!fallback || !href) return;
+    fallback.href = href;
+    fallback.textContent = text || '打开安装包下载页';
+    fallback.dataset.ready = 'true';
+    fallback.classList.remove('hidden');
+  }
+  function applyUpdateUi(info) {
+    const checkBtn = $('btn-installer');
+    const dlBtn = $('btn-update-download');
+    if (!checkBtn || !dlBtn) return;
+    if (info && info.ok && info.hasUpdate) {
+      const ver = info.latestVersion ? `v${info.latestVersion}` : '新版本';
+      const cur = info.currentVersion ? `v${info.currentVersion}` : '';
+      const tip = info.assetName ? `下载新版本 ${ver}（${info.assetName}）` : `下载新版本 ${ver}`;
+      dlBtn.title = tip;
+      dlBtn.setAttribute('aria-label', tip);
+      dlBtn.classList.remove('hidden');
+      checkBtn.title = cur ? `检查更新（当前 ${cur}，发现新版本 ${ver}）` : `检查更新（发现新版本 ${ver}）`;
+    } else {
+      dlBtn.classList.add('hidden');
+      hideInstallerFallback();
+      if (info && info.ok && info.currentVersion) {
+        checkBtn.title = `检查更新（当前 v${info.currentVersion}，已是最新）`;
+      } else {
+        checkBtn.title = '检查更新';
+      }
+    }
+  }
+  async function checkForUpdates({ manual = false } = {}) {
+    if (updateChecking) return;
+    updateChecking = true;
+    const checkBtn = $('btn-installer');
+    if (manual && checkBtn) {
+      checkBtn.disabled = true;
+      checkBtn.textContent = '检查中…';
+    }
+    try {
+      const data = await fetchJson(manual ? '/api/update/check?force=1' : '/api/update/check');
+      state.updateInfo = data;
+      applyUpdateUi(data);
+      if (data && data.ok) {
+        if (data.hasUpdate) {
+          if (manual) showToast(`发现新版本 v${data.latestVersion}，可点击右侧下载`);
+        } else if (manual) {
+          showToast(`当前已是最新版本（v${data.currentVersion}）`);
+        }
+      } else if (manual) {
+        showToast((data && data.error) || '检查更新失败，请稍后重试');
+      }
+    } catch (_) {
+      if (manual) showToast('检查更新失败，请检查网络或稍后重试');
+    } finally {
+      updateChecking = false;
+      if (manual && checkBtn) {
+        checkBtn.disabled = false;
+        checkBtn.textContent = '检查更新';
+      }
+    }
+  }
+  async function downloadLatestUpdate() {
+    const info = state.updateInfo;
+    const targetUrl = (info && (info.downloadUrl || info.releaseUrl)) || '';
+    if (!targetUrl) {
+      showToast('暂未获取到新版本下载地址，请先检查更新');
+      return;
+    }
+    let data = null;
+    try {
+      const res = await fetch('/api/action/open-installer-release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: targetUrl }),
+      });
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (!res.ok || !data || !data.ok) {
+        const fallbackUrl = (data && (data.downloadUrl || data.url)) || targetUrl;
+        showInstallerFallback(fallbackUrl, '浏览器未能自动打开，点击手动下载');
+        showToast((data && data.error) || '无法自动开始下载，请使用手动下载链接');
+        return;
+      }
+    } catch (_) {
+      showInstallerFallback(targetUrl, '浏览器未能自动打开，点击手动下载');
+      showToast('无法自动开始下载，请使用手动下载链接');
+      return;
+    }
+    hideInstallerFallback();
+    if (info && info.directInstaller && info.latestVersion) {
+      showToast(`开始下载 v${info.latestVersion} 安装包`);
+    } else {
+      showToast('已打开新版本下载页');
+    }
   }
 
   init();

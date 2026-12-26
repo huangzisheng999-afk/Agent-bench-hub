@@ -1684,6 +1684,8 @@ class BenchApp(tk.Tk):
                 setattr(self, attribute, None)
 
     def close(self):
+        if getattr(self, '_closed_done', False):
+            return
         # Confirm before tearing down live services/pages so cancelling leaves the app intact.
         if not self.preview and self.runner.active:
             if not messagebox.askyesno('任务仍在运行', '停止本批次并关闭应用？'):
@@ -1697,15 +1699,23 @@ class BenchApp(tk.Tk):
         if hasattr(self, '_theme_transition'):
             self._theme_transition.destroy()
         self._release_theme_curtain()
-        self.monitor_page.stop()
-        self.agent_page.stop()
-        if hasattr(self, 'personalize_page'):
-            self.personalize_page.stop()
+        for page_attr in ('monitor_page', 'agent_page', 'personalize_page'):
+            page = getattr(self, page_attr, None)
+            if page is not None and hasattr(page, 'stop'):
+                try:
+                    page.stop()
+                except tk.TclError:
+                    pass
         if hasattr(self, 'geo_service'):
             self.geo_service.stop()
         self.live_service.stop()
         if self.preview or not self.runner.active:
-            self.destroy()
+            self._closed_done = True
+            try:
+                if self.winfo_exists():
+                    self.destroy()
+            except tk.TclError:
+                pass
             return
         self.runner.cancel()
         self.footer_text.set('正在停止 Agent，请稍候…')

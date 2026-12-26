@@ -540,6 +540,381 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(snap['pending'], [])
         self.assertEqual(snap['tool_failures'], 1)
 
+    def test_opencode_v2_db_cache_rate_pending_tool_and_idle_error(self):
+        import sqlite3
+        import live_monitor as LM
+        oc_root = self.root / 'opencode-v2'
+        oc_root.mkdir(parents=True, exist_ok=True)
+        db = oc_root / 'opencode.db'
+        now = time.time()
+        now_ms = int(now * 1000)
+        con = sqlite3.connect(db)
+        con.execute('''CREATE TABLE session_v2 (
+            id TEXT, directory TEXT, title TEXT, model TEXT, agent TEXT,
+            tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER,
+            tokens_cache_read INTEGER, tokens_cache_write INTEGER, cost REAL,
+            time_created INTEGER, time_updated INTEGER, time_busy INTEGER,
+            time_idle INTEGER, idle_outcome TEXT)''')
+        con.execute('''CREATE TABLE session_message (
+            id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT)''')
+        con.execute(
+            'INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            ('ses_ok', 'D:/ws', 'Ok Session', '{"id":"beam-contributor","providerID":"opencode-go"}',
+             'build', 15000, 300, 1200, 65000, 0, 0.0, now_ms - 10000, now_ms - 1000,
+             now_ms - 3000, now_ms - 1000, 'succeeded'),
+        )
+        con.execute(
+            'INSERT INTO session_message VALUES (?,?,?,?,?,?,?)',
+            ('m1', 'ses_ok', 'assistant', 1, now_ms - 3000, now_ms - 1000, json.dumps({
+                'time': {'created': now_ms - 3000, 'completed': now_ms - 1000},
+                'tokens': {'input': 100, 'output': 40, 'reasoning': 60, 'cache': {'read': 9900, 'write': 0}},
+                'content': [
+                    {'type': 'tool', 'name': 'shell', 'state': {'status': 'running', 'input': {'command': 'echo hi'}}},
+                    {'type': 'tool', 'name': 'shell', 'state': {'status': 'error', 'error': 'wc not found', 'input': {'command': 'wc'}}},
+                ],
+            })),
+        )
+        con.execute(
+            'INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            ('ses_err', 'D:/ws', None, '{"id":"bad-model","providerID":"opencode-go"}',
+             'build', 0, 0, 0, 0, 0, 0.0, now_ms - 5000, now_ms - 2000,
+             now_ms - 3000, now_ms - 2000, 'failed'),
+        )
+        con.execute(
+            'INSERT INTO session_message VALUES (?,?,?,?,?,?,?)',
+            ('m2', 'ses_err', 'idle', 2, now_ms - 2000, now_ms - 2000, json.dumps({
+                'outcome': 'failed',
+                'error': {'type': 'provider.no-route', 'message': 'Model unavailable: opencode-go/bad-model'},
+            })),
+        )
+        con.commit()
+        con.close()
+
+        adapter = LA.Adapter('opencode', 'OpenCode', ('opencode-cli.exe',), '.local/share/opencode',
+                             root=oc_root, sessions_subdir='', sqlite_db='opencode.db', kind='Desktop + CLI')
+        svc = LA.LiveAgentService(adapters=(adapter,), interval=999)
+        items = svc._scan_opencode_db(adapter, now, True, {'main_pid': 100, 'exe': 'opencode-cli.exe'})
+        by_sid = {x['session_id']: x for x in items}
+        ok = by_sid['ses_ok']
+        self.assertEqual(ok['input_tokens'], 80000)
+        self.assertEqual(ok['output_tokens'], 1500)
+        self.assertAlmostEqual(ok['avg_cache_rate'], 65000 / 80000, places=4)
+        self.assertAlmostEqual(ok['last_cache_rate'], 9900 / 10000, places=4)
+        self.assertEqual(len(ok['pending']), 1)
+        self.assertEqual(ok['pending'][0]['category_label'], LA.CATEGORY_LABELS['terminal'])
+        self.assertEqual(ok['status'], 'tool')
+        self.assertEqual(LM.derive_session_state(ok, now=now)['task_error'], '')
+
+        err = by_sid['ses_err']
+        self.assertEqual(err['status'], 'failed')
+        self.assertEqual(err['task_status'], 'failed')
+        self.assertEqual(err['api_errors'], 1)
+        self.assertIn('Model unavailable', err['task_error'])
+        self.assertTrue(LM.is_abnormal_session(err, now=now))
+
+    def test_script_host_matching_and_generic_cache_and_pi_error(self):
+        adapters = (
+            LA.Adapter('pi', 'Pi Desktop', ('Pi Agent Desktop.exe', 'pi.exe'), '.pi'),
+            LA.Adapter('dsh-tui', 'DSH TUI', ('dsh-tui.exe',), '.dsh', kind='CLI'),
+        )
+        m_pi = LA._match_script_host_adapters(
+            adapters, ['node.exe', r'C:\AgentCLI\cli\ai-cli-npm\node_modules\@mariozechner\pi-coding-agent\dist\cli.js', '-p', 'hi']
+        )
+        self.assertEqual([a.key for a, _ in m_pi], ['pi'])
+        # Ordinary node scripts and AgentBench helpers must NEVER trigger false positives
+        self.assertEqual(LA._match_script_host_adapters(adapters, ['node.exe', r'D:\app\server.js']), [])
+        self.assertEqual(LA._match_script_host_adapters(adapters, ['node.exe', r'D:\bench\app\cli_metadata.cjs']), [])
+
+        # Pi error sets failed turn_status, then subsequent user prompt + normal stop recovers to completed
+        pi_root = self.root / 'pi-err-recover'
+        now = time.time()
+        ev = [
+            {'type': 'message', 'timestamp': now - 20, 'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]}},
+            {'type': 'message', 'timestamp': now - 15, 'message': {'role': 'assistant', 'stopReason': 'error', 'errorMessage': '400 bad model', 'content': []}},
+        ]
+        pi_path = pi_root / 'agent' / 'sessions' / 's-pi.jsonl'
+        write_jsonl(pi_path, ev)
+        pi_ad = LA.Adapter('pi', 'Pi Desktop', ('Pi Agent Desktop.exe', 'pi.exe'), '.pi', root=pi_root)
+        st = LA.SessionState(pi_ad, pi_path, 'demo', 's-pi')
+        st.read_new()
+        snap_err = st.snapshot(now, running=False, process_running=False)
+        self.assertEqual(snap_err['status'], 'failed')
+        self.assertEqual(snap_err['task_status'], 'failed')
+        self.assertEqual(snap_err['api_errors'], 1)
+        st.consume({'type': 'message', 'timestamp': now - 5, 'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'retry'}]}}, now)
+        st.consume({'type': 'message', 'timestamp': now - 2, 'message': {'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'ok'}]}}, now)
+        snap_ok = st.snapshot(now, running=False, process_running=False)
+        self.assertEqual(snap_ok['status'], 'completed')
+        self.assertEqual(snap_ok['task_error'], '')
+
+        # Generic adapter observes prompt_tokens_details.cached_tokens
+        gen_adapter = LA.Adapter('cline', 'Cline CLI', ('cline.exe',), '.cline', root=self.root / 'cline')
+        g_path = self.root / 'cline' / 'sessions' / 's1.jsonl'
+        write_jsonl(g_path, [
+            {'type': 'user', 'timestamp': now - 10, 'content': 'hello'},
+            {'type': 'assistant', 'timestamp': now - 5, 'content': 'world',
+             'usage': {'prompt_tokens': 1000, 'completion_tokens': 50, 'prompt_tokens_details': {'cached_tokens': 800}}},
+        ])
+        gs = LA.SessionState(gen_adapter, g_path, 'demo', 's1')
+        gs.read_new()
+        gsnap = gs.snapshot(now, running=True, process_running=True)
+        self.assertAlmostEqual(gsnap['last_cache_rate'], 0.8, places=4)
+        self.assertAlmostEqual(gsnap['avg_cache_rate'], 0.8, places=4)
+
+    def test_doubao_work_trajectory_sidecars_profiles_and_user_data_dir(self):
+        from datetime import datetime, timezone
+        from unittest import mock
+        import live_monitor as LM
+
+        # 1. Process cmdline --user-data-dir extraction (both = and space forms)
+        self.assertEqual(
+            LA._extract_user_data_dir(['Doubao.exe', '--type=crashpad-handler', '--user-data-dir=E:\\Custom Doubao\\User Data']),
+            r'E:\Custom Doubao\User Data',
+        )
+        self.assertEqual(
+            LA._extract_user_data_dir(['Doubao.exe', '--user-data-dir', r'D:\Portable\Doubao Data']),
+            r'D:\Portable\Doubao Data',
+        )
+
+        # 2. RFC3339Nano timestamp parsing
+        nano_ts = LA.to_epoch('2026-12-25T15:33:45.02018685Z')
+        self.assertIsNotNone(nano_ts)
+        self.assertAlmostEqual(nano_ts, datetime(2026, 12, 25, 15, 33, 45, 20186, tzinfo=timezone.utc).timestamp(), places=4)
+
+        # 3. Full Doubao Work layout under non-default --user-data-dir & non-Default profile (Profile 2)
+        default_empty = self.root / 'doubao-default-empty'
+        default_empty.mkdir(parents=True, exist_ok=True)
+        custom_udd = self.root / 'Custom Doubao Data'
+        conv_id = '38461955058608130'
+        main_sys = custom_udd / 'Profile 2' / '.doubao' / 'agent_mode' / 'workspace' / '.sessions' / conv_id / 'agents' / 'm_0cwrsiLmeWt' / 'system'
+        sub_sys = custom_udd / 'Profile 2' / '.doubao' / 'agent_mode' / 'workspace' / '.sessions' / conv_id / 'agents' / 'w_sub1' / 'system'
+        main_sys.mkdir(parents=True, exist_ok=True)
+        sub_sys.mkdir(parents=True, exist_ok=True)
+
+        now = time.time()
+        created_dt = datetime.fromtimestamp(now - 90, tz=timezone.utc)
+        turn_dt = datetime.fromtimestamp(now - 60, tz=timezone.utc)
+        t1_start = datetime.fromtimestamp(now - 55).astimezone()
+        t1_end = datetime.fromtimestamp(now - 52.5).astimezone()
+        t2_start = datetime.fromtimestamp(now - 50).astimezone()
+        t2_end = datetime.fromtimestamp(now - 46.0).astimezone()
+        end_dt = datetime.fromtimestamp(now - 40)
+
+        (main_sys / 'assignment.md').write_text(
+            f'# Assignment\n- Agent ID: m_0cwrsiLmeWt\n- Role: main\n- Assigned by: user\n'
+            f'- Created: {created_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")}123Z\n\n'
+            f'## [{created_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")}123Z] 需求\n你好\n'
+            f'## [{turn_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")}456Z] 需求\n帮我检索一下本机文件\n',
+            encoding='utf-8',
+        )
+        (sub_sys / 'assignment.md').write_text(
+            '# Assignment\n- Agent ID: w_sub1\n- Role: worker\n- Assigned by: m_0cwrsiLmeWt\n',
+            encoding='utf-8',
+        )
+
+        traj_lines = [
+            {'role': 'assistant', 'content': '你好！有什么可以帮你的吗？'},
+            {'role': 'user', 'content': '帮我检索一下本机文件'},
+            {
+                'role': 'assistant',
+                'content': '我先快速扫一下本机常用目录',
+                'tool_calls': [
+                    {'id': 'tc-ok-1', 'type': 'function', 'function': {'name': 'PowerShell', 'arguments': {'command': 'Get-ChildItem', 'description': '统计常用目录文件数量'}}},
+                    {'id': 'tc-fail-2', 'type': 'function', 'function': {'name': 'PowerShell', 'arguments': {'command': 'Get-Item Z:\\nope', 'description': '检查不存在路径'}}},
+                ],
+            },
+            {'role': 'tool', 'tool_call_id': 'tc-ok-1', 'content': "Command 'Get-ChildItem' exited with code 0. stdout: Desktop 22 files"},
+            {'role': 'tool', 'tool_call_id': 'tc-fail-2', 'content': "Command 'Get-Item Z:\\nope' exited with code 1. stderr: not found"},
+        ]
+        write_jsonl(main_sys / 'trajectory.jsonl', traj_lines)
+        write_jsonl(sub_sys / 'trajectory.jsonl', [{'role': 'user', 'content': 'subtask'}])
+
+        infra_dir = custom_udd / 'sdk_storage' / 'log' / 'agent_infra'
+        infra_dir.mkdir(parents=True, exist_ok=True)
+        (infra_dir / 'agent_infra_20261225_100.log').write_text('\n'.join([
+            f'[{t1_start.isoformat(timespec="milliseconds")}](100|1)[I][agent_infra_object.cpp:63] agent_infra invoke, method=local_runtime:shell:run_task, sdk_call_id={{"conversation_id":"{conv_id}","tcid":"tc-ok-1"}}, task_id=55',
+            f'[{t1_end.isoformat(timespec="milliseconds")}](100|1)[I][agent_infra.cpp:110] agent_infra invoke result, task_id=55, result_bytes=200, ok=true, category=0, code=0, sub_code=0',
+            f'[{t2_start.isoformat(timespec="milliseconds")}](100|1)[I][agent_infra_object.cpp:63] agent_infra invoke, method=local_runtime:shell:run_task, sdk_call_id={{"conversation_id":"{conv_id}","tcid":"tc-fail-2"}}, task_id=56',
+            f'[{t2_end.isoformat(timespec="milliseconds")}](100|1)[I][agent_infra.cpp:110] agent_infra invoke result, task_id=56, result_bytes=50, ok=false, category=1, code=1, sub_code=0',
+        ]) + '\n', encoding='utf-8')
+
+        fe_log = custom_udd / 'sdk_storage' / 'log' / f'saman_frontend_{end_dt.year}.{end_dt.strftime("%m%d")}.0.log'
+        send_dt = datetime.fromtimestamp(now - 60)
+        fe_log.write_text('\n'.join([
+            f'[9708:1:{send_dt.strftime("%m%d/%H%M%S")}.100:INFO:FRONTEND(0)] "[webview][flow-web][logifier-report]: {json.dumps({"eventName": "on_message_sending_start", "meta": {"conversation_id": conv_id}})}"',
+            f'[9708:1:{end_dt.strftime("%m%d/%H%M%S")}.200:INFO:FRONTEND(0)] "[webview][flow-web][logifier-report]: {json.dumps({"eventName": "on_message_session_end", "meta": {"conversation_id": conv_id, "receive_message_id": "m1", "agent_error": "0", "receive_err": "", "cancel_source": ""}})}"',
+        ]) + '\n', encoding='utf-8')
+
+        adapter = LA.Adapter(
+            'doubao', '豆包', ('Doubao.exe',), 'Doubao',
+            root=default_empty, sessions_subdir='',
+            session_glob='*/.doubao/agent_mode/workspace/.sessions/*/agents/*/system/trajectory.jsonl',
+            kind='Desktop',
+        )
+        proc_map = {
+            'doubao': {
+                'running': True, 'pids': [9708], 'main_pid': 9708,
+                'exe': r'D:\Apps\Doubao\Application\app\Doubao.exe',
+                'exes': [r'D:\Apps\Doubao\Application\app\Doubao.exe'],
+                'started_at': now - 300, 'session_ids': set(),
+                'user_data_dirs': [str(custom_udd)],
+            }
+        }
+        svc = LA.LiveAgentService(adapters=(adapter,), interval=999)
+        with mock.patch.object(LA, 'discover_processes', return_value=proc_map):
+            svc.refresh_once()
+        snap = svc.snapshot()
+        by_sid = {a['session_id']: a for a in snap['agents']}
+        self.assertIn(conv_id, by_sid)
+        self.assertIn(f'{conv_id}:w_sub1', by_sid)
+
+        main = by_sid[conv_id]
+        self.assertTrue(main['running'])
+        self.assertEqual(main['title'], '帮我检索一下本机文件')
+        self.assertEqual(main['project'], 'Profile 2')
+        self.assertEqual(main['turns'], 1)
+        self.assertEqual(main['tool_calls'], 2)
+        self.assertEqual(main['tool_successes'], 1)
+        self.assertEqual(main['tool_failures'], 1)
+        self.assertEqual(main['pending'], [])
+        self.assertEqual(main['categories'].get('terminal'), 2)
+        self.assertAlmostEqual(main['tool_busy_seconds'], 6.5, delta=0.15)
+        self.assertAlmostEqual(main['tool_avg_seconds'], 3.25, delta=0.1)
+        self.assertFalse(main['generating'])
+        self.assertEqual(main['api_errors'], 0)
+        self.assertEqual(main['task_error'], '')
+        self.assertIsNone(main['model_tps'])
+        self.assertIsNone(main['last_cache_rate'])
+        self.assertIsNone(main['context_ratio'])
+        # Visible in Live Monitor while Doubao is running
+        selected = LM.select_agent(snap, 'auto', now=now)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected['agent'], 'doubao')
+        # Display root reflects dynamic --user-data-dir
+        self.assertEqual(Path(snap['sources'][0]['root']), custom_udd)
+
+        # Now append a failed turn in saman_frontend with a duplicate launcher echo 0.7s later -> must count api_errors once
+        err_start = datetime.fromtimestamp(now - 20)
+        err_end1 = datetime.fromtimestamp(now - 10)
+        err_end2 = datetime.fromtimestamp(now - 9)
+        with fe_log.open('a', encoding='utf-8') as fh:
+            fh.write(f'[9708:1:{err_start.strftime("%m%d/%H%M%S")}.000:INFO:FRONTEND(0)] "[webview][flow-web][logifier-report]: {json.dumps({"eventName": "on_message_sending_start", "meta": {"conversation_id": conv_id}})}"\n')
+            fh.write(f'[9708:1:{err_end1.strftime("%m%d/%H%M%S")}.100:INFO:FRONTEND(0)] "[webview][flow-web][logifier-report]: {json.dumps({"eventName": "on_message_session_end", "meta": {"conversation_id": conv_id, "receive_message_id": "m2", "agent_error": "5001", "receive_err": "upstream timeout", "cancel_source": ""}})}"\n')
+            fh.write(f'[9708:1:{err_end2.strftime("%m%d/%H%M%S")}.800:INFO:FRONTEND(0)] "[webview][flow-web][logifier-report]: {json.dumps({"eventName": "on_message_session_end", "meta": {"conversation_id": conv_id, "receive_message_id": "m2", "agent_error": "0", "receive_err": "", "cancel_source": ""}})}"\n')
+        with mock.patch.object(LA, 'discover_processes', return_value=proc_map):
+            svc.refresh_once()
+            svc.refresh_once()
+        err_snap = {a['session_id']: a for a in svc.snapshot()['agents']}[conv_id]
+        self.assertEqual(err_snap['status'], 'timeout')
+        self.assertEqual(err_snap['api_errors'], 1)
+        self.assertIn('upstream timeout', err_snap['task_error'])
+
+    def test_standard_env_data_roots_and_generic_tool_role(self):
+        from unittest import mock
+        import agent_registry as AR
+
+        codex_env = self.root / 'env-codex'
+        claude_env = self.root / 'env-claude'
+        pi_env = self.root / 'env-pi-agent'
+        xdg_data = self.root / 'env-xdg-data'
+        doubao_env = self.root / 'env-doubao'
+        for d in (codex_env / 'sessions' / '2026' / '12' / '25', claude_env / 'projects', pi_env / 'sessions' / 'proj', xdg_data / 'opencode', doubao_env):
+            d.mkdir(parents=True, exist_ok=True)
+        (pi_env / 'models.json').write_text(json.dumps({
+            'providers': {'custom': {'models': [{'id': 'beam-custom', 'contextWindow': 524288}]}}
+        }), encoding='utf-8')
+        write_jsonl(pi_env / 'sessions' / 'proj' / '2026-12-25_pi-env-sess.jsonl', [
+            {'type': 'model_change', 'timestamp': time.time() - 10, 'modelId': 'beam-custom'},
+            {'type': 'message', 'timestamp': time.time() - 5, 'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'hello env pi'}]}},
+        ])
+
+        env_patch = {
+            'CODEX_HOME': str(codex_env),
+            'CLAUDE_CONFIG_DIR': str(claude_env),
+            'PI_CODING_AGENT_DIR': str(pi_env),
+            'XDG_DATA_HOME': str(xdg_data),
+            'DOUBAO_USER_DATA_DIR': str(doubao_env),
+        }
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            by_key = {a.key: a for a in LA.ADAPTERS}
+            self.assertEqual(by_key['codex'].data_root, codex_env)
+            self.assertEqual(by_key['claude'].data_root, claude_env)
+            self.assertEqual(by_key['pi'].data_root, pi_env)
+            self.assertEqual(by_key['pi'].sessions_root, pi_env / 'sessions')
+            self.assertEqual(by_key['opencode'].data_root, xdg_data / 'opencode')
+            self.assertEqual(LA.pi_model_window(pi_env, 'beam-custom'), 524288)
+            self.assertEqual(AR._env_data_root('doubao'), doubao_env)
+
+            # LiveAgentService scans PI_CODING_AGENT_DIR/sessions automatically
+            svc = LA.LiveAgentService(adapters=(by_key['pi'],), interval=999)
+            with mock.patch.object(LA, 'discover_processes', return_value={'pi': {'running': True, 'pids': [1], 'main_pid': 1, 'exe': 'pi.exe', 'exes': ['pi.exe'], 'session_ids': set(), 'user_data_dirs': []}}):
+                svc.refresh_once()
+            pi_agents = svc.snapshot()['agents']
+            self.assertEqual(len(pi_agents), 1)
+            self.assertEqual(pi_agents[0]['title'], 'hello env pi')
+            self.assertEqual(pi_agents[0]['context_window'], 524288)
+
+        # Generic adapter handles OpenAI Chat role='tool' + tool_call_id cleanly
+        now = time.time()
+        gen_adapter = LA.Adapter('custom-chat', 'Custom Chat', ('custom.exe',), '.custom', root=self.root / 'custom-chat')
+        g_path = self.root / 'custom-chat' / 'sessions' / 'c1.jsonl'
+        write_jsonl(g_path, [
+            {'role': 'user', 'timestamp': now - 10, 'content': 'run check'},
+            {'role': 'assistant', 'timestamp': now - 8, 'tool_calls': [
+                {'id': 'c-1', 'type': 'function', 'function': {'name': 'bash', 'arguments': {'cmd': 'ls'}}},
+                {'id': 'c-2', 'type': 'function', 'function': {'name': 'bash', 'arguments': {'cmd': 'bad'}}},
+            ]},
+            {'role': 'tool', 'timestamp': now - 6, 'tool_call_id': 'c-1', 'content': "Command 'ls' exited with code 0. stdout: ok"},
+            {'role': 'tool', 'timestamp': now - 4, 'tool_call_id': 'c-2', 'content': "Command 'bad' exited with code 2. stderr: boom"},
+        ])
+        st = LA.SessionState(gen_adapter, g_path, 'demo', 'c1')
+        st.read_new()
+        snap = st.snapshot(now, running=True, process_running=True)
+        self.assertEqual(snap['tool_calls'], 2)
+        self.assertEqual(snap['tool_successes'], 1)
+        self.assertEqual(snap['tool_failures'], 1)
+        self.assertEqual(snap['pending'], [])
+
+    def test_workbuddy_v5_app_process_and_model_calls_duration(self):
+        by_key = {a.key: a for a in LA.ADAPTERS}
+        self.assertIn('WorkBuddy-app.exe', by_key['workbuddy'].process_names)
+        self.assertIn('WorkBuddyAI-app.exe', by_key['workbuddy-ai'].process_names)
+        ch_wb, _, _ = LA._classify_runtime_channel(
+            by_key['workbuddy'], [r'D:\app\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe']
+        )
+        self.assertEqual(ch_wb, 'desktop')
+        ch_wbai, _, _ = LA._classify_runtime_channel(
+            by_key['workbuddy-ai'], [r'D:\app\WorkBuddyAI\versions\5.12.5\WorkBuddyAI-app.exe']
+        )
+        self.assertEqual(ch_wbai, 'desktop')
+
+        # WorkBuddy 5.13.2 rawUsage.model_calls[].duration_ms produces exact model_last_tps
+        wb_root = self.root / 'wb-v5'
+        wb_path = wb_root / 'projects' / 'demo' / 'wb-sess.jsonl'
+        now = time.time()
+        write_jsonl(wb_path, [
+            {'type': 'message', 'role': 'user', 'timestamp': now - 10,
+             'providerData': {'startsNewUserRequest': True},
+             'content': [{'type': 'input_text', 'text': 'check files'}]},
+            {'type': 'function_call', 'timestamp': now - 5, 'callId': 'c1', 'name': 'Bash',
+             'arguments': {'cmd': 'dir'},
+             'providerData': {
+                 'model': 'deepseek-v4.1-flash', 'messageId': 'm1',
+                 'rawUsage': {
+                     'prompt_tokens': 35000, 'completion_tokens': 350,
+                     'prompt_tokens_details': {'cached_tokens': 28000},
+                     'model_calls': [{'attempt_no': 1, 'duration_ms': 3500, 'result': 'success', 'output_tokens': 350}],
+                 },
+             }},
+            {'type': 'function_call_result', 'timestamp': now - 3, 'callId': 'c1', 'status': 'success', 'output': 'ok'},
+        ])
+        wb_ad = LA.Adapter('workbuddy', 'WorkBuddy', ('WorkBuddy.exe', 'WorkBuddy-app.exe'), '.workbuddy', root=wb_root)
+        st = LA.SessionState(wb_ad, wb_path, 'demo', 'wb-sess')
+        st.read_new()
+        snap = st.snapshot(now, running=True, process_running=True)
+        self.assertAlmostEqual(snap['model_last_tps'], 100.0, places=2)
+        self.assertAlmostEqual(snap['last_cache_rate'], 0.8, places=4)
 
 
 if __name__ == '__main__':

@@ -17,11 +17,11 @@ This directory bundles two MIT-licensed open-source reference fingerprint banks 
 - **SHA-256**: `6dbf15a693deabfc36c4dfab9da64e9cdeee518f54eecf9cc69567ff5af26723` (78,722 bytes)
 
 ## 3. `shared_detector.bin` & `dubias_demo_samples.json`
-- **Upstream Repository**: `Ikaleio/dubias` (`data/shared_detector.bin` + 4 holdout sample groups from `holdout/samples.jsonl`, commit `63661b98e1581599a4b3483aa328bba97e4483e9`)
-- **Dataset Provenance**: `shared-detector-v2` built `2026-12-14T11:57:33.071Z`, covering 83 flagship 2026 models including `deepseek-v4.1-flash-1214` (ds1214), `deepseek-v4.1-flash-1017`, `gpt-6.3-astra`, `gemini-4-neon/hydrogen/carbon/argon`, `claude-opus-5.5`, `qwen4-max`, `glm-5.4`.
+- **Upstream Repository**: `Ikaleio/dubias` (`data/shared_detector.bin` at commit `fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08`, plus 4 holdout sample groups from `holdout/samples.jsonl` at commit `63661b98e1581599a4b3483aa328bba97e4483e9`)
+- **Dataset Provenance**: `shared-detector-v2` built `2026-12-22T07:32:45.044Z`, covering 89 flagship 2026 models including `deepseek-v4.1-flash-1214` (ds1214), `deepseek-v4.1-flash-1017`, `gpt-6.3-astra`, `gemini-4-neon/hydrogen/carbon/argon`, `gemini-helium`, `claude-opus-5.6`, `claude-sonnet-5.6`, `claude-opus-5.5`, `qwen4-max`, `glm-5.4`, `kimi-k3.2-flash`, `mistral-5-flash/nano`.
 - **License**: MIT License
-- **Git Blob SHA**: `906d817913d325daa6c9f04b9a1459ed3ebd9287`
-- **SHA-256**: `37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7` (6,880,204 bytes)
+- **Git Blob SHA**: `093977f2109f835a92df8a9dbc63ba6a3950e202`
+- **SHA-256**: `3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82` (13,127,708 bytes)
 
 
 ## 4. `dubias_retest_samples.json`
@@ -29,7 +29,7 @@ This directory bundles two MIT-licensed open-source reference fingerprint banks 
 - SHA-256 `7d108ddc90b2d622701679f5d42cc89fcbc543a587c3fa7f8acb7ee620086af9`.
 
 ## 5. `kbf-brief.json`
-- Abbreviated and reformatted by Agent Bench from KBF Authors, 2026, `Ooo0ption/KBF` probes/reference_202611 at commit `2f495483b60587aefb9a782bf3cb4c820d61ce1c`. 35 references, up to three name/value pairs per selected domain. Full details in [KBF-NOTICE.md](KBF-NOTICE.md). The Apache-2.0 license is included in [KBF-LICENSE.txt](KBF-LICENSE.txt).
-- SHA-256 `bde39fab56a36277e0d164fe41ddb7afe155b25432b353b02de46aeaf10ed7f0`.
+- Abbreviated and reformatted by Agent Bench from KBF Authors, 2026, `Ooo0ption/KBF` `probes/reference` at commit `00e2dd0a4b28601913d43449fbd0575e62c4e553`. 38 references (including `openai/gpt-6.3-astra`, `z-ai/glm-5.4`, `moonshotai/kimi-k3.1-pro`), up to three name/value pairs per selected domain. Full details in [KBF-NOTICE.md](KBF-NOTICE.md). The Apache-2.0 license is included in [KBF-LICENSE.txt](KBF-LICENSE.txt).
+- SHA-256 `d2cc2cd0ce83e431e93e229311cea214d647cf1000fb1f2897613b91bd3d770b`.
 
 Equivalent tool choices, local task scoring, paired summaries and record export use new Agent Bench implementations. No upstream AgentProv, BFCL, Inspect AI or EvalSig executables or full datasets are distributed here.

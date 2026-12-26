@@ -327,15 +327,18 @@ def evidence(run):
     """Public projection for export; deliberately omit transport, headers, text and errors."""
     fields=('id','timestamp','engine','mode','profile','claimedModel','claimedRef','simulated','verdict',
             'verdictLabel','summary','samplesValid','samplesRequested','topMatches','referenceDigest',
-            'checks','challengeEvidence','mixScreen','audit','rankMargin','routingFlag','protocol',
+            'checks','extraChecks','challengeEvidence','mixScreen','audit','rankMargin','routingFlag','protocol',
             'observations','referenceSource','profileLabel','referenceSet','simScenario','referenceMode',
             'setupDigest','claimStatus','claimedMatch','threshold','openSetRejected','sampling',
-            'calibration','tokenizerDigest','scorerDigest','canSnapshot','pairedComparison')
+            'calibration','tokenizerDigest','scorerDigest','canSnapshot','pairedComparison','confounderWarning')
     result={key:run[key] for key in fields if key in run}
     if 'observations' in result:
         result['observations']=public_observations(result['observations'])
     if result.get('audit'):
         result['audit']=dict(result['audit'],observations=public_observations(result['audit']['observations']))
+    if isinstance(run.get('specificAudit'), dict):
+        import specific_probes as SP
+        result['specificAudit'] = SP.build_public_evidence(run['specificAudit'])
     tok=run.get('tokenizer') or {}
     result['tokenizer']={k:tok[k] for k in ('supported','baselines','repeatCounts','repeatChanges','repeatIncomplete','unknown','baselineDrift') if k in tok}
     result['schema']=VERSION
@@ -565,9 +568,13 @@ def _batch_zero_failure_message(
             return f'首批请求均失败（HTTP {code}）{suffix}，请核对模型名、协议或端点，未继续联检。'
         return f'首批请求均失败（HTTP {code}）{suffix}，上游服务异常，未继续联检。'
     statuses = {x.get('status') for x in observations}
+    if 'tls' in statuses:
+        return '首批请求 TLS 证书校验失败，请检查系统证书信任或目标站点证书链，未继续联检。'
+    if statuses <= {'invalid_response', 'protocol'} and statuses:
+        return '首批请求返回无效或异常协议响应（空内容/非法载荷），未继续联检。'
     if statuses == {'timeout'}:
         return '首批请求均超时（>55s），上游响应过慢，未继续联检。'
-    if 'timeout' in statuses and statuses <= {'timeout', 'transport', 'http'}:
+    if 'timeout' in statuses and statuses <= {'timeout', 'transport', 'http', 'tls', 'protocol', 'invalid_response'}:
         return '首批请求均失败（含超时与网络中断），未继续联检。'
     if statuses == {'truncated'}:
         return '首批请求输出均被截断，未获得完整数列，未继续联检。'
@@ -625,6 +632,13 @@ def six(owner,p,allow_network,progress,cancel):
                                    timeout=55,deadline=deadline,single_attempt=True,session_id=session,**opts)
         except TimeoutError:
             resp=dict(failure='timeout',timedOut=True)
+        except PB.ProbeTlsError:
+            resp=dict(failure='tls')
+            closed = True
+        except PB.ProbeInvalidResponseError:
+            resp=dict(failure='invalid_response')
+        except PB.ProbeProtocolError:
+            resp=dict(failure='protocol')
         except Exception as exc:
             # Never retain upstream error bodies or credentials in stored observations.
             http_err = _extract_http_error(exc, api_key)
@@ -661,7 +675,7 @@ def six(owner,p,allow_network,progress,cancel):
             outputs=list(ex.map(number,enumerate(cases)))
         batches.append(owner.dubias.analyze_outputs(outputs,allow_partial=True))
         if no == 0 and not batches[0]['used_outputs'] and observations and all(
-            x.get('status') in ('http', 'transport', 'timeout', 'truncated') for x in observations
+            x.get('status') in ('http', 'transport', 'tls', 'protocol', 'invalid_response', 'timeout', 'truncated') for x in observations
         ):
             raise ValueError(_batch_zero_failure_message(observations, error_details))
 
@@ -763,5 +777,58 @@ def six(owner,p,allow_network,progress,cancel):
         watch(run,'响应名称变化','同一声明返回多个模型名。需排除别名和多版本部署，不能单独判定混切。')
     if run.get('verdict')=='MATCHED_CLAIMED':
         run['summary']='两批数值首选与声明参考相容。其余测试分别判读，不排除低比例分流。'
+
+    # Optional Model-Specific Multimodal & Context Pollution extension (off by default, preserves 5-check contract)
+    inc_specific = bool(p.get('includeSpecific', False))
+    inc_pollution = bool(p.get('includePollution', False))
+    if (inc_specific or inc_pollution) and not closed:
+        import specific_probes as SP
+        spec_sim_map = {
+            'gpt63_match': 'astra63_native_clean',
+            'gemini4_neon_match': 'gemini4_native_clean',
+            'ds1214_stale_1017': 'deepseek_v41_vs_v32',
+            'ds1214_triple': 'reverse_proxy_polluted',
+        }
+        spec_payload = {
+            'mode': 'http',
+            'protocol': protocol,
+            'endpoint': endpoint,
+            'apiKey': api_key,
+            'model': model,
+            'seed': seed,
+            'includeMultimodal': inc_specific,
+            'includePollution': inc_pollution,
+            'includeNegativeBoundary': bool(p.get('includeNegativeBoundary', False)),
+            'allowFilesApi': bool(p.get('allowFilesApi', False)),
+            'simScenario': str(p.get('specificSimScenario') or spec_sim_map.get(scenario, 'astra63_native_clean')) if sim else '',
+        }
+        spec_res = SP.run_specific_suite(
+            spec_payload,
+            allow_network=allow_network,
+            cancel_event=cancel,
+        )
+        run['specificAudit'] = spec_res
+        extra_checks = []
+        if inc_specific:
+            extra_checks.append({
+                'name': '特定模态能力',
+                'value': spec_res.get('capabilityLabel') or '已核验',
+                'note': spec_res.get('summary') or '',
+                'tone': spec_res.get('capabilityTone') or 'muted',
+                'level': '模拟' if sim else '实测',
+            })
+        if inc_pollution:
+            pol = spec_res.get('pollution') or {}
+            extra_checks.append({
+                'name': '上下文纯净度',
+                'value': pol.get('verdictLabel') or '已核验',
+                'note': pol.get('summary') or '',
+                'tone': pol.get('tone') or 'muted',
+                'level': '模拟' if sim else '实测',
+            })
+        run['extraChecks'] = extra_checks
+        if spec_res.get('confounderWarning'):
+            run['confounderWarning'] = spec_res['confounderWarning']
+
     finish(owner,run)
     return run

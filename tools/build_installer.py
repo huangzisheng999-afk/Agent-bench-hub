@@ -21,8 +21,12 @@ import tempfile
 import urllib.request
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from packaging.tags import sys_tags
-from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+try:
+    from packaging.tags import sys_tags
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+except ModuleNotFoundError:
+    from pip._vendor.packaging.tags import sys_tags
+    from pip._vendor.packaging.utils import InvalidWheelFilename, parse_wheel_filename
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -97,12 +101,16 @@ def create_icon(path: Path) -> None:
     image.save(path, format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)])
 
 
-def collect_payload_files(include_host: bool) -> list[tuple[Path, str]]:
+def collect_payload_files(include_host: bool, *, require_extras: bool = False) -> list[tuple[Path, str]]:
     names = list(release_files('runtime', root=ROOT, include_host=include_host))
     seen = {name.casefold() for name in names}
     for name in INSTALLER_EXTRAS:
+        if name.casefold() in seen:
+            continue
         path = ROOT / name
-        if name.casefold() in seen or not path.exists():
+        if not path.exists():
+            if require_extras:
+                raise FileNotFoundError('Missing required installer asset: ' + name)
             continue
         if not path.is_file() or path.resolve(strict=True) != path:
             raise ValueError('Invalid installer asset: ' + name)
@@ -114,6 +122,19 @@ def collect_payload_files(include_host: bool) -> list[tuple[Path, str]]:
 def host_is_complete() -> bool:
     host_dir = ROOT / 'host'
     return all((host_dir / name).is_file() for name in HOST_FILES)
+
+
+def host_is_stale() -> bool:
+    exe = ROOT / 'host' / 'BenchWebViewHost.exe'
+    if not exe.is_file():
+        return True
+    exe_mtime = exe.stat().st_mtime
+    inputs = (
+        ROOT / 'host' / 'BenchWebViewHost.cs',
+        ROOT / 'host' / 'build.ps1',
+        ROOT / 'app' / 'agent-bench.ico',
+    )
+    return any(p.is_file() and p.stat().st_mtime > exe_mtime for p in inputs)
 
 
 def build_host() -> None:
@@ -335,6 +356,57 @@ def stage_embedded_python(staging: Path, embedded_zip: Path, wheelhouse: Path) -
         detail = (result.stderr + '\n' + result.stdout).strip()
         raise SystemExit(f'Failed to populate embedded Python site-packages:\n{detail}')
 
+    # Remove pip-generated console launcher EXEs under site-packages/bin (and Scripts) that
+    # embed build-host absolute python.exe shebangs (P1-02); AgentBench invokes python.exe directly.
+    import csv
+    import io
+    pruned_norm_paths: set[str] = set()
+    pruned_dirs: list[Path] = [
+        (site_packages / 'bin').resolve(),
+        (site_packages / 'Scripts').resolve(),
+        (python_dir / 'bin').resolve(),
+        (python_dir / 'Scripts').resolve(),
+    ]
+    for launcher_dir in (site_packages / 'bin', site_packages / 'Scripts', python_dir / 'bin', python_dir / 'Scripts'):
+        if launcher_dir.is_dir():
+            for item in launcher_dir.rglob('*'):
+                if item.is_file():
+                    pruned_norm_paths.add(os.path.normcase(str(item.resolve())))
+            shutil.rmtree(launcher_dir, ignore_errors=True)
+    for record_file in site_packages.glob('*.dist-info/RECORD'):
+        try:
+            raw_text = record_file.read_text(encoding='utf-8')
+            rows = list(csv.reader(io.StringIO(raw_text)))
+            cleaned_rows: list[list[str]] = []
+            changed = False
+            for row in rows:
+                if not row:
+                    continue
+                rel_entry = row[0].strip()
+                resolved_entry = (site_packages / rel_entry).resolve()
+                norm_entry = os.path.normcase(str(resolved_entry))
+                rel_parts = [p.lower() for p in Path(rel_entry.replace('\\', '/')).parts]
+                is_launcher_rel = (
+                    ('bin' in rel_parts or 'scripts' in rel_parts)
+                    and not resolved_entry.exists()
+                )
+                is_pruned = (
+                    norm_entry in pruned_norm_paths
+                    or any(norm_entry.startswith(os.path.normcase(str(pd)) + os.sep) for pd in pruned_dirs)
+                    or is_launcher_rel
+                )
+                if is_pruned:
+                    changed = True
+                    continue
+                cleaned_rows.append(row)
+            if changed:
+                out_buf = io.StringIO()
+                writer = csv.writer(out_buf, lineterminator='\n')
+                writer.writerows(cleaned_rows)
+                record_file.write_text(out_buf.getvalue(), encoding='utf-8')
+        except OSError:
+            pass
+
     # Ensure pywin32 runtime DLLs are loadable directly alongside python.exe/pythonw.exe.
     pywin32_sys = site_packages / 'pywin32_system32'
     if pywin32_sys.is_dir():
@@ -358,6 +430,11 @@ def stage_embedded_python(staging: Path, embedded_zip: Path, wheelhouse: Path) -
     # Strip any stray bytecode caches to keep payload compact and deterministic.
     for cache_dir in list(python_dir.rglob('__pycache__')):
         shutil.rmtree(cache_dir, ignore_errors=True)
+    for pyc_file in list(python_dir.rglob('*.pyc')):
+        try:
+            pyc_file.unlink()
+        except OSError:
+            pass
 
     # Verify the staged embedded runtime in a clean minimal environment.
     embedded_exe = python_dir / 'python.exe'
@@ -371,8 +448,10 @@ def stage_embedded_python(staging: Path, embedded_zip: Path, wheelhouse: Path) -
         clean_env['USERPROFILE'] = probe_home
         clean_env['AGENT_BENCH_HOME'] = os.path.join(probe_home, 'bench-home')
         probe = (
-            'import sys, struct, fastapi, uvicorn, websockets, PIL, psutil, win32cred, pywintypes; '
+            'import pathlib, ssl, sys, struct, fastapi, uvicorn, websockets, PIL, psutil, win32cred, pywintypes, truststore, certifi; '
             'assert sys.version_info[:2] == (3, 14) and struct.calcsize("P") == 8; '
+            'tctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT); '
+            'assert pathlib.Path(certifi.where()).is_file(); '
             'from backend_server import BenchBackendState; '
             's = BenchBackendState(use_live_host=False, initial_season="winter", initial_weather="snowy", '
             'auto_weather=False, allow_geo_sync=False, installed=True); '
@@ -381,7 +460,7 @@ def stage_embedded_python(staging: Path, embedded_zip: Path, wheelhouse: Path) -
             'print("EMBEDDED_PYTHON_OK", sys.executable)'
         )
         check = subprocess.run(
-            [str(embedded_exe), '-E', '-s', '-X', 'utf8', '-c', probe],
+            [str(embedded_exe), '-B', '-E', '-s', '-X', 'utf8', '-c', probe],
             cwd=str(staging), env=clean_env, capture_output=True, text=True, timeout=60,
         )
     if check.returncode != 0:
@@ -396,7 +475,7 @@ def stage_payload(staging: Path, version: str, icon: Path,
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
-    files = collect_payload_files(include_host=host_is_complete())
+    files = collect_payload_files(include_host=host_is_complete(), require_extras=True)
     for source, arcname in files:
         destination = staging / Path(arcname)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -427,6 +506,13 @@ def stage_payload(staging: Path, version: str, icon: Path,
 
 
 def zip_staging(staging: Path, zip_path: Path) -> None:
+    for cache_dir in list(staging.rglob('__pycache__')):
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    for pyc_file in list(staging.rglob('*.pyc')):
+        try:
+            pyc_file.unlink()
+        except OSError:
+            pass
     files = sorted(p for p in staging.rglob('*') if p.is_file())
     with ZipFile(zip_path, 'w', compression=ZIP_DEFLATED, compresslevel=6) as archive:
         for path in files:
@@ -447,24 +533,198 @@ def compile_installer(payload_zip: Path, icon: Path, output: Path) -> None:
         '/r:System.IO.Compression.dll',
         '/r:System.IO.Compression.FileSystem.dll',
         f'/resource:{payload_zip},AgentBenchPayload.zip',
-        str(source),
     ]
+    logo_png = ROOT / 'web' / 'agent-bench-icon.png'
+    if logo_png.is_file():
+        cmd.append(f'/resource:{logo_png},AgentBenchLogo.png')
+    taskbar_ico = ROOT / 'app' / 'agent-bench.ico'
+    if taskbar_ico.is_file():
+        cmd.append(f'/resource:{taskbar_ico},AgentBenchTaskbar.ico')
+    cmd.append(str(source))
     result = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if result.returncode != 0:
         detail = (result.stdout + '\n' + result.stderr).strip()
         raise SystemExit(f'Installer compilation failed:\n{detail}')
 
 
+def verify_release_artifacts(
+    setup_path: Path,
+    portable_path: Path,
+    checksums_path: Path,
+    *,
+    expected_version: str,
+    require_embedded_python: bool = False,
+) -> dict[str, object]:
+    """Post-build integrity gate verifying manifest, required runtime modules, and embedded Python."""
+    errors: list[str] = []
+    if not setup_path.is_file():
+        errors.append(f'Missing installer executable: {setup_path}')
+    if not portable_path.is_file():
+        errors.append(f'Missing portable zip: {portable_path}')
+    if not checksums_path.is_file():
+        errors.append(f'Missing checksums file: {checksums_path}')
+    if errors:
+        raise SystemExit('Release gate failed:\n' + '\n'.join(errors))
+
+    # Verify SHA256SUMS.txt matches actual files
+    sum_lines = [ln.strip() for ln in checksums_path.read_text('utf-8').splitlines() if ln.strip()]
+    expected_sums = {
+        setup_path.name: _sha256(setup_path),
+        portable_path.name: _sha256(portable_path),
+    }
+    found_sums: dict[str, str] = {}
+    for ln in sum_lines:
+        parts = ln.split('  ', 1)
+        if len(parts) == 2:
+            found_sums[parts[1].strip()] = parts[0].strip().lower()
+    for fname, digest in expected_sums.items():
+        if found_sums.get(fname) != digest:
+            errors.append(f'SHA256SUMS mismatch for {fname}')
+
+    with ZipFile(portable_path, 'r') as archive:
+        names = set(archive.namelist())
+        if 'install-manifest.json' not in names:
+            errors.append('Missing install-manifest.json in portable zip')
+            manifest = {}
+        else:
+            manifest = json.loads(archive.read('install-manifest.json').decode('utf-8'))
+
+        if manifest.get('version') != expected_version:
+            errors.append(f"Manifest version mismatch: {manifest.get('version')} != {expected_version}")
+
+        required_entries = (
+            'run_demo.py',
+            'backend_server.py',
+            'app/agent_registry.py',
+            'app/bench_core.py',
+            'app/tls_http.py',
+            'app/agent_discovery/__init__.py',
+            'app/agent_discovery/resolver.py',
+            'app/agent_discovery/validation.py',
+            'app/agent_discovery/catalog.py',
+            'web/index.html',
+            'web/app.js',
+            'web/discovery.js',
+            'requirements.txt',
+            'version.py',
+        )
+        for req in required_entries:
+            if req not in names:
+                errors.append(f'Missing required payload file: {req}')
+
+        forbidden_prefixes = ('Microsoft/', '.git/', 'build/', 'dist/', '.venv/')
+        leaked = [n for n in names if n.startswith(forbidden_prefixes)]
+        if leaked:
+            errors.append(f'Forbidden/private paths leaked into archive: {leaked[:5]}')
+
+        pyc_leaks = [n for n in names if '__pycache__/' in n or n.lower().endswith('.pyc')]
+        if pyc_leaks:
+            errors.append(f'Stray bytecode cache leaked into archive ({len(pyc_leaks)}): {pyc_leaks[:5]}')
+
+        launcher_leaks = [
+            n for n in names
+            if n.startswith('python/Lib/site-packages/bin/') or n.startswith('python/Scripts/')
+        ]
+        if launcher_leaks:
+            errors.append(f'Non-portable pip launcher binaries leaked into archive ({len(launcher_leaks)}): {launcher_leaks[:6]}')
+
+        # Verify *.dist-info/RECORD files do not retain stale entries pointing to pruned launchers or missing files
+        import csv as _csv
+        import io as _io
+        import posixpath as _posixpath
+        stale_records: list[str] = []
+        for n in sorted(names):
+            if n.startswith('python/Lib/site-packages/') and n.endswith('.dist-info/RECORD'):
+                try:
+                    rec_text = archive.read(n).decode('utf-8', errors='replace')
+                    for row in _csv.reader(_io.StringIO(rec_text)):
+                        if not row:
+                            continue
+                        rel = row[0].strip().replace('\\', '/')
+                        if not rel:
+                            continue
+                        target_arc = _posixpath.normpath(_posixpath.join('python/Lib/site-packages', rel))
+                        if target_arc.endswith('/RECORD'):
+                            continue
+                        if ('/bin/' in target_arc or '/Scripts/' in target_arc or target_arc.startswith('bin/') or target_arc.startswith('Scripts/')) and target_arc not in names:
+                            stale_records.append(f'{n} -> {rel}')
+                            if len(stale_records) >= 10:
+                                break
+                except Exception:
+                    pass
+            if len(stale_records) >= 10:
+                break
+        if stale_records:
+            errors.append(f'Stale dist-info RECORD launcher entries found ({len(stale_records)}): {stale_records[:6]}')
+
+        # Deep host-path leak scan across ALL archive entries (binaries & text, UTF-8 & UTF-16LE)
+        host_markers: list[tuple[str, bytes]] = []
+        raw_patterns = ['agent-bench-stage-']
+        for env_val in (os.environ.get('USERPROFILE'), str(Path.home()), str(ROOT), str(Path(sys.executable).parent)):
+            if env_val and len(env_val) >= 6:
+                norm = env_val.rstrip('\\/')
+                for variant in (norm, norm.replace('\\', '/'), norm.replace('\\', '\\\\')):
+                    if variant not in raw_patterns:
+                        raw_patterns.append(variant)
+        for pat in raw_patterns:
+            low = pat.lower()
+            host_markers.append((pat, low.encode('utf-8', errors='ignore')))
+            host_markers.append((pat + ' (utf-16le)', low.encode('utf-16le', errors='ignore')))
+
+        path_leaks: list[str] = []
+        for n in sorted(names):
+            raw = archive.read(n)
+            raw_lower = raw.lower()
+            for label, needle in host_markers:
+                if needle and needle in raw_lower:
+                    path_leaks.append(f'{n} ({label})')
+                    break
+            if len(path_leaks) >= 10:
+                break
+        if path_leaks:
+            errors.append(f'Host/staging path leaked into archive: {path_leaks}')
+
+        if require_embedded_python:
+            if manifest.get('embeddedPython') is not True:
+                errors.append('Manifest embeddedPython is not True')
+            if manifest.get('embeddedPythonVersion') != EMBEDDED_PYTHON_VERSION:
+                errors.append(
+                    f"Manifest embeddedPythonVersion mismatch: {manifest.get('embeddedPythonVersion')} != {EMBEDDED_PYTHON_VERSION}"
+                )
+            for py_req in ('python/python.exe', 'python/pythonw.exe', f'python/python{PYTHON_VERSION[0]}{PYTHON_VERSION[1]}._pth'):
+                if py_req not in names:
+                    errors.append(f'Missing embedded Python runtime file: {py_req}')
+            if not any(n.startswith('python/Lib/site-packages/fastapi/') for n in names):
+                errors.append('Embedded Python site-packages missing fastapi')
+            if portable_path.stat().st_size < 30 * 1024 * 1024:
+                errors.append(f'Portable zip unexpectedly small for embedded Python build: {portable_path.stat().st_size} bytes')
+            if setup_path.stat().st_size < 30 * 1024 * 1024:
+                errors.append(f'Installer exe unexpectedly small for embedded Python build: {setup_path.stat().st_size} bytes')
+
+    if errors:
+        raise SystemExit('Release gate verification FAILED:\n  - ' + '\n  - '.join(errors))
+    return {
+        'ok': True,
+        'entryCount': len(names),
+        'manifest': manifest,
+        'checksums': expected_sums,
+    }
+
+
 def build(version: str, output_dir: Path, skip_host: bool = False,
+          rebuild_host: bool = False,
           with_wheels: bool = False, refresh_wheels: bool = False,
           wheelhouse_dir: Path | None = None,
           with_embedded_python: bool = False,
           refresh_embedded_python: bool = False,
-          embedded_python_zip: Path | None = None) -> dict[str, object]:
+          embedded_python_zip: Path | None = None,
+          release_gate: bool = False) -> dict[str, object]:
     if sys.platform != 'win32':
         raise SystemExit('The Windows installer can only be built on Windows.')
     _require_target_builder()
-    if not skip_host and not host_is_complete():
+    if release_gate and not with_embedded_python:
+        raise SystemExit('--release-gate requires --with-embedded-python so release packages are self-contained.')
+    if not skip_host and (rebuild_host or not host_is_complete() or host_is_stale()):
         build_host()
     include_host = host_is_complete()
     if not include_host:
@@ -520,21 +780,32 @@ def build(version: str, output_dir: Path, skip_host: bool = False,
         f'{_sha256(setup_path)}  {setup_name}\n'
         f'{_sha256(portable_path)}  {portable_name}\n'
     )
-    (output_dir / 'SHA256SUMS.txt').write_text(checksums, encoding='utf-8')
+    checksums_path = output_dir / 'SHA256SUMS.txt'
+    checksums_path.write_text(checksums, encoding='utf-8')
+    gate_info = verify_release_artifacts(
+        setup_path,
+        portable_path,
+        checksums_path,
+        expected_version=version,
+        require_embedded_python=bool(with_embedded_python or release_gate),
+    )
     result = {
         'version': version,
         'installer': str(setup_path),
         'portable': str(portable_path),
-        'checksums': str(output_dir / 'SHA256SUMS.txt'),
+        'checksums': str(checksums_path),
         'installerBytes': setup_path.stat().st_size,
         'portableBytes': portable_path.stat().st_size,
         'hasHost': include_host,
         'offlineWheels': wheelhouse is not None and resolved_embedded_zip is None,
         'embeddedPython': resolved_embedded_zip is not None,
+        'gatePassed': gate_info['ok'],
+        'archiveEntries': gate_info['entryCount'],
     }
     print(f"Installer: {setup_path} ({result['installerBytes']:,} bytes)", flush=True)
     print(f"Portable:  {portable_path} ({result['portableBytes']:,} bytes)", flush=True)
     print(f"Checksums: {result['checksums']}", flush=True)
+    print(f"Gate OK:   entries={result['archiveEntries']} embeddedPython={result['embeddedPython']}", flush=True)
     return result
 
 
@@ -544,6 +815,8 @@ def main() -> None:
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'dist')
     parser.add_argument('--skip-host', action='store_true',
                         help='Do not run host/build.ps1; package existing host files if complete')
+    parser.add_argument('--rebuild-host', action='store_true',
+                        help='Force running host/build.ps1 even if host files already exist')
     parser.add_argument('--with-wheels', action='store_true',
                         help='Bundle Python wheels so installation can run offline')
     parser.add_argument('--refresh-wheels', action='store_true',
@@ -556,17 +829,21 @@ def main() -> None:
                         help='Re-download the official embedded Python archive')
     parser.add_argument('--embedded-python-zip', type=Path,
                         help='Use an existing verified embedded Python 3.14 x64 zip archive')
+    parser.add_argument('--release-gate', action='store_true',
+                        help='Enforce strict release gate (requires embedded Python and full runtime verification)')
     args = parser.parse_args()
     if args.wheelhouse_dir and not (args.with_wheels or args.with_embedded_python):
         parser.error('--wheelhouse-dir requires --with-wheels or --with-embedded-python')
     if args.embedded_python_zip and not args.with_embedded_python:
         parser.error('--embedded-python-zip requires --with-embedded-python')
     build(args.version, args.output_dir.resolve(), skip_host=args.skip_host,
+          rebuild_host=args.rebuild_host,
           with_wheels=args.with_wheels, refresh_wheels=args.refresh_wheels,
           wheelhouse_dir=args.wheelhouse_dir,
           with_embedded_python=args.with_embedded_python,
           refresh_embedded_python=args.refresh_embedded_python,
-          embedded_python_zip=args.embedded_python_zip)
+          embedded_python_zip=args.embedded_python_zip,
+          release_gate=args.release_gate)
 
 
 if __name__ == '__main__':

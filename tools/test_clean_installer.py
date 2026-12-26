@@ -106,6 +106,10 @@ def verify_installer(setup_exe: Path) -> None:
                 boot = json.loads(resp.read().decode('utf-8'))
             assert boot['installed'] is True
             assert boot['useLiveHost'] is True
+            assert boot['season'] == 'winter'
+            assert boot['weather'] == 'snowy'
+            assert boot['snowChristmas'] is True
+            assert boot['autoWeather'] is False
             assert boot['monitor']['view'] is None
             assert boot['agentMonitor']['rows'] == []
             assert boot['fingerprint']['probeRuns'] == []

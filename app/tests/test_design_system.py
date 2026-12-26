@@ -135,7 +135,6 @@ def test_shared_button_primitives_implement_full_five_state_matrix():
     finally:
         for child in list(root.winfo_children()):
             child.destroy()
-        root.destroy()
 
 
 def test_guarded_components_have_no_frozen_color_imports_or_stray_hex():

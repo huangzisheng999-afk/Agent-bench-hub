@@ -12,6 +12,29 @@ python.exe -X utf8 tools/build_installer.py --skip-host
 
 安装包构建输出到已被 Git 忽略的 `dist/`。测试需要可用的本机回环端口，不需要供应商密钥。发布检查读取 Git 暂存区而非工作区，检查常见隐私文件、疑似密钥和 6 份参考数据的 SHA-256，不能代替人工审查。更新数据时请一并核对来源、许可、摘要和回归结果。CI 另外使用 Node.js 做语法检查，并编译原生窗口；发布工作流在 `v*` 标签上附加安装包与校验文件。
 
+## 图标规范与测试验收要求
+
+项目同时维护两套品牌图标，**不可混用或互相覆盖**：
+
+- **详细图标**（多环仪表盘 + 指针，高细节，适合大尺寸展示）：
+  - 文件：`installer/AgentBench.ico`（安装器构建时复制为安装根目录 `AgentBench.ico`；源码运行下保留在 `installer/AgentBench.ico`）。
+  - 使用位置：**桌面快捷方式 / 开始菜单快捷方式**（`installer_support.py`、`installer/AgentBenchInstaller.cs`）与安装向导程序图标。
+- **极简图标**（分段外弧 + 简洁内弧指针，小尺寸清晰度优先）：
+  - 文件：`app/agent-bench.ico`（含 16/24/32/48/64/128/256 多分辨率帧）与透明底 `web/agent-bench-icon.png`。
+  - 使用位置：
+    - 窗口左上角侧边栏品牌标识（`Agent Bench` 左侧）：`web/agent-bench-icon.png`；
+    - Windows **任务栏 / 窗口图标**（`run_demo.py --icon`、`app/app.py`、`host/BenchWebViewHost.exe` 内嵌 `/win32icon`）：`app/agent-bench.ico`；
+    - 浏览器标签页 `/favicon.ico`：`app/agent-bench.ico`。
+
+**测试与验收清单**：
+
+1. **文件分离校验**：确认 `installer/AgentBench.ico`（详细图标）与 `app/agent-bench.ico`（极简图标）内容不同，且均为有效的多分辨率 `.ico`（至少包含 16、32、48、256 尺寸）。
+2. **快捷方式验收**：检查桌面快捷方式的 `IconLocation` 指向 `AgentBench.ico`（安装版根目录）或 `installer/AgentBench.ico`（源码运行），桌面显示为**详细图标**。
+3. **运行界面与任务栏验收**：重启应用（如修改了 `host/build.ps1` 需先关闭运行中的窗口并重新执行 `.\host\build.ps1`），目视确认两处均显示为**极简图标**：
+   - 应用窗口左上角 `Agent Bench` 左侧图标；
+   - Windows 任务栏中正在运行的 `Agent Bench` 窗口图标。
+4. **自动化回归**：运行 `pytest -q tests_release.py`（含 `test_icon_assignment_contract` 与 `test_favicon_assets_and_empty_home`）。
+
 ## 代码地图
 
 - `run_demo.py` 决定启动模式，`backend_server.py` 组织临时会话、API、WebSocket 与前端资源。

@@ -1,0 +1,283 @@
+{
+  "schema": "agent-bench-model-profiles-v1",
+  "specVersion": "2026-12-25",
+  "verifiedAt": "2026-12-25",
+  "cleanOverheadBaselines": {
+    "openai": {
+      "openai": [7, 22],
+      "responses": [8, 32]
+    },
+    "google": {
+      "gemini": [2, 18],
+      "openai": [4, 24]
+    },
+    "anthropic": {
+      "anthropic": [8, 22],
+      "openai": [8, 26]
+    },
+    "deepseek": {
+      "openai": [4, 20],
+      "responses": [6, 28]
+    },
+    "qwen": {
+      "openai": [6, 24],
+      "responses": [8, 30]
+    },
+    "zhipu": {
+      "openai": [6, 24]
+    },
+    "moonshot": {
+      "openai": [6, 24]
+    },
+    "xai": {
+      "openai": [6, 24],
+      "responses": [8, 30]
+    },
+    "minimax": {
+      "openai": [6, 24]
+    },
+    "stepfun": {
+      "openai": [6, 24]
+    },
+    "tencent": {
+      "openai": [6, 24]
+    },
+    "default": {
+      "openai": [5, 25],
+      "responses": [8, 32],
+      "anthropic": [8, 24],
+      "gemini": [2, 18]
+    }
+  },
+  "profiles": [
+    {
+      "id": "gpt-6.3-astra",
+      "displayName": "GPT-6.3 Astra",
+      "family": "openai",
+      "vendorName": "OpenAI",
+      "patterns": ["^gpt-?6\\.3-?astra", "^6\\.3-?astra$"],
+      "preferredProtocols": ["responses", "openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "native",
+        "video": "native",
+        "av_sync": "native",
+        "pdf": "native"
+      },
+      "primitives": [
+        "responses.input_audio",
+        "responses.video_read",
+        "files_api",
+        "reasoning.effort",
+        "usage.input_tokens_details.audio_tokens"
+      ],
+      "recommendedProbes": ["image", "audio", "video_av_sync", "pdf", "primitives"],
+      "negativeBoundaryProbes": [],
+      "downgradeTargets": ["gpt-6.2-astra", "gpt-6-luna", "gpt-5.5"],
+      "distinguishesNote": "原生声学音频 + 原生音画视频 / Responses video_read 区分前代 6.2 Astra / 6 Luna / 5.5 与无声视频模型",
+      "confidence": "official",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "displayName": "GPT-6.2 Astra / Sol / 6 Luna",
+      "family": "openai",
+      "vendorName": "OpenAI",
+      "patterns": ["^gpt-?6\\.2-", "^gpt-?6\\.1-", "^gpt-?6-(luna|sol|astra)", "^gpt-?5\\.[456]"],
+      "preferredProtocols": ["responses", "openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "none",
+        "video": "none",
+        "av_sync": "none",
+        "pdf": "native"
+      },
+      "primitives": ["responses.input_image", "responses.input_file", "reasoning.effort"],
+      "recommendedProbes": ["image", "pdf", "primitives"],
+      "negativeBoundaryProbes": ["audio"],
+      "downgradeTargets": ["gpt-4o", "gpt-5.4"],
+      "distinguishesNote": "无原生音频与音画同步，可作为 6.3 Astra 的代际分界与纯文本模型对照",
+      "confidence": "official",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "gemini-4-flagship",
+      "displayName": "Gemini 4 Neon / Carbon / Hydrogen / Helium",
+      "family": "google",
+      "vendorName": "Google",
+      "patterns": ["^gemini-?4-?(neon|carbon|hydrogen|argon|helium)", "^gemini-?helium$", "^gemini-?3\\.[5678]-", "^gemini-?2\\.5-"],
+      "preferredProtocols": ["gemini", "openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "native",
+        "video": "native",
+        "av_sync": "native",
+        "pdf": "native"
+      },
+      "primitives": [
+        "gemini.generateContent",
+        "gemini.inline_data",
+        "usageMetadata.promptTokensDetails",
+        "usageMetadata.thoughtsTokenCount"
+      ],
+      "deprecatedAliases": {
+        "gemini-4-argon": "gemini-4-carbon"
+      },
+      "recommendedProbes": ["image", "audio", "video_av_sync", "pdf", "primitives"],
+      "negativeBoundaryProbes": [],
+      "downgradeTargets": ["claude-opus-5.5", "deepseek-v4.1-flash-1214", "qwen4-max"],
+      "distinguishesNote": "Gemini 原生全模态混排 + promptTokensDetails 模态分类计量；兄弟档位仍联动 Dubias 数值指纹区分",
+      "confidence": "official",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "claude-5.5-family",
+      "displayName": "Claude 5.6 / 5.5 (Opus / Sonnet / Haiku)",
+      "family": "anthropic",
+      "vendorName": "Anthropic",
+      "patterns": ["^claude-(opus|sonnet|haiku)-?5\\.[56]", "^claude-(opus|sonnet|fable)-?5(\\.[012])?$", "^claude-(opus|sonnet|haiku)-?4\\.[5678]"],
+      "preferredProtocols": ["anthropic", "openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "none",
+        "video": "none",
+        "av_sync": "none",
+        "pdf": "native"
+      },
+      "primitives": [
+        "anthropic.document_pdf",
+        "anthropic.image",
+        "anthropic.thinking",
+        "usage.cache_creation_input_tokens"
+      ],
+      "recommendedProbes": ["image", "pdf", "primitives"],
+      "negativeBoundaryProbes": ["audio"],
+      "downgradeTargets": ["qwen3.8-omni-flash", "gemini-4-neon", "gpt-6.3-astra"],
+      "distinguishesNote": "反向边界强杀手：原生视觉 PDF 识破 pdftotext 外挂；若原生音频通过则高度疑似异质套壳",
+      "confidence": "official",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "displayName": "DeepSeek V4.1 Flash (1214 / 1017)",
+      "family": "deepseek",
+      "vendorName": "DeepSeek",
+      "patterns": ["^deepseek-v4(\\.1)?-(flash|pro)", "^ds-?(1214|1017)$", "^deepseek-(1214|flash)"],
+      "preferredProtocols": ["openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "none",
+        "video": "none",
+        "av_sync": "none",
+        "pdf": "protocol_dependent"
+      },
+      "primitives": [
+        "deepseek.vit_image",
+        "message.reasoning_content",
+        "usage.prompt_cache_hit_tokens"
+      ],
+      "recommendedProbes": ["image", "primitives"],
+      "negativeBoundaryProbes": ["audio", "video_av_sync"],
+      "downgradeTargets": ["deepseek-v3.2"],
+      "distinguishesNote": "原生 ViT 图像一眼区分纯文本降代 deepseek-v3.2；1214 vs 1017 仍联动 Dubias 数值指纹主判",
+      "confidence": "official",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "deepseek-v3.2",
+      "displayName": "DeepSeek V3.2 (纯文本)",
+      "family": "deepseek",
+      "vendorName": "DeepSeek",
+      "patterns": ["^deepseek-v3(\\.2)?$", "^deepseek-(chat|reasoner)$"],
+      "preferredProtocols": ["openai"],
+      "capabilities": {
+        "image": "none",
+        "audio": "none",
+        "video": "none",
+        "av_sync": "none",
+        "pdf": "none"
+      },
+      "primitives": ["message.reasoning_content", "usage.prompt_cache_hit_tokens"],
+      "recommendedProbes": ["primitives"],
+      "negativeBoundaryProbes": ["image"],
+      "downgradeTargets": [],
+      "distinguishesNote": "纯文本基线：若能直接看懂无字随机几何图，提示存在外挂视觉预处理或异质替换",
+      "confidence": "official",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "qwen3.8-omni-flash",
+      "displayName": "Qwen 3.8 Omni Flash",
+      "family": "qwen",
+      "vendorName": "Alibaba Qwen",
+      "patterns": ["^qwen.*omni"],
+      "preferredProtocols": ["openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "native",
+        "video": "native",
+        "av_sync": "native",
+        "pdf": "limited"
+      },
+      "primitives": ["openai.input_audio", "openai.video_url"],
+      "recommendedProbes": ["image", "audio", "video_av_sync"],
+      "negativeBoundaryProbes": [],
+      "downgradeTargets": ["qwen4-max", "qwen3.8-flash"],
+      "distinguishesNote": "全模态声学与音画同步，可与同厂非 Omni 型号（Qwen4 Max / Qwen3.8 Flash）明确区分",
+      "confidence": "official",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "vision-video-flagships",
+      "displayName": "视觉+无声视频旗舰 (Qwen4 / GLM-5.4 / Kimi K3.1 / Grok 4.7 / MiniMax M4 / Step 5)",
+      "family": "qwen",
+      "vendorName": "Multi-Vendor Video-Vision",
+      "patterns": [
+        "^qwen4-",
+        "^qwen3\\.8-(max|flash|27b)",
+        "^glm-?5\\.[234]",
+        "^kimi-?k3",
+        "^grok-?4\\.[567]",
+        "^minimax-?m[34]",
+        "^step-?5"
+      ],
+      "preferredProtocols": ["openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "none",
+        "video": "native",
+        "av_sync": "none",
+        "pdf": "protocol_dependent"
+      },
+      "primitives": ["openai.image_url", "openai.video_url"],
+      "recommendedProbes": ["image", "video_av_sync"],
+      "negativeBoundaryProbes": ["audio"],
+      "downgradeTargets": ["deepseek-v4.1-flash-1214", "hy4", "claude-opus-5.5"],
+      "distinguishesNote": "视频画面时序通过、声学音画同步不通过——一眼区分纯图模型与全音画模型",
+      "confidence": "observed",
+      "verifiedAt": "2026-12-25"
+    },
+    {
+      "id": "hy4-family",
+      "displayName": "Tencent Hunyuan Hy4 / Hy4 Flash",
+      "family": "tencent",
+      "vendorName": "Tencent Hunyuan",
+      "patterns": ["^hy4(-flash|-preview)?$"],
+      "preferredProtocols": ["openai"],
+      "capabilities": {
+        "image": "native",
+        "audio": "none",
+        "video": "none",
+        "av_sync": "none",
+        "pdf": "limited"
+      },
+      "primitives": ["openai.image_url"],
+      "recommendedProbes": ["image"],
+      "negativeBoundaryProbes": ["audio", "video_av_sync"],
+      "downgradeTargets": ["deepseek-v3.2"],
+      "distinguishesNote": "原生图像理解，无原生音视频同步",
+      "confidence": "observed",
+      "verifiedAt": "2026-12-25"
+    }
+  ]
+}

@@ -31,7 +31,7 @@ def test_invalid_models_before_transport(monkeypatch, url):
         probes.fetch_endpoint_models(endpoint=url, allow_network=False)
 
 
-def test_launch_default_is_offline_in_empty_tree(monkeypatch):
+def test_launch_default_is_offline_in_empty_tree(monkeypatch, tmp_path):
     import run_demo
     import backend_server
     calls = []
@@ -39,6 +39,7 @@ def test_launch_default_is_offline_in_empty_tree(monkeypatch):
     def start(**kw):
         calls.append(kw)
         raise Halt
+    monkeypatch.setattr(run_demo, "DEMO", tmp_path)
     monkeypatch.setattr(backend_server, "BenchBackendState", start)
     for args in ([], ["--demo"], ["--installed"], ["--live"]):
         monkeypatch.setattr(sys, "argv", ["run_demo.py", *args])
@@ -52,8 +53,12 @@ def test_launch_default_is_offline_in_empty_tree(monkeypatch):
     assert installed_opts["installed"] is True
     assert installed_opts["use_live_host"] is True
     assert installed_opts["allow_geo_sync"] is True
+    assert installed_opts["auto_weather"] is False
+    assert (installed_opts["initial_season"], installed_opts["initial_weather"]) == ("winter", "snowy")
     assert not installed_opts["is_capture"]
     assert calls[3]["use_live_host"] and not calls[3]["installed"]
+    assert (calls[3]["initial_season"], calls[3]["initial_weather"]) == ("winter", "snowy")
+    assert calls[3]["auto_weather"] is False
 
 
 def test_favicon_assets_and_empty_home():
@@ -128,6 +133,54 @@ def test_reject_forged_partial_even_with_rehashed_envelope(tmp_path,monkeypatch)
     rec['canSnapshot']=False
     rec['calibration']['quality']='ok'
     with pytest.raises(ValueError,match='质量'):verify()
+
+
+def test_icon_assignment_contract(tmp_path):
+    """Detailed icon belongs on shortcuts/installer; minimalist icon belongs on sidebar, taskbar/window, and favicon."""
+    import struct
+    import installer_support
+
+    def ico_sizes(path: Path) -> set[tuple[int, int]]:
+        data = path.read_bytes()
+        reserved, kind, count = struct.unpack_from('<HHH', data, 0)
+        assert reserved == 0 and kind == 1 and count >= 6, path
+        sizes: set[tuple[int, int]] = set()
+        for idx in range(count):
+            w, h = struct.unpack_from('<BB', data, 6 + idx * 16)
+            sizes.add((w or 256, h or 256))
+        return sizes
+
+    minimal_ico = ROOT / 'app' / 'agent-bench.ico'
+    detailed_ico = ROOT / 'installer' / 'AgentBench.ico'
+    sidebar_png = ROOT / 'web' / 'agent-bench-icon.png'
+    assert minimal_ico.is_file() and detailed_ico.is_file() and sidebar_png.is_file()
+    assert minimal_ico.read_bytes() != detailed_ico.read_bytes()
+    required = {(16, 16), (32, 32), (48, 48), (256, 256)}
+    assert required <= ico_sizes(minimal_ico)
+    assert required <= ico_sizes(detailed_ico)
+
+    index_html = (ROOT / 'web' / 'index.html').read_text('utf-8')
+    assert 'class="brand-badge-img" src="/static/agent-bench-icon.png"' in index_html
+
+    run_demo_src = (ROOT / 'run_demo.py').read_text('utf-8')
+    assert "'--icon', str(APP / 'agent-bench.ico')" in run_demo_src
+
+    host_build = (ROOT / 'host' / 'build.ps1').read_text('utf-8')
+    pos_minimal = host_build.find(r"app\agent-bench.ico")
+    pos_detailed = host_build.find(r"installer\AgentBench.ico")
+    assert 0 <= pos_minimal < pos_detailed
+
+    # Shortcut helper must prefer the detailed icon over app/agent-bench.ico.
+    (tmp_path / 'run_demo.py').write_text('', encoding='utf-8')
+    (tmp_path / 'installer').mkdir()
+    (tmp_path / 'app').mkdir()
+    (tmp_path / 'installer' / 'AgentBench.ico').write_bytes(b'detailed')
+    (tmp_path / 'app' / 'agent-bench.ico').write_bytes(b'minimal')
+    spec = installer_support.launcher_command(tmp_path)
+    assert Path(spec['icon']) == tmp_path / 'installer' / 'AgentBench.ico'
+    (tmp_path / 'AgentBench.ico').write_bytes(b'detailed-installed')
+    spec_installed = installer_support.launcher_command(tmp_path)
+    assert Path(spec_installed['icon']) == tmp_path / 'AgentBench.ico'
 
 
 def test_release_allowlist_excludes_local_state():

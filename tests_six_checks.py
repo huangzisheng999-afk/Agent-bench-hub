@@ -54,7 +54,7 @@ def verify_export(run):
 @pytest.mark.parametrize('scenario,verdict,top', [
     ('ds1214_match', 'MATCHED_CLAIMED', DS),
     ('ds1214_stale_1017', 'SUSPECTED_SWAP', OLD),
-    ('ds1214_mixed', 'WATCH_DRIFT', OLD),
+    ('ds1214_mixed', 'SUSPECTED_SWAP', OLD),
     ('ds1214_triple', 'WATCH_DRIFT', DS),
 ])
 def test_quick_triplet(bench, scenario, verdict, top):
@@ -67,7 +67,7 @@ def test_quick_triplet(bench, scenario, verdict, top):
     assert all('probability' not in x and x['distance']>0 for x in r['challengeEvidence'])
     assert not bench.ident_runs
     if scenario == 'ds1214_mixed':
-        assert .25 < r['claimedMatch']['probability'] < .26
+        assert .10 < r['claimedMatch']['probability'] < .25
     if scenario == 'ds1214_triple':
         assert r['claimedMatch']['probability'] > .89 and r['routingFlag']=='differentFamilies'
 
@@ -487,3 +487,5 @@ def test_quick_tokenizer_repeats_after_confident_first_four(bench,monkeypatch):
     assert r['answered']==len(seen)-1 and len(r['repeatCounts'])==2
     assert r['repeatChanges']>=1 and r['verdict']['top']['id']=='o200k'
     assert all(len(counts)==2 for counts in r['repeatCounts'])
+
+

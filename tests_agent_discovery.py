@@ -405,10 +405,168 @@ def test_uninstall_registry_discovery_and_verified_cli_flags():
             AR.set_discovered_for_test(prev)
 
 
+def test_tool_call_pairing_and_error_parsing():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        # 1. Kimi: toolCallId pairing + nested result.isError + turn.ended cleanup
+        k_file = root / 'wire.jsonl'
+        k_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'time': 1000, 'type': 'context.append_loop_event', 'event': {
+                'type': 'tool.call', 'toolCallId': 'call_k1', 'name': 'Bash', 'args': {'command': 'ls'}}},
+            {'time': 1001, 'type': 'context.append_loop_event', 'event': {
+                'type': 'tool.result', 'toolCallId': 'call_k1', 'result': {'output': 'ok', 'isError': False}}},
+            {'time': 1002, 'type': 'context.append_loop_event', 'event': {
+                'type': 'tool.call', 'toolCallId': 'call_k2', 'name': 'Bash', 'args': {'command': 'ssh'}}},
+            {'time': 1003, 'type': 'context.append_loop_event', 'event': {
+                'type': 'tool.result', 'toolCallId': 'call_k2', 'result': {'output': 'timeout', 'isError': True}}},
+            {'time': 1004, 'type': 'context.append_loop_event', 'event': {
+                'type': 'tool.call', 'toolCallId': 'call_k3', 'name': 'Bash', 'args': {'command': 'hang'}}},
+            {'time': 1005, 'type': 'turn.ended', 'reason': 'aborted'},
+        ]) + '\n', encoding='utf-8')
+        k_adapter = LA.Adapter('kimi', 'Kimi Code', ('kimi.exe',), root, '', ())
+        k_state = LA.SessionState(k_adapter, k_file, time.time())
+        k_state.read_new()
+        assert len(k_state.tools) == 3
+        assert k_state.tool_successes == 1
+        assert k_state.tool_failures == 2
+        assert len(k_state._pending) == 0
+
+        # 2. MiniMax: toolCall + role=toolResult pairing
+        m_file = root / 'mm.jsonl'
+        m_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'timestamp': 2000, 'message': {'role': 'assistant', 'content': [
+                {'type': 'toolCall', 'id': 'call_m1', 'name': 'Bash', 'arguments': {'command': 'echo hi'}}]}},
+            {'timestamp': 2001, 'message': {'role': 'toolResult', 'toolCallId': 'call_m1',
+                'isError': False, 'content': [{'type': 'text', 'text': 'hi'}]}},
+            {'timestamp': 2002, 'message': {'role': 'assistant', 'content': [
+                {'type': 'tool_use', 'id': 'call_m2', 'name': 'Bash', 'input': {'command': 'fail'}}]}},
+            {'timestamp': 2003, 'message': {'role': 'toolResult', 'toolCallId': 'call_m2',
+                'isError': True, 'content': 'boom'}},
+        ]) + '\n', encoding='utf-8')
+        m_adapter = LA.Adapter('minimax', 'MiniMax Code', ('minimax.exe',), root, '', ())
+        m_state = LA.SessionState(m_adapter, m_file, time.time())
+        m_state.read_new()
+        assert len(m_state.tools) == 2
+        assert m_state.tool_successes == 1
+        assert m_state.tool_failures == 1
+        assert len(m_state._pending) == 0
+
+        # 3. Generic: toolCallId + nested result.isError
+        g_file = root / 'gen.jsonl'
+        g_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'timestamp': 3000, 'type': 'tool_call', 'toolCallId': 'call_g1', 'name': 'Bash', 'args': {'cmd': 'x'}},
+            {'timestamp': 3001, 'type': 'tool_result', 'toolCallId': 'call_g1',
+             'result': {'output': 'err', 'isError': True}},
+        ]) + '\n', encoding='utf-8')
+        g_adapter = LA.Adapter('custom-x', 'Custom X', ('custom.exe',), root, '', ())
+        g_state = LA.SessionState(g_adapter, g_file, time.time())
+        g_state.read_new()
+        assert len(g_state.tools) == 1
+        assert g_state.tool_successes == 0
+        assert g_state.tool_failures == 1
+        assert len(g_state._pending) == 0
+
+        # 4. Pi: stopReason=aborted closes dangling pending tool call
+        p_file = root / 'pi.jsonl'
+        p_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'timestamp': 4000, 'type': 'message', 'message': {
+                'role': 'assistant', 'stopReason': 'aborted',
+                'content': [{'type': 'toolCall', 'id': 'call_p1', 'name': 'powershell', 'arguments': {}}]}},
+        ]) + '\n', encoding='utf-8')
+        p_adapter = LA.Adapter('pi', 'Pi Desktop', ('pi.exe',), root, '', ())
+        p_state = LA.SessionState(p_adapter, p_file, time.time())
+        p_state.read_new()
+        assert len(p_state.tools) == 1
+        assert p_state.tool_failures == 1
+        assert len(p_state._pending) == 0
+
+        # 5. Codex: task_complete closes dangling pending tool call (e.g. skipped by compaction)
+        c_file = root / 'codex.jsonl'
+        c_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'timestamp': 5000, 'type': 'response_item', 'payload': {
+                'type': 'custom_tool_call', 'call_id': 'call_c1', 'name': 'exec', 'input': 'ls'}},
+            {'timestamp': 5001, 'type': 'event_msg', 'payload': {
+                'type': 'task_complete', 'last_agent_message': 'done'}},
+        ]) + '\n', encoding='utf-8')
+        c_adapter = LA.Adapter('codex', 'Codex', ('codex.exe',), root, '', ())
+        c_state = LA.SessionState(c_adapter, c_file, time.time())
+        c_state.read_new()
+        assert len(c_state.tools) == 1
+        assert c_state.tool_failures == 1
+        assert len(c_state._pending) == 0
+
+        # 6. Copilot (generic dot-events): user.message + tool.execution_start/complete + exitCode
+        cp_file = root / 'events.jsonl'
+        cp_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'timestamp': 6000, 'type': 'user.message', 'data': {'content': 'run probe'}},
+            {'timestamp': 6001, 'type': 'tool.execution_start', 'data': {
+                'toolCallId': 'cp1', 'toolName': 'powershell', 'arguments': {'command': 'echo ok'}}},
+            {'timestamp': 6002, 'type': 'tool.execution_complete', 'data': {
+                'toolCallId': 'cp1', 'success': True, 'shellExecution': {'exitCode': 0}, 'result': {'content': 'ok'}}},
+            {'timestamp': 6003, 'type': 'tool.execution_start', 'data': {
+                'toolCallId': 'cp2', 'toolName': 'powershell', 'arguments': {'command': 'exit 1'}}},
+            {'timestamp': 6004, 'type': 'tool.execution_complete', 'data': {
+                'toolCallId': 'cp2', 'success': True, 'shellExecution': {'exitCode': 1}, 'result': {'content': ''}}},
+            {'timestamp': 6005, 'type': 'session.usage_record', 'data': {
+                'usage': {'model': 'claude-sonnet-4-6', 'responseModel': 'deepseek-v4.1-flash', 'inputTokens': 100, 'outputTokens': 10}}},
+        ]) + '\n', encoding='utf-8')
+        cp_adapter = LA.Adapter('copilot', 'Copilot CLI', ('copilot.exe',), root, '', ())
+        cp_state = LA.SessionState(cp_adapter, cp_file, time.time())
+        cp_state.read_new()
+        assert cp_state.prompts == 1 and cp_state.turns == 1
+        assert len(cp_state.tools) == 2 and cp_state.tool_successes == 1 and cp_state.tool_failures == 1
+        assert cp_state.model == 'deepseek-v4.1-flash'
+        assert len(cp_state._pending) == 0
+
+        # 7. Step (pi parser): non-zero details.execution.exitCode counts as failure
+        s_file = root / 'step.jsonl'
+        s_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'timestamp': 7000, 'type': 'message', 'message': {
+                'role': 'assistant', 'content': [{'type': 'toolCall', 'id': 'st1', 'name': 'run_command', 'arguments': {}}]}},
+            {'timestamp': 7001, 'type': 'message', 'message': {
+                'role': 'toolResult', 'toolCallId': 'st1', 'isError': False,
+                'details': {'execution': {'exitCode': 1}}, 'content': [{'type': 'text', 'text': 'Command exited with code 1'}]}},
+        ]) + '\n', encoding='utf-8')
+        s_adapter = LA.Adapter('step', 'StepCode', ('step.exe',), root, '', ())
+        s_state = LA.SessionState(s_adapter, s_file, time.time())
+        s_state.read_new()
+        assert len(s_state.tools) == 1 and s_state.tool_failures == 1 and len(s_state._pending) == 0
+
+        # 8. DSH: ignores injected <system-reminder> user/message, detects [exit code: 1], closes on turn/end
+        d_file = root / 'dsh.jsonl'
+        d_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'time': 8000, 'type': 'user/message', 'data': {'source': {'kind': 'user'}, 'content': [{'type': 'text', 'text': 'hi'}]}},
+            {'time': 8001, 'type': 'user/message', 'data': {'source': {'kind': 'system'}, 'content': [{'type': 'text', 'text': '<system-reminder>x</system-reminder>'}]}},
+            {'time': 8002, 'type': 'tool/call', 'data': {'callId': 'd1', 'name': 'pwsh', 'arguments': '{}'}},
+            {'time': 8003, 'type': 'tool/result', 'data': {'message': {'source': {'callId': 'd1'}, 'isError': False, 'content': [{'type': 'text', 'text': '(no output)\n[exit code: 1]'}]}}},
+            {'time': 8004, 'type': 'turn/end', 'data': {'turn': 1, 'reason': {'kind': 'completed'}}},
+        ]) + '\n', encoding='utf-8')
+        d_adapter = LA.Adapter('dsh', 'DSH', ('dsh.exe',), root, '', ())
+        d_state = LA.SessionState(d_adapter, d_file, time.time())
+        d_state.read_new()
+        assert d_state.prompts == 1 and d_state.turns == 1
+        assert len(d_state.tools) == 1 and d_state.tool_failures == 1
+        assert d_state.generating is False and len(d_state._pending) == 0
+
+        # 9. TraeCLI (codex parser): standalone "Exit code 1" counts as failure
+        t_file = root / 'trae.jsonl'
+        t_file.write_text('\n'.join(json.dumps(x) for x in [
+            {'timestamp': 9000, 'type': 'response_item', 'payload': {
+                'type': 'function_call', 'call_id': 'tr1', 'name': 'shell', 'arguments': '{"cmd":"exit 1"}'}},
+            {'timestamp': 9001, 'type': 'response_item', 'payload': {
+                'type': 'function_call_output', 'call_id': 'tr1', 'output': 'Exit code 1'}},
+        ]) + '\n', encoding='utf-8')
+        t_adapter = LA.Adapter('trae-cn', 'Trae CN', ('Trae CN.exe',), root, '', ())
+        t_state = LA.SessionState(t_adapter, t_file, time.time())
+        t_state.read_new()
+        assert len(t_state.tools) == 1 and t_state.tool_failures == 1 and len(t_state._pending) == 0
+
+
 if __name__ == '__main__':
     test_discover_catalog_manifest_and_heuristic()
     test_generic_live_session_parser_and_adapter_sync()
     test_bench_core_generic_snapshot_and_runner_execution()
     test_claude_exe_path_distinguishes_desktop_from_cli()
     test_uninstall_registry_discovery_and_verified_cli_flags()
+    test_tool_call_pairing_and_error_parsing()
     print('ALL AGENT DISCOVERY TESTS PASSED')

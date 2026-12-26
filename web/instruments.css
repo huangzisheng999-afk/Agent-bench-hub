@@ -115,7 +115,7 @@
   margin-bottom:7px;
   font-weight:600;
 }
-.cloud-layout-options { display:flex; gap:6px; flex-wrap:wrap; }
+.cloud-layout-options { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
 .cloud-layout-options button {
   color:var(--muted);
   background:transparent;
@@ -126,6 +126,9 @@
   font:inherit;
   font-size:13px;
   cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
 }
 .cloud-layout-options button:hover { background:var(--control-hover); }
 .cloud-layout-options button[aria-pressed=true] {
@@ -133,6 +136,142 @@
   color:var(--primary-strong);
   border-color:var(--border-strong);
   font-weight:700;
+}
+.precip-sep {
+  width:1px;
+  height:18px;
+  background:var(--divider);
+  margin:0 2px;
+  flex:none;
+}
+.hero-title-row {
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:8px;
+}
+.hero-xmas-pill {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  height:23px;
+  padding:0 9px;
+  border-radius:999px;
+  font-size:12px;
+  font-weight:600;
+  background:var(--xmas-berry-soft, #faecea);
+  color:var(--xmas-berry-deep, #922423);
+  border:1px solid var(--xmas-berry-border, #e0b4af);
+}
+.xmas-dress-btn svg {
+  width:16px;
+  height:16px;
+  flex:none;
+  display:block;
+}
+.xmas-dress-btn .hx-leaf {
+  fill:currentColor;
+  fill-opacity:.16;
+  stroke:currentColor;
+  transition:fill 150ms ease, stroke 150ms ease, fill-opacity 150ms ease;
+}
+.xmas-dress-btn .hx-berry {
+  fill:currentColor;
+  stroke:none;
+  transition:fill 150ms ease, stroke 150ms ease;
+}
+.xmas-dress-btn .xmas-check {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:14px;
+  height:14px;
+  border-radius:999px;
+  font-size:10px;
+  line-height:1;
+  margin-left:1px;
+}
+.xmas-dress-btn[aria-pressed="false"] .xmas-check { display:none; }
+.xmas-dress-btn[aria-pressed="true"] {
+  background:var(--xmas-berry-soft, #faecea) !important;
+  color:var(--xmas-berry-deep, #922423) !important;
+  border-color:var(--xmas-berry-border, #e0b4af) !important;
+  font-weight:700;
+}
+.xmas-dress-btn[aria-pressed="true"]:hover {
+  background:color-mix(in srgb, var(--xmas-berry-soft, #faecea) 74%, var(--xmas-berry, #c43c3a) 12%) !important;
+  border-color:color-mix(in srgb, var(--xmas-berry, #c43c3a) 48%, var(--border)) !important;
+}
+.xmas-dress-btn[aria-pressed="true"] .hx-leaf {
+  fill:var(--accent);
+  fill-opacity:1;
+  stroke:var(--primary-strong);
+}
+.xmas-dress-btn[aria-pressed="true"] .hx-berry {
+  fill:var(--xmas-berry, #c43c3a);
+  stroke:var(--xmas-berry-deep, #922423);
+}
+.xmas-dress-btn[aria-pressed="true"] .xmas-check {
+  background:var(--xmas-berry, #c43c3a);
+  color:#ffffff;
+}
+
+/* Minimalist anime Christmas UI shell accents (strictly gated by data-snow-christmas) */
+.xmas-gift-badge {
+  position:absolute;
+  top:-8px;
+  right:-9px;
+  width:20px;
+  height:20px;
+  pointer-events:none;
+  opacity:0;
+  transform:scale(.7) rotate(-14deg);
+  transform-origin:bottom left;
+  filter:drop-shadow(0 1px 1.5px rgba(26,44,36,.22));
+  transition:opacity 200ms ease, transform 260ms cubic-bezier(.34,1.56,.64,1);
+  z-index:2;
+}
+:root[data-snow-christmas] .brand-badge {
+  position:relative;
+  overflow:visible;
+}
+:root[data-snow-christmas] .brand-badge-img {
+  border-radius:9px;
+}
+:root[data-snow-christmas] .xmas-gift-badge {
+  opacity:1;
+  transform:scale(1) rotate(0deg);
+}
+:root[data-snow-christmas] .sidebar-sliding-pill::before {
+  background:var(--xmas-berry, #c43c3a);
+}
+:root[data-snow-christmas] .topbar-theme-chip {
+  border-color:var(--xmas-berry-border, #e0b4af);
+  background:color-mix(in srgb, var(--surface) 84%, var(--xmas-berry-soft, #faecea));
+}
+:root[data-snow-christmas] :is(.hero-stage-card, #page-monitor .gauge-card) {
+  position:relative;
+}
+:root[data-snow-christmas] :is(.hero-stage-card, #page-monitor .gauge-card)::before {
+  content:"";
+  position:absolute;
+  left:20px;
+  right:20px;
+  top:-1px;
+  height:2px;
+  border-radius:2px;
+  background:linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--accent) 46%, transparent) 20%,
+    color-mix(in srgb, var(--xmas-gold, #e6ae3c) 74%, transparent) 50%,
+    color-mix(in srgb, var(--xmas-berry, #c43c3a) 52%, transparent) 80%,
+    transparent 100%
+  );
+  pointer-events:none;
+}
+:root[data-snow-christmas] #mon-tool-bars .tool-line:nth-child(2n) .capsule-fill {
+  background:var(--xmas-berry, #c43c3a);
 }
 @media (max-width:680px) {
   [data-instruments] .hero-stage-right { grid-template-columns:1fr; }

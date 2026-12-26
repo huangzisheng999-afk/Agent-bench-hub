@@ -1,0 +1,359 @@
+{
+  "schema": "agent-bench-media-atoms-v1",
+  "width": 160,
+  "height": 160,
+  "timescale": 16000,
+  "atomDurationTicks": 16384,
+  "videoFrameTicks": 4096,
+  "audioSampleRate": 16000,
+  "audioChannels": 1,
+  "audioFrameTicks": 1024,
+  "avcC_hex": "0142c01effe100166742c01eda0a15a1000003000100000300080f162ea001000468ce3132",
+  "esds_hex": "0000000003808080250001000480808017401500000000005dc0000002710580808005140856e500068080800102",
+  "videoAtoms": {
+    "red_circle": {
+      "id": "red_circle",
+      "color": "red",
+      "shape": "circle",
+      "frames": [
+        {
+          "offset": 0,
+          "size": 2177,
+          "sync": true
+        },
+        {
+          "offset": 2177,
+          "size": 37,
+          "sync": false
+        },
+        {
+          "offset": 2214,
+          "size": 13,
+          "sync": false
+        },
+        {
+          "offset": 2227,
+          "size": 11,
+          "sync": false
+        }
+      ]
+    },
+    "blue_square": {
+      "id": "blue_square",
+      "color": "blue",
+      "shape": "square",
+      "frames": [
+        {
+          "offset": 2238,
+          "size": 933,
+          "sync": true
+        },
+        {
+          "offset": 3171,
+          "size": 11,
+          "sync": false
+        },
+        {
+          "offset": 3182,
+          "size": 11,
+          "sync": false
+        },
+        {
+          "offset": 3193,
+          "size": 11,
+          "sync": false
+        }
+      ]
+    },
+    "green_triangle": {
+      "id": "green_triangle",
+      "color": "green",
+      "shape": "triangle",
+      "frames": [
+        {
+          "offset": 3204,
+          "size": 1822,
+          "sync": true
+        },
+        {
+          "offset": 5026,
+          "size": 45,
+          "sync": false
+        },
+        {
+          "offset": 5071,
+          "size": 11,
+          "sync": false
+        },
+        {
+          "offset": 5082,
+          "size": 11,
+          "sync": false
+        }
+      ]
+    },
+    "yellow_star": {
+      "id": "yellow_star",
+      "color": "yellow",
+      "shape": "star",
+      "frames": [
+        {
+          "offset": 5093,
+          "size": 2547,
+          "sync": true
+        },
+        {
+          "offset": 7640,
+          "size": 60,
+          "sync": false
+        },
+        {
+          "offset": 7700,
+          "size": 11,
+          "sync": false
+        },
+        {
+          "offset": 7711,
+          "size": 11,
+          "sync": false
+        }
+      ]
+    },
+    "purple_diamond": {
+      "id": "purple_diamond",
+      "color": "purple",
+      "shape": "diamond",
+      "frames": [
+        {
+          "offset": 7722,
+          "size": 2286,
+          "sync": true
+        },
+        {
+          "offset": 10008,
+          "size": 56,
+          "sync": false
+        },
+        {
+          "offset": 10064,
+          "size": 14,
+          "sync": false
+        },
+        {
+          "offset": 10078,
+          "size": 11,
+          "sync": false
+        }
+      ]
+    }
+  },
+  "audioAtoms": {
+    "silence": {
+      "id": "silence",
+      "frames": [
+        {
+          "offset": 10089,
+          "size": 4
+        },
+        {
+          "offset": 10093,
+          "size": 4
+        },
+        {
+          "offset": 10097,
+          "size": 4
+        },
+        {
+          "offset": 10101,
+          "size": 4
+        },
+        {
+          "offset": 10105,
+          "size": 4
+        },
+        {
+          "offset": 10109,
+          "size": 4
+        },
+        {
+          "offset": 10113,
+          "size": 4
+        },
+        {
+          "offset": 10117,
+          "size": 4
+        },
+        {
+          "offset": 10121,
+          "size": 4
+        },
+        {
+          "offset": 10125,
+          "size": 4
+        },
+        {
+          "offset": 10129,
+          "size": 4
+        },
+        {
+          "offset": 10133,
+          "size": 4
+        },
+        {
+          "offset": 10137,
+          "size": 4
+        },
+        {
+          "offset": 10141,
+          "size": 4
+        },
+        {
+          "offset": 10145,
+          "size": 4
+        },
+        {
+          "offset": 10149,
+          "size": 4
+        }
+      ]
+    },
+    "high_beep": {
+      "id": "high_beep",
+      "frames": [
+        {
+          "offset": 10153,
+          "size": 4
+        },
+        {
+          "offset": 10157,
+          "size": 199
+        },
+        {
+          "offset": 10356,
+          "size": 374
+        },
+        {
+          "offset": 10730,
+          "size": 377
+        },
+        {
+          "offset": 11107,
+          "size": 176
+        },
+        {
+          "offset": 11283,
+          "size": 177
+        },
+        {
+          "offset": 11460,
+          "size": 146
+        },
+        {
+          "offset": 11606,
+          "size": 51
+        },
+        {
+          "offset": 11657,
+          "size": 306
+        },
+        {
+          "offset": 11963,
+          "size": 281
+        },
+        {
+          "offset": 12244,
+          "size": 141
+        },
+        {
+          "offset": 12385,
+          "size": 196
+        },
+        {
+          "offset": 12581,
+          "size": 166
+        },
+        {
+          "offset": 12747,
+          "size": 4
+        },
+        {
+          "offset": 12751,
+          "size": 4
+        },
+        {
+          "offset": 12755,
+          "size": 4
+        }
+      ]
+    },
+    "low_beep": {
+      "id": "low_beep",
+      "frames": [
+        {
+          "offset": 12759,
+          "size": 4
+        },
+        {
+          "offset": 12763,
+          "size": 204
+        },
+        {
+          "offset": 12967,
+          "size": 423
+        },
+        {
+          "offset": 13390,
+          "size": 458
+        },
+        {
+          "offset": 13848,
+          "size": 383
+        },
+        {
+          "offset": 14231,
+          "size": 263
+        },
+        {
+          "offset": 14494,
+          "size": 247
+        },
+        {
+          "offset": 14741,
+          "size": 172
+        },
+        {
+          "offset": 14913,
+          "size": 309
+        },
+        {
+          "offset": 15222,
+          "size": 219
+        },
+        {
+          "offset": 15441,
+          "size": 137
+        },
+        {
+          "offset": 15578,
+          "size": 273
+        },
+        {
+          "offset": 15851,
+          "size": 162
+        },
+        {
+          "offset": 16013,
+          "size": 109
+        },
+        {
+          "offset": 16122,
+          "size": 4
+        },
+        {
+          "offset": 16126,
+          "size": 4
+        }
+      ]
+    }
+  }
+}

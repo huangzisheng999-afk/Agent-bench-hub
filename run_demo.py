@@ -62,6 +62,17 @@ def read_appearance(path, season, weather):
             level if level in RAIN_LEVELS else 'moderate')
 
 
+def read_snow_christmas(path) -> bool:
+    import json
+    try:
+        saved = json.loads(path.read_text('utf8')) if path else {}
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        return True
+    return saved.get('snowChristmas') is not False
+
+
 def _resolve_port() -> int:
     configured = os.environ.get('AGENT_BENCH_PORT', '').strip()
     if not configured:
@@ -122,15 +133,14 @@ def main():
 
         sys.path[:0] = [str(DEMO), str(APP / 'tests'), str(APP)]
         from backend_server import BenchBackendState, create_app
-        from geo_weather import resolve_season
         import uvicorn
 
         weather_map = {
             'sunny': 'clear-day', 'clear-day': 'clear-day', 'cloudy': 'cloudy', 'rainy': 'rainy',
             'snowy': 'snowy',
         }
-        initial_weather = weather_map.get(args.weather, 'clear-day')
-        initial_season = args.season or ('spring' if (args.capture or args.weather) else resolve_season())
+        initial_weather = weather_map.get(args.weather, 'clear-day' if args.capture else 'snowy')
+        initial_season = args.season or ('spring' if (args.capture or args.weather) else 'winter')
         use_live_host = not (args.demo or args.capture or args.smoke)
         if use_live_host:
             os.environ.setdefault('AGENT_BENCH_PROVIDERS_FILE', str(DEMO / 'custom_providers.json'))
@@ -149,6 +159,7 @@ def main():
         )
         state.cloud_variant = cloud_variant
         state.rain_intensity = rain_intensity
+        state.snow_christmas = read_snow_christmas(pref if interactive else None)
         if interactive: state.preference = pref
         if args.capture and 'fingerprint-six' in args.capture_pages:
             first = None
@@ -189,7 +200,14 @@ def main():
                     pass
                 return
 
-            initial_bg = state._theme_matrix[state.season][state.weather]['bg']
+            _xmas_bg = {
+                'winter': '#f1f5f2', 'spring': '#f3f7f1', 'summer': '#eef6f5', 'autumn': '#f7f3ed',
+            }
+            initial_bg = (
+                _xmas_bg.get(state.season, '#f1f5f2')
+                if state.weather == 'snowy' and state.snow_christmas
+                else state._theme_matrix[state.season][state.weather]['bg']
+            )
             cmd = [
                 str(HOST_EXE),
                 '--url', f'http://127.0.0.1:{port}/',

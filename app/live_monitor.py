@@ -17,8 +17,129 @@ LOOP_WINDOW = 40
 LOOP_SUSPECT = 3
 LOOP_HIGH = 6
 STALL_SECONDS = 120.0
-ENDED_STATUSES = ('ended', 'offline')
+ENDED_STATUSES = ('ended', 'offline', 'completed')
 ABNORMAL_STATUSES = ('error', 'failed', 'timeout', 'cancelled', 'interrupted', 'stalled')
+
+
+def derive_session_state(agent, now=None):
+    """Single source of truth for session status, status_group, and health display.
+
+    Shared by both ``live_monitor.py`` and ``agent_overview.py`` so the two pages
+    never show contradictory outcomes (e.g., failed task shown as '已结束').
+    """
+    if not isinstance(agent, dict):
+        return {
+            'status': 'offline',
+            'status_text': STATUS_TEXT.get('offline', '进程未运行'),
+            'status_group': 'completed',
+            'process_status': 'exited',
+            'task_status': 'idle',
+            'task_error': '',
+            'task_error_code': '',
+            'task_error_kind': '',
+            'health_text': '—',
+            'health_tone': 'unknown',
+            'is_abnormal': False,
+            'is_interrupted': False,
+        }
+    status = str(agent.get('status') or '').strip().lower()
+    task_status = str(agent.get('task_status') or '').strip().lower()
+    process_status = str(agent.get('process_status') or ('running' if agent.get('process_running', agent.get('running')) else 'exited')).strip().lower()
+    raw_task_error = str(agent.get('task_error') or '').strip()
+    task_error_code = str(agent.get('task_error_code') or '').strip()
+    task_error_kind = str(agent.get('task_error_kind') or '').strip()
+
+    # Terminal task failure/timeout/cancellation ALWAYS takes precedence over process exit.
+    effective_status = status
+    if task_status in ('failed', 'timeout', 'cancelled'):
+        effective_status = task_status
+    elif status in ('ended', 'offline') and task_status == 'completed':
+        effective_status = 'completed'
+
+    task_error = raw_task_error or (
+        str(agent.get('last_error') or '').strip()
+        if effective_status in ('error', 'failed', 'timeout', 'cancelled', 'interrupted')
+        else ''
+    )
+
+    ref_now = _number(now)
+    last = _number(agent.get('last_event_at'))
+    idle = max(0.0, ref_now - last) if (ref_now is not None and last is not None) else None
+    pending = agent.get('pending') or []
+    running = bool(agent.get('running'))
+    total = int(agent.get('tool_calls') or 0)
+    repeat = int(agent.get('repeat_calls') or 0)
+    if total >= 8 and repeat >= LOOP_HIGH:
+        loop_state = 'high'
+    elif total >= 8 and repeat >= LOOP_SUSPECT:
+        loop_state = 'suspected'
+    else:
+        loop_state = 'normal'
+    stalled = bool(running and effective_status not in ('idle', 'failed', 'timeout', 'cancelled', 'completed', 'ended', 'offline') and idle is not None and idle >= STALL_SECONDS and not pending)
+
+    is_error_status = effective_status in ('error', 'failed', 'timeout', 'stalled')
+    is_interrupted = effective_status in ('cancelled', 'interrupted')
+    is_abnormal = is_error_status or stalled or loop_state == 'high'
+
+    if effective_status == 'timeout':
+        status_text = '任务超时'
+        health_text, health_tone = '超时', 'error'
+    elif effective_status in ('failed', 'error'):
+        code_suffix = f' ({task_error_code})' if task_error_code and task_error_code not in ('error', 'task_error') else ''
+        status_text = f'任务失败{code_suffix}'
+        health_text = f'异常{code_suffix}'
+        health_tone = 'error'
+    elif is_interrupted:
+        status_text = '任务已取消'
+        health_text, health_tone = '已取消', 'warning'
+    elif loop_state == 'high':
+        status_text = STATUS_TEXT.get(effective_status, effective_status or '—')
+        health_text, health_tone = '高风险循环', 'error'
+    elif loop_state == 'suspected':
+        status_text = STATUS_TEXT.get(effective_status, effective_status or '—')
+        health_text, health_tone = '疑似循环', 'warning'
+    elif stalled:
+        status_text = '停滞'
+        health_text, health_tone = '停滞', 'error'
+    elif effective_status == 'completed':
+        status_text = '任务已完成'
+        health_text, health_tone = '已完成', 'normal'
+    elif running and effective_status not in ENDED_STATUSES:
+        status_text = STATUS_TEXT.get(effective_status, effective_status or '—')
+        health_text, health_tone = ('工具执行', 'normal') if pending else ('正常', 'normal')
+    elif int(agent.get('tool_errors') or 0) > 0:
+        status_text = STATUS_TEXT.get(effective_status, effective_status or '—')
+        health_text, health_tone = f"{int(agent.get('tool_errors') or 0)} 次异常", 'warning'
+    elif effective_status in ENDED_STATUSES or not running:
+        status_text = STATUS_TEXT.get(effective_status, effective_status or '—')
+        health_text, health_tone = '已结束', 'normal'
+    else:
+        status_text = STATUS_TEXT.get(effective_status, effective_status or '—')
+        health_text, health_tone = '—', 'unknown'
+
+    if is_abnormal:
+        group = 'failed'
+    elif is_interrupted:
+        group = 'interrupted'
+    elif running and effective_status not in ENDED_STATUSES:
+        group = 'running'
+    else:
+        group = 'completed'
+
+    return {
+        'status': effective_status or 'offline',
+        'status_text': status_text,
+        'status_group': group,
+        'process_status': process_status,
+        'task_status': task_status or ('running' if group == 'running' else group),
+        'task_error': task_error,
+        'task_error_code': task_error_code,
+        'task_error_kind': task_error_kind,
+        'health_text': health_text,
+        'health_tone': health_tone,
+        'is_abnormal': is_abnormal,
+        'is_interrupted': is_interrupted,
+    }
 
 
 def _snapshot_now(snapshot, now=None):
@@ -31,21 +152,8 @@ def is_abnormal_session(agent, now=None):
     """True when a session is in an error/stalled/interrupted/high-loop state."""
     if not isinstance(agent, dict):
         return False
-    status = str(agent.get('status') or '').strip().lower()
-    if status in ABNORMAL_STATUSES:
-        return True
-    total = int(agent.get('tool_calls') or 0)
-    repeat = int(agent.get('repeat_calls') or 0)
-    if total >= 8 and repeat >= LOOP_HIGH:
-        return True
-    ref_now = _number(now)
-    if ref_now is not None and bool(agent.get('running')) and status != 'idle':
-        last = _number(agent.get('last_event_at'))
-        idle = max(0.0, ref_now - last) if last is not None else None
-        pending = agent.get('pending') or []
-        if idle is not None and idle >= STALL_SECONDS and not pending:
-            return True
-    return False
+    derived = derive_session_state(agent, now=now)
+    return bool(derived['is_abnormal'] or derived['is_interrupted'])
 
 
 def is_live_monitor_eligible(agent, now=None):
@@ -54,8 +162,8 @@ def is_live_monitor_eligible(agent, now=None):
         return False
     if not bool(agent.get('running')):
         return False
-    status = str(agent.get('status') or '').strip().lower()
-    if status in ENDED_STATUSES:
+    derived = derive_session_state(agent, now=now)
+    if derived['status'] in ENDED_STATUSES:
         return False
     return True
 
@@ -334,6 +442,7 @@ def build_view(agent, now=None):
     avg_cache_rate = _number(agent.get('avg_cache_rate'))
     if avg_cache_rate is None and cached_total is not None and input_total > 0 and 0 <= int(cached_total) <= input_total:
         avg_cache_rate = round(min(1.0, max(0.0, float(cached_total) / float(input_total))), 4)
+    derived = derive_session_state(agent, now=now)
     return {
         'source': 'desktop',
         'live': True,
@@ -348,9 +457,16 @@ def build_view(agent, now=None):
         'title': agent.get('title') or agent.get('project') or '未命名会话',
         'model': agent.get('model') or '—',
         'effort': agent.get('effort') or '',
-        'status': agent.get('status') or '',
-        'status_text': STATUS_TEXT.get(agent.get('status'),
-                                       agent.get('status') or '—'),
+        'status': derived['status'],
+        'status_text': derived['status_text'],
+        'status_group': derived['status_group'],
+        'process_status': derived['process_status'],
+        'task_status': derived['task_status'],
+        'task_error': derived['task_error'],
+        'task_error_code': derived['task_error_code'],
+        'task_error_kind': derived['task_error_kind'],
+        'health_text': derived['health_text'],
+        'health_tone': derived['health_tone'],
         'running': running,
         'journal': bool(agent.get('journal')),
         'turns': int(agent.get('turns') or 0),

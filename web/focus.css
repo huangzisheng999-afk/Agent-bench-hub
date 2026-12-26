@@ -29,7 +29,7 @@
 .page-title { font-size: 21px; }
 .app-footer { justify-content: space-between; height: 32px; }
 #footer-status[data-offline="true"] { color: var(--warning); font-weight:700; }
-:is(button,select,[tabindex]):focus-visible,.session-picker:focus-within,.search-pill:focus-within {
+:is(button,select,[tabindex]):focus-visible,.session-picker:focus-within {
   outline: 2px solid var(--accent-text); outline-offset: 2px;
 }
 button:disabled { opacity: .55; cursor: default; }

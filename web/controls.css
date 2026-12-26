@@ -17,8 +17,17 @@
   .agent-card,
   .theme-card,
   .fp-group-model-row,
+  .fp-spec-check-row,
+  .uninstall-check-row,
+  .disc-toggle-row,
+  .disc-toggle-inline,
   .drawer-body summary
 ) { position: relative; }
+
+:where(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) > :not(.press-ripple-layer) {
+  position: relative;
+  z-index: 1;
+}
 
 .press-ripple-layer {
   position: absolute;
@@ -151,12 +160,245 @@ button.soft-btn.primary:disabled {
   box-shadow: none;
 }
 .fp-seg-bar .fp-seg-btn:focus-visible,
+.disc-tabs .disc-tab:focus-visible,
+.disc-channel-bar .disc-chan-btn:focus-visible,
 .sidebar .nav-item:focus-visible { outline-offset: -2px; }
-:root:not(.keyboard) .fp-seg-bar .fp-seg-btn:focus-visible { outline: none; }
+/* Prevent stray browser focus rings after mouse clicks or screenshot/window focus shifts;
+   keyboard navigation (html.keyboard) keeps full focus-visible outlines everywhere. */
+:root:not(.keyboard) :is(
+  button,
+  a,
+  select,
+  summary,
+  [tabindex],
+  .fp-provider-card button,
+  #page-agent .task-table th,
+  #page-agent .task-table tr
+):focus-visible,
+:root:not(.keyboard) .session-picker:focus-within {
+  outline: none;
+}
 .sidebar-sliding-pill { border-color: color-mix(in srgb, var(--accent) 12%, var(--nav-active)); }
+.sidebar-sliding-pill::before { transform-origin: center; }
 .nav-item:enabled:hover .nav-icon { color: var(--accent-text); }
+.nav-icon { overflow: visible; }
+
+/* Sidebar icon active/idle visual states (accessible under reduced motion) */
+.icon-monitor .gauge-track { opacity: 0.32; }
+.icon-monitor .gauge-progress { stroke-dasharray: 100; stroke-dashoffset: 100; opacity: 0; }
+.icon-monitor .gauge-needle { transform-origin: 12px 13.5px; transform: rotate(-135deg); }
+.icon-monitor .gauge-hub { fill: currentColor; transform-origin: 12px 13.5px; }
+.nav-item[aria-selected="true"] .icon-monitor .gauge-track { opacity: 0.22; }
+.nav-item[aria-selected="true"] .icon-monitor .gauge-progress { stroke-dashoffset: 20; opacity: 1; }
+.nav-item[aria-selected="true"] .icon-monitor .gauge-needle { transform: rotate(81deg); }
+.nav-item[aria-selected="true"] .icon-monitor .gauge-hub { transform: scale(1.12); }
+
+.icon-agent .screen-bg { fill: #18202a; }
+.icon-agent .screen-wave { stroke-dasharray: 18; stroke-dashoffset: 18; opacity: 0; }
+.icon-agent .screen-dot { fill: currentColor; opacity: 0; transform-origin: 17.4px 7.1px; transform: scale(0.3); }
+.nav-item[aria-selected="true"] .icon-agent .screen-bg { fill: #ffffff; }
+.nav-item[aria-selected="true"] .icon-agent .screen-wave { stroke-dashoffset: 0; opacity: 1; }
+.nav-item[aria-selected="true"] .icon-agent .screen-dot { opacity: 1; transform: scale(1); }
+
+.icon-models .chip-core { fill: currentColor; opacity: 0; transform-origin: 12px 12px; transform: scale(0.35); }
+.icon-models .chip-pins-v, .icon-models .chip-pins-h { transform-origin: 12px 12px; }
+.nav-item[aria-selected="true"] .icon-models .chip-core { opacity: 0.95; transform: scale(1); }
+
+.icon-fingerprint .fp-contour { opacity: 1; }
+.icon-fingerprint .fp-ridge { stroke-dasharray: 100; stroke-dashoffset: 100; opacity: 0; }
+.icon-fingerprint .fp-scan-beam { opacity: 0; transform: translateY(8px); }
+.nav-item[aria-selected="true"] .icon-fingerprint .fp-ridge { stroke-dashoffset: 0; opacity: 1; }
+
+.icon-personalize { transform-origin: 12px 12px; }
+.icon-personalize .pal-dot { transform-box: fill-box; transform-origin: center; }
+.nav-item[aria-selected="true"] .icon-personalize .pal-dot-1 { fill: #ef4444; transform: scale(1.15); }
+.nav-item[aria-selected="true"] .icon-personalize .pal-dot-2 { fill: #f59e0b; transform: scale(1.15); }
+.nav-item[aria-selected="true"] .icon-personalize .pal-dot-3 { fill: #3b82f6; transform: scale(1.15); }
+
 .ui-select-trigger:enabled:hover { background-color: var(--raised); border-color: var(--btn-edge); }
 .ui-select-wrap[data-open=true] .ui-select-trigger { box-shadow: 0 0 0 3px var(--btn-shade); }
+
+/* Unified soft focus halo & clear affordance for search pills, dropdown filters, and text fields. */
+.search-pill:hover {
+  border-color: var(--btn-edge);
+  background-color: var(--raised);
+}
+.search-pill:focus-within {
+  outline: none;
+  border-color: var(--accent-text);
+  background-color: var(--surface);
+  box-shadow: 0 0 0 3px var(--btn-shade);
+}
+.search-pill:focus-within > svg {
+  color: var(--accent-text);
+}
+.search-pill input:focus,
+.search-pill input:focus-visible {
+  outline: none;
+}
+.search-clear:enabled:hover {
+  background-color: var(--accent-wash);
+  color: var(--accent-text);
+}
+.search-clear:enabled:active {
+  background-color: var(--source-selected);
+  box-shadow: none;
+}
+
+.ui-select-search-field:hover {
+  border-color: var(--btn-edge);
+  background-color: var(--surface);
+}
+.ui-select-search-field:focus-within {
+  outline: none;
+  border-color: var(--accent-text);
+  background-color: var(--surface);
+  box-shadow: 0 0 0 3px var(--btn-shade);
+}
+.ui-select-search-field:focus-within .ui-select-search-icon {
+  color: var(--accent-text);
+}
+input.ui-select-search:focus,
+input.ui-select-search:focus-visible {
+  outline: none;
+}
+
+:is(input.fp-input, textarea.fp-textarea):enabled:hover {
+  border-color: var(--btn-edge);
+  background-color: var(--raised);
+}
+:is(input.fp-input, textarea.fp-textarea):focus,
+:is(input.fp-input, textarea.fp-textarea):focus-visible {
+  outline: none;
+  border-color: var(--accent-text);
+  background-color: var(--surface);
+  box-shadow: 0 0 0 3px var(--btn-shade);
+  caret-color: var(--accent-text);
+}
+
+:is(.search-pill input, input.ui-select-search, input.fp-input)[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  cursor: pointer;
+  background-color: var(--muted);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 4.5l7 7M11.5 4.5l-7 7' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round'/%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: 12px 12px;
+  mask-size: 12px 12px;
+  opacity: 0.72;
+}
+:is(.search-pill input, input.ui-select-search, input.fp-input)[type="search"]::-webkit-search-cancel-button:hover {
+  background-color: var(--accent-text);
+  opacity: 1;
+}
+
+/* Shared tactile checkbox control (keeps native <input type="checkbox"> semantics & keyboard a11y). */
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) {
+  --chk-fill: var(--btn-fill);
+  --chk-hover: var(--ui-hover, color-mix(in srgb, var(--btn-fill) 74%, var(--accent)));
+  --chk-edge: var(--btn-edge);
+  --chk-shade: var(--btn-shade);
+}
+.uninstall-check-row {
+  --chk-fill: var(--error);
+  --chk-hover: color-mix(in srgb, var(--error) 86%, var(--ink));
+  --chk-edge: color-mix(in srgb, var(--error) 55%, var(--border));
+  --chk-shade: color-mix(in srgb, var(--error) 16%, transparent);
+}
+:is(.disc-toggle-row, .disc-toggle-inline) {
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  user-select: none;
+}
+:is(.disc-toggle-row, .disc-toggle-inline):where(:has(> input[type="checkbox"]:checked)) {
+  background-color: color-mix(in srgb, var(--accent-wash) 72%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--divider));
+}
+:is(.disc-toggle-row, .disc-toggle-inline):hover {
+  background-color: var(--control-hover);
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
+  color: var(--accent-text);
+}
+:is(.disc-toggle-row, .disc-toggle-inline):where(:has(> input[type="checkbox"]:checked)):hover {
+  background-color: var(--accent-wash);
+  border-color: var(--btn-edge);
+  color: var(--accent-text);
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--border-strong) 84%, var(--muted));
+  background-color: var(--surface);
+  box-shadow: inset 0 1px 1px var(--shadow);
+  cursor: pointer;
+  flex: none;
+  position: relative;
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]::after {
+  content: "";
+  width: 12px;
+  height: 12px;
+  background-color: var(--white);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.2 8.3L6.5 11.5L12.8 4.6' fill='none' stroke='%23000' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.2 8.3L6.5 11.5L12.8 4.6' fill='none' stroke='%23000' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  opacity: 0;
+  transform: scale(0.55);
+  clip-path: inset(0 100% 0 0);
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline):hover input[type="checkbox"]:enabled:not(:checked) {
+  border-color: var(--chk-edge);
+  box-shadow: 0 0 0 3px var(--chk-shade);
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]:checked {
+  background-color: var(--chk-fill);
+  border-color: color-mix(in srgb, var(--chk-fill) 82%, var(--ink));
+  box-shadow: inset 0 1px 0 #ffffff26, 0 1px 2px var(--chk-shade);
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline):hover input[type="checkbox"]:enabled:checked {
+  background-color: var(--chk-hover);
+  border-color: var(--chk-fill);
+  box-shadow: inset 0 1px 0 #ffffff34, 0 2px 5px var(--chk-shade);
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]:checked::after {
+  opacity: 1;
+  transform: scale(1);
+  clip-path: inset(0 0 0 0);
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]:disabled {
+  opacity: 0.55;
+  cursor: default;
+  box-shadow: none;
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline):has(> input[type="checkbox"]:focus-visible) {
+  outline: 2px solid var(--source-focus);
+  outline-offset: 2px;
+}
+:is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]:focus-visible {
+  outline: none;
+}
+:root:not(.keyboard) :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline):has(> input[type="checkbox"]:focus-visible) {
+  outline: none;
+}
 
 /* Motion is decorative. All states above work with the keyboard and reduced motion. */
 @media (prefers-reduced-motion: no-preference) {
@@ -175,9 +417,45 @@ button.soft-btn.primary:disabled {
                 box-shadow 160ms ease,
                 background-color 160ms ease;
   }
+  :root:not(.keyboard) :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) {
+    transition: scale 220ms cubic-bezier(.22,1,.36,1),
+                background-color 140ms var(--btn-ease),
+                color 120ms ease,
+                border-color 140ms var(--btn-ease),
+                box-shadow 180ms var(--btn-ease);
+  }
+  :root:not(.keyboard) :is(.search-pill, .ui-select-search-field) {
+    transition: border-color 150ms var(--btn-ease),
+                background-color 150ms var(--btn-ease),
+                box-shadow 180ms var(--btn-ease);
+  }
+  :root:not(.keyboard) :is(.search-pill > svg, .ui-select-search-icon) {
+    transition: color 150ms ease;
+  }
+  :root:not(.keyboard) :is(input.fp-input, textarea.fp-textarea) {
+    transition: border-color 150ms var(--btn-ease),
+                background-color 150ms var(--btn-ease),
+                box-shadow 180ms var(--btn-ease) !important;
+  }
+  :root:not(.keyboard) :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"] {
+    transition: scale 260ms cubic-bezier(0.34, 1.56, 0.64, 1),
+                background-color 160ms var(--btn-ease),
+                border-color 160ms var(--btn-ease),
+                box-shadow 180ms var(--btn-ease) !important;
+  }
+  :root:not(.keyboard) :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]::after {
+    transition: opacity 120ms ease-out,
+                transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1),
+                clip-path 200ms var(--qoder-tabs-ease);
+  }
+  :root:not(.keyboard) :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]:not(:checked)::after {
+    transition: opacity 100ms ease-out,
+                transform 120ms ease-out,
+                clip-path 120ms ease-out;
+  }
 
   /* Tier 1: Primary, regular & pill buttons */
-  :root:not(.keyboard) button:enabled:not(.win-ctrl-btn,[aria-disabled=true],.mini-round-btn,.drawer-close-btn,.fp-modal-close,.search-clear,.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option,.theme-card).is-pressing,
+  :root:not(.keyboard) button:enabled:not(.win-ctrl-btn,[aria-disabled=true],.mini-round-btn,.drawer-close-btn,.fp-modal-close,.search-clear,.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option,.fp-spec-model-opt,.theme-card,.disc-tab,.disc-chan-btn).is-pressing,
   :root:not(.keyboard) a.sidebar-btn.is-pressing,
   :root:not(.keyboard) .session-picker:not([data-disabled="true"]).is-pressing {
     scale: 0.968;
@@ -193,9 +471,26 @@ button.soft-btn.primary:disabled {
     transition-duration: 55ms;
   }
   /* Tier 3: Nav items, segmented buttons & option chips (sliding pills stay untouched) */
-  :root:not(.keyboard) button:is(.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option):enabled.is-pressing {
+  :root:not(.keyboard) button:is(.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option,.fp-spec-model-opt,.disc-tab,.disc-chan-btn):enabled.is-pressing {
     scale: 0.985;
     transition-duration: 55ms;
+  }
+  /* Tier 3b: Checkbox & toggle option rows (Scheme A soft press + checkbox detent) */
+  :root:not(.keyboard) :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline).is-pressing {
+    scale: 0.985;
+    background-color: var(--source-selected);
+    border-color: var(--btn-edge);
+    box-shadow: inset 0 1px 3px var(--btn-shade);
+    transition-duration: 55ms;
+  }
+  :root:not(.keyboard) .uninstall-check-row.is-pressing {
+    background-color: color-mix(in srgb, var(--error-wash) 72%, var(--surface));
+    border-color: color-mix(in srgb, var(--error) 48%, var(--border));
+    box-shadow: inset 0 1px 3px color-mix(in srgb, var(--error) 16%, transparent);
+  }
+  :root:not(.keyboard) :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline).is-pressing input[type="checkbox"] {
+    scale: 0.88;
+    transition-duration: 55ms !important;
   }
   /* Tier 4: Clickable cards */
   :root:not(.keyboard) :is(.agent-card,.theme-card,.fp-group-model-row).is-pressing {
@@ -212,9 +507,115 @@ button.soft-btn.primary:disabled {
     transition: opacity 55ms ease;
   }
 
+  .fp-modal-backdrop:not([hidden]) {
+    animation: fp-backdrop-enter 140ms ease-out both;
+  }
+  .fp-modal-backdrop:not([hidden]) .fp-modal-card {
+    animation: fp-modal-enter 170ms var(--qoder-tabs-ease) both;
+  }
+  @keyframes fp-backdrop-enter {
+    from { opacity: 0; }
+    to   { opacity: 1; }
+  }
+  @keyframes fp-modal-enter {
+    from { opacity: 0.92; transform: translate3d(0, 6px, 0) scale(0.985); }
+    to   { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  }
+
   .nav-icon { transition: translate 180ms var(--btn-ease), color 140ms ease; }
   :root:not(.keyboard) .nav-item:enabled:hover .nav-icon { translate: 1px 0; }
   :root:not(.keyboard) .nav-item:enabled:active .nav-icon { translate: 2px 0; }
+
+  .sidebar-sliding-pill.is-stretching::before {
+    animation: nav-pill-bar-stretch 280ms var(--qoder-tabs-ease);
+  }
+
+  /* 1. 实时监控: 0% -> 80% progress arc + needle sweep */
+  .icon-monitor .gauge-progress { transition: stroke-dashoffset 520ms var(--qoder-tabs-ease), opacity 180ms ease; }
+  .icon-monitor .gauge-needle { transition: transform 380ms var(--qoder-tabs-ease); }
+  .icon-monitor .gauge-hub { transition: transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+  .nav-item[aria-selected="true"] .icon-monitor .gauge-progress {
+    animation: nav-gauge-arc-fill 560ms var(--qoder-tabs-ease) forwards;
+  }
+  .nav-item[aria-selected="true"] .icon-monitor .gauge-needle {
+    animation: nav-gauge-needle-sweep 580ms var(--qoder-tabs-ease) forwards;
+  }
+
+  /* 2. Agent 监控: black screen -> white screen + heartbeat */
+  .icon-agent .screen-bg { transition: fill 260ms var(--qoder-tabs-ease); }
+  .icon-agent .screen-wave { transition: stroke-dashoffset 380ms var(--qoder-tabs-ease) 80ms, opacity 180ms ease 60ms; }
+  .icon-agent .screen-dot { transition: opacity 220ms ease 140ms, transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1) 140ms; }
+  .nav-item[aria-selected="true"] .icon-agent .screen-bg {
+    animation: nav-screen-wake 300ms var(--qoder-tabs-ease);
+  }
+
+  /* 3. 模型与 Agent: chip core + pin pulse */
+  .icon-models .chip-core { transition: opacity 240ms ease, transform 340ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+  .nav-item[aria-selected="true"] .icon-models .chip-pins-v { animation: nav-chip-pulse-v 420ms var(--qoder-tabs-ease); }
+  .nav-item[aria-selected="true"] .icon-models .chip-pins-h { animation: nav-chip-pulse-h 420ms var(--qoder-tabs-ease) 60ms; }
+
+  /* 4. 模型指纹: complete contour + inner ridge reveal + scan beam */
+  .icon-fingerprint .fp-ridge { transition: opacity 180ms ease, stroke-dashoffset 240ms ease; }
+  .nav-item[aria-selected="true"] .icon-fingerprint .fp-ridge { animation: nav-fp-reveal 460ms var(--qoder-tabs-ease) both; }
+  .nav-item[aria-selected="true"] .icon-fingerprint .fp-r2 { animation-delay: 55ms; }
+  .nav-item[aria-selected="true"] .icon-fingerprint .fp-r3 { animation-delay: 110ms; }
+  .nav-item[aria-selected="true"] .icon-fingerprint .fp-scan-beam { animation: nav-fp-beam 540ms var(--qoder-tabs-ease); }
+
+  /* 5. 个性化: palette tilt + RYB dot pop */
+  .icon-personalize .pal-dot { transition: fill 220ms ease, transform 340ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+  .nav-item[aria-selected="true"] .icon-personalize { animation: nav-palette-tilt 420ms var(--qoder-tabs-ease); }
+  .nav-item[aria-selected="true"] .icon-personalize .pal-dot-1 { animation: nav-dot-pop 380ms cubic-bezier(0.34, 1.56, 0.64, 1) 0ms both; }
+  .nav-item[aria-selected="true"] .icon-personalize .pal-dot-2 { animation: nav-dot-pop 380ms cubic-bezier(0.34, 1.56, 0.64, 1) 65ms both; }
+  .nav-item[aria-selected="true"] .icon-personalize .pal-dot-3 { animation: nav-dot-pop 380ms cubic-bezier(0.34, 1.56, 0.64, 1) 130ms both; }
+
+  @keyframes nav-pill-bar-stretch {
+    0%   { transform: scaleY(1); }
+    40%  { transform: scaleY(1.38); }
+    100% { transform: scaleY(1); }
+  }
+  @keyframes nav-gauge-arc-fill {
+    0%   { stroke-dashoffset: 100; }
+    72%  { stroke-dashoffset: 17; }
+    100% { stroke-dashoffset: 20; }
+  }
+  @keyframes nav-gauge-needle-sweep {
+    0%   { transform: rotate(-135deg); }
+    72%  { transform: rotate(88deg); }
+    100% { transform: rotate(81deg); }
+  }
+  @keyframes nav-screen-wake {
+    0%   { fill: #18202a; }
+    100% { fill: #ffffff; }
+  }
+  @keyframes nav-chip-pulse-v {
+    0%, 100% { transform: scaleY(1); }
+    45%      { transform: scaleY(1.1); }
+  }
+  @keyframes nav-chip-pulse-h {
+    0%, 100% { transform: scaleX(1); }
+    45%      { transform: scaleX(1.1); }
+  }
+  @keyframes nav-fp-reveal {
+    0%   { stroke-dashoffset: 100; opacity: 0; }
+    25%  { opacity: 1; }
+    100% { stroke-dashoffset: 0; opacity: 1; }
+  }
+  @keyframes nav-fp-beam {
+    0%   { opacity: 0; transform: translateY(8px); }
+    22%  { opacity: 0.95; }
+    80%  { opacity: 0.8; }
+    100% { opacity: 0; transform: translateY(-7px); }
+  }
+  @keyframes nav-palette-tilt {
+    0%   { transform: rotate(0deg); }
+    35%  { transform: rotate(-9deg); }
+    100% { transform: rotate(0deg); }
+  }
+  @keyframes nav-dot-pop {
+    0%   { transform: scale(0.8); }
+    55%  { transform: scale(1.36); }
+    100% { transform: scale(1.15); }
+  }
 }
 @media (forced-colors: active) {
   .win-ctrl-btn:focus-visible::after { border-color: Highlight; }
@@ -222,8 +623,26 @@ button.soft-btn.primary:disabled {
     forced-color-adjust: none;
     background: ButtonText;
   }
-  .fp-seg-btn[aria-selected=true], .nav-item[aria-selected=true] {
+  .fp-seg-btn[aria-selected=true], .nav-item[aria-selected=true], .disc-tab[aria-selected=true], .disc-chan-btn[aria-selected=true] {
     outline: 1px solid Highlight;
     outline-offset: -1px;
+  }
+  :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"] {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border-color: ButtonText;
+  }
+  :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]:checked {
+    background-color: Highlight;
+    border-color: Highlight;
+  }
+  :is(.fp-spec-check-row, .uninstall-check-row, .disc-toggle-row, .disc-toggle-inline) input[type="checkbox"]:checked::after {
+    background-color: HighlightText;
+  }
+  .search-pill:focus-within,
+  .ui-select-search-field:focus-within,
+  :is(input.fp-input, textarea.fp-textarea):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
   }
 }

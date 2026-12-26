@@ -1901,7 +1901,15 @@ class AgentMonitorPage(tk.Frame):
         self._closing = True
         self.drawer._cancel()
         self._clear_row_hover()
-        self.winfo_toplevel().unbind('<Escape>', self._escape_binding)
+        if getattr(self, '_escape_binding', None):
+            try:
+                if self.winfo_exists():
+                    top = self.winfo_toplevel()
+                    if top.winfo_exists():
+                        top.unbind('<Escape>', self._escape_binding)
+            except tk.TclError:
+                pass
+            self._escape_binding = None
         for attribute in ('_data_after', '_anim_after', '_search_after'):
             value = getattr(self, attribute, None)
             if value is not None:

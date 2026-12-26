@@ -524,16 +524,20 @@ def test_frontend_installer_entry_contract():
         with TestClient(create_app(state)) as client:
             html = client.get('/').text
             assert 'id="btn-installer"' in html
+            assert 'id="btn-update-download"' in html
             assert 'id="installer-fallback-link"' in html
             assert 'id="btn-desktop-shortcut"' in html
-            assert '下载安装包' in html
+            assert '检查更新' in html
             assert '创建桌面快捷方式' in html
+            assert 'class="sidebar-update-row"' in html
+            assert 'class="sidebar-btn sidebar-update-download hidden"' in html
             assert 'class="sidebar-btn subtle installer-fallback-link hidden"' in html
 
             app_js = client.get('/static/app.js').text
-            assert '/api/installer' in app_js
+            assert '/api/update/check' in app_js
             assert '/api/installer/shortcut' in app_js
             assert '/api/action/open-installer-release' in app_js
+            assert 'btn-update-download' in app_js
             assert 'installer-fallback-link' in app_js
             assert 'if (!res.ok || !data || !data.ok)' in app_js
             assert 'data.downloadUrl' in app_js
@@ -542,9 +546,102 @@ def test_frontend_installer_entry_contract():
 
             css = client.get('/static/styles.css').text
             assert '.sidebar-footer-actions' in css
+            assert '.sidebar-update-row' in css
+            assert '.sidebar-update-download' in css
             assert '.installer-fallback-link' in css
     finally:
         state.stop()
+
+
+def test_update_check_version_compare_and_direct_exe_asset(monkeypatch):
+    installer_support.clear_update_cache()
+    assert installer_support.is_newer_version('1.1.4', '1.1.3') is True
+    assert installer_support.is_newer_version('v1.2.0', '1.1.3') is True
+    assert installer_support.is_newer_version('1.2', '1.1.3') is True
+    assert installer_support.is_newer_version('1.1.3', '1.1.3') is False
+    assert installer_support.is_newer_version('1.1.2', '1.1.3') is False
+    assert installer_support.is_newer_version('1.1.4', '1.1.4-rc1') is True
+    assert installer_support.is_newer_version('1.1.4-rc1', '1.1.4') is False
+
+    exe_url = f'https://github.com/{RELEASE_REPO}/releases/download/v9.9.9/AgentBench-Setup-9.9.9-win-x64.exe'
+    rel_url = f'https://github.com/{RELEASE_REPO}/releases/tag/v9.9.9'
+    calls = {'count': 0}
+
+    def fake_fetch(timeout=8.0, current_version=APP_VERSION):
+        calls['count'] += 1
+        return {
+            'tag_name': 'v9.9.9',
+            'html_url': rel_url,
+            'assets': [
+                {'name': 'AgentBench-9.9.9-win-x64.zip', 'browser_download_url': f'https://github.com/{RELEASE_REPO}/releases/download/v9.9.9/AgentBench-9.9.9-win-x64.zip'},
+                {'name': 'AgentBench-Setup-9.9.9-win-x64.exe', 'browser_download_url': exe_url},
+            ],
+        }
+
+    monkeypatch.setattr(installer_support, '_fetch_latest_release', fake_fetch)
+
+    state = _make_state()
+    try:
+        with TestClient(create_app(state)) as client:
+            first = client.get('/api/update/check').json()
+            assert first['ok'] is True
+            assert first['hasUpdate'] is True
+            assert first['latestVersion'] == '9.9.9'
+            assert first['assetName'] == 'AgentBench-Setup-9.9.9-win-x64.exe'
+            assert first['downloadUrl'] == exe_url
+            assert first['directInstaller'] is True
+            assert first['cached'] is False
+            assert calls['count'] == 1
+
+            second = client.get('/api/update/check').json()
+            assert second['cached'] is True
+            assert calls['count'] == 1
+
+            forced = client.get('/api/update/check?force=1').json()
+            assert forced['cached'] is False
+            assert calls['count'] == 2
+
+            opened = []
+            monkeypatch.setattr(installer_support.webbrowser, 'open', lambda url: (opened.append(url), True)[1])
+            resp = client.post('/api/action/open-installer-release', json={'url': exe_url})
+            assert resp.status_code == 200
+            assert resp.json()['ok'] is True
+            assert opened == [exe_url]
+
+            rejected = client.post('/api/action/open-installer-release', json={'url': 'https://evil.example/a.exe'})
+            assert rejected.status_code == 400
+            assert rejected.json()['ok'] is False
+    finally:
+        installer_support.clear_update_cache()
+        state.stop()
+
+
+def test_update_check_up_to_date_and_error_fallback(monkeypatch):
+    installer_support.clear_update_cache()
+    monkeypatch.setattr(
+        installer_support,
+        '_fetch_latest_release',
+        lambda timeout=8.0, current_version=APP_VERSION: {
+            'tag_name': f'v{APP_VERSION}',
+            'html_url': f'https://github.com/{RELEASE_REPO}/releases/tag/v{APP_VERSION}',
+            'assets': [],
+        },
+    )
+    same = installer_support.check_for_updates(force=True)
+    assert same['ok'] is True
+    assert same['hasUpdate'] is False
+    assert same['latestVersion'] == APP_VERSION
+
+    def boom(timeout=8.0, current_version=APP_VERSION):
+        raise OSError('network unreachable')
+
+    monkeypatch.setattr(installer_support, '_fetch_latest_release', boom)
+    failed = installer_support.check_for_updates(force=True)
+    assert failed['ok'] is False
+    assert failed['hasUpdate'] is False
+    assert '检查更新失败' in str(failed['error'])
+    installer_support.clear_update_cache()
+
 
 
 def test_build_installer_payload_allowlist_excludes_local_demo_and_user_data(tmp_path, monkeypatch):
@@ -561,11 +658,22 @@ def test_build_installer_payload_allowlist_excludes_local_demo_and_user_data(tmp
         'version.py': b'APP_VERSION = "1.1.1"\n',
         'requirements.txt': b'fastapi\n',
         'README.md': b'# readme\n',
+        'README.en.md': b'# readme en\n',
+        'SNOWY_DEMO.md': b'# snowy demo\n',
+        'LICENSE': b'MIT\n',
+        'SECURITY.md': b'# security\n',
+        'CONTRIBUTING.md': b'# contributing\n',
+        'design-tokens.json': b'{"tokens": {}}\n',
         'app/bench_core.py': b'# core\n',
+        'app/bench_fingerprint_mcp.py': b'# mcp\n',
+        'app/local_proxy.py': b'# proxy\n',
+        'app/offline_fixtures.py': b'# fixtures\n',
         'app/cli_metadata.cjs': b'module.exports = {};\n',
         'app/data/shared_detector.bin': b'detector',
         'app/data/dubias_demo_samples.json': b'{"reference": true}\n',
         'app/data/THIRD_PARTY_NOTICES.md': b'# notices\n',
+        'app/data/DUBIAS-LICENSE.txt': b'license\n',
+        'app/data/PAMELA-LICENSE.txt': b'license\n',
         'web/index.html': b'<!doctype html>\n',
         'web/app.js': b'// ui\n',
         'host/build.ps1': b'# host build\n',
@@ -985,6 +1093,7 @@ def _write_fake_wheel(wheelhouse: Path, name: str, version: str, module: str,
 
 def _fake_wheelhouse(root: Path) -> Path:
     wheelhouse = root / 'wheelhouse'
+    _write_fake_wheel(wheelhouse, 'certifi', '2026.11.20', 'certifi.py')
     _write_fake_wheel(wheelhouse, 'fastapi', '0.168.3', 'fastapi.py')
     _write_fake_wheel(wheelhouse, 'uvicorn', '0.58.0', 'uvicorn.py')
     _write_fake_wheel(wheelhouse, 'websockets', '17.4', 'websockets.py')
@@ -992,7 +1101,15 @@ def _fake_wheelhouse(root: Path) -> Path:
                       tag='cp314-cp314-win_amd64')
     _write_fake_wheel(wheelhouse, 'psutil', '7.2.2', 'psutil.py')
     _write_fake_wheel(wheelhouse, 'pywin32', '312', 'win32cred.py')
+    _write_fake_wheel(wheelhouse, 'truststore', '0.10.5', 'truststore.py')
     return wheelhouse
+
+
+def test_fake_wheelhouse_matches_requirements_txt(tmp_path: Path):
+    """Contract test: keep _fake_wheelhouse in sync with requirements.txt pinned packages."""
+    from tools.build_installer import wheelhouse_problems
+    wheelhouse = _fake_wheelhouse(tmp_path)
+    assert wheelhouse_problems(wheelhouse) == []
 
 
 def _compile_fake_python(tmp_path: Path, trap: Path, version: str = '3.12',

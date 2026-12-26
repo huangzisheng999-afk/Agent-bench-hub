@@ -5,6 +5,7 @@ import collections
 import copy
 import contextlib
 import csv
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -16,6 +17,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -230,70 +232,662 @@ def _first_existing(candidates, fallback):
     return pathlib.Path(fallback)
 
 
+@dataclasses.dataclass(frozen=True)
+class ResolvedInvocation:
+    agent_id: str
+    channel: str
+    executable: str = ''
+    argv_prefix: tuple[str, ...] = ()
+    target: str = ''
+    working_directory: str = ''
+    required_runtime: str = ''
+    runtime_available: bool = True
+    source: str = ''
+    validation_status: str = 'not_found'
+    manual_override: bool = False
+    selected_instance: str = ''
+    config_revision: int = 0
+    discovery_generation: int = 0
+    failure_code: str = ''
+    failure_message: str = ''
+
+
+def resolve_agent_installation(agent_id: str):
+    return _unified_installation(agent_id)
+
+
+def _current_discovery_context(agent_id: str):
+    """Return (inst, cfg, unified_res, home, cfg_error) for live invocation verification."""
+    inst = _unified_installation(agent_id)
+    unified_res = None
+    cfg = None
+    cfg_error = ''
+    home = USER_HOME
+    if _AR is not None:
+        try:
+            unified_res = _AR.get_unified_result(auto_scan=False)
+        except Exception:
+            unified_res = None
+        try:
+            svc = _AR.get_discovery_service()
+            if svc is not None:
+                home = getattr(svc, 'home', USER_HOME) or USER_HOME
+                from agent_discovery.models import load_discovery_config
+                cfg = load_discovery_config(home, strict=True)
+        except Exception as exc:
+            cfg = None
+            err_code = str(getattr(exc, 'error_code', '') or 'CONFIG_READ_ERROR')
+            cfg_error = f'{err_code}:{exc}'
+    return inst, cfg, unified_res, home, cfg_error
+
+
+def _build_cli_argv_prefix(cli_p: pathlib.Path) -> tuple[str, tuple[str, ...], str, bool]:
+    ext = cli_p.suffix.lower()
+    if ext in ('.js', '.cjs', '.mjs'):
+        node = shutil.which('node') or shutil.which('node.exe') or ''
+        if not node:
+            return '', (), 'Node.js', False
+        return node, (node, str(cli_p)), 'Node.js', True
+    if ext == '.py':
+        py = shutil.which('python') or shutil.which('python3') or sys.executable
+        if not py:
+            return '', (), 'Python', False
+        return py, (py, str(cli_p)), 'Python', True
+    if ext == '.ps1':
+        pwsh = shutil.which('pwsh') or shutil.which('powershell') or shutil.which('powershell.exe') or ''
+        if not pwsh:
+            return '', (), 'PowerShell', False
+        return pwsh, (pwsh, '-NoProfile', '-File', str(cli_p)), 'PowerShell', True
+    if ext == '':
+        try:
+            head = cli_p.read_bytes()[:256]
+        except OSError:
+            head = b''
+        if head.startswith(b'#!'):
+            line = head.splitlines()[0].decode('utf-8', errors='ignore').lower()
+            if 'node' in line:
+                node = shutil.which('node') or shutil.which('node.exe') or ''
+                if not node:
+                    return '', (), 'Node.js', False
+                return node, (node, str(cli_p)), 'Node.js', True
+            if 'bun' in line:
+                bun = shutil.which('bun') or shutil.which('bun.exe') or ''
+                if not bun:
+                    return '', (), 'Bun', False
+                return bun, (bun, str(cli_p)), 'Bun', True
+            if 'python' in line:
+                py = shutil.which('python') or shutil.which('python3') or sys.executable
+                if not py:
+                    return '', (), 'Python', False
+                return py, (py, str(cli_p)), 'Python', True
+    return str(cli_p), (str(cli_p),), '', True
+
+
+def _map_outcome_failure_code(outcome, *, is_manual: bool) -> str:
+    code = getattr(outcome, 'error_code', '') or ''
+    if code in ('CLI_SHIM_TARGET_MISSING', 'CLI_RUNTIME_MISSING', 'PENDING_CONFIRMATION'):
+        return code
+    st = getattr(outcome, 'validation_status', '') or ''
+    if st == 'pending_confirmation':
+        return 'PENDING_CONFIRMATION'
+    if is_manual:
+        if code == 'MANUAL_PATH_NOT_FOUND':
+            return 'MANUAL_PATH_NOT_FOUND'
+        if st == 'identity_mismatch':
+            return 'MANUAL_IDENTITY_MISMATCH'
+        if st == 'channel_mismatch':
+            return 'MANUAL_CHANNEL_MISMATCH'
+        return 'MANUAL_PATH_INVALID'
+    return 'SELECTED_INSTANCE_INVALID'
+
+
+def resolve_agent_invocation(
+    agent_id: str,
+    channel: str = 'cli',
+    purpose: str = 'run',
+    require_current_validation: bool = True,
+) -> ResolvedInvocation:
+    """Authoritative invocation resolver with live re-validation, strict manual lock, and zero silent fallback."""
+    _ = purpose
+    aid = str(agent_id or '').strip().lower()
+    ch = str(channel or 'cli').strip().lower()
+    inst, cfg, unified_res, home, cfg_error = _current_discovery_context(aid)
+    if cfg_error:
+        err_code, _, err_msg = cfg_error.partition(':')
+        err_code = err_code.strip() or 'CONFIG_READ_ERROR'
+        return ResolvedInvocation(
+            agent_id=aid,
+            channel=ch,
+            validation_status='error',
+            failure_code=err_code,
+            failure_message=f'无法读取发现配置文件，已拒绝继续选路：{err_msg or cfg_error}',
+        )
+    cfg_rev = int(getattr(cfg, 'config_revision', 0)) if cfg is not None else 0
+    disc_gen = int(getattr(unified_res, 'generation', 0)) if unified_res is not None else 0
+
+    snap_manual_override = bool(getattr(inst, 'manual_override', {}).get(ch)) if inst is not None else False
+    snap_manual_invalid = bool(getattr(inst, 'manual_invalid', {}).get(ch)) if inst is not None else False
+    if cfg is not None:
+        # RC6-02: Latest disk config is strictly authoritative; NEVER resurrect a revoked manual path from stale snapshot!
+        manual_map = (
+            (getattr(cfg, 'manual_desktop_paths', None) or {})
+            if ch == 'desktop'
+            else (getattr(cfg, 'manual_cli_paths', None) or {})
+        )
+        manual_raw = str(manual_map.get(aid) or '').strip()
+        effective_manual_raw = manual_raw
+        is_manual_locked = bool(manual_raw)
+    else:
+        snap_manual_path = ''
+        if inst is not None and (snap_manual_override or snap_manual_invalid):
+            snap_manual_path = str(getattr(inst, 'desktop_exe' if ch == 'desktop' else 'cli_exe', '') or '').strip()
+        effective_manual_raw = snap_manual_path
+        is_manual_locked = bool(snap_manual_override or snap_manual_invalid)
+
+    from agent_discovery.validation import (
+        canonical_path_key,
+        expand_local_path,
+        manual_confirmation_matches,
+        validate_manual_path,
+    )
+
+    desktop_keys: set[str] = set()
+    if ch == 'cli':
+        if cfg is not None and (cfg.manual_desktop_paths or {}).get(aid):
+            desktop_keys.add(canonical_path_key(expand_local_path(cfg.manual_desktop_paths[aid], home)))
+        if inst is not None and getattr(inst, 'desktop_exe', ''):
+            desktop_keys.add(canonical_path_key(inst.desktop_exe))
+        desktop_keys = {k for k in desktop_keys if k}
+
+    # 1. USER LOCK MODE: Manual override ALWAYS takes absolute precedence; NEVER silently fall back!
+    if is_manual_locked:
+        if not effective_manual_raw:
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel=ch,
+                source='manual',
+                validation_status='path_invalid',
+                manual_override=True,
+                config_revision=cfg_rev,
+                discovery_generation=disc_gen,
+                failure_code='MANUAL_PATH_NOT_FOUND',
+                failure_message=f'{aid} 的手动 {ch.upper()} 路径已失效，未切换到其他程序，请重新指定路径或恢复自动发现。',
+            )
+        mp = expand_local_path(effective_manual_raw, home)
+        if not mp.exists():
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel=ch,
+                target=str(mp),
+                source='manual',
+                validation_status='path_invalid',
+                manual_override=True,
+                selected_instance=str(mp),
+                config_revision=cfg_rev,
+                discovery_generation=disc_gen,
+                failure_code='MANUAL_PATH_NOT_FOUND',
+                failure_message=f'{aid} 的手动 {ch.upper()} 路径已失效或已被移动（{mp}），未切换到其他程序。请重新指定路径或恢复自动发现。',
+            )
+        resolved_status = 'verified'
+        if require_current_validation:
+            # RC6-03: Only honor confirmation when the current target identity matches the recorded confirmation!
+            confirmed_ok = manual_confirmation_matches(cfg, aid, ch, mp)
+            outcome = validate_manual_path(
+                aid,
+                ch,
+                mp,
+                desktop_paths=desktop_keys if ch == 'cli' else None,
+                allow_confirmed=confirmed_ok,
+            )
+            if not outcome.ok:
+                fcode = _map_outcome_failure_code(outcome, is_manual=True)
+                return ResolvedInvocation(
+                    agent_id=aid,
+                    channel=ch,
+                    target=str(mp),
+                    source='manual',
+                    validation_status=outcome.validation_status,
+                    manual_override=True,
+                    selected_instance=str(mp),
+                    config_revision=cfg_rev,
+                    discovery_generation=disc_gen,
+                    failure_code=fcode,
+                    failure_message=outcome.error_message or f'{aid} 的手动 {ch.upper()} 路径校验未通过，未切换到其他程序。',
+                )
+            resolved_status = outcome.validation_status or 'verified'
+            if ch == 'cli' and not outcome.runtime_available:
+                return ResolvedInvocation(
+                    agent_id=aid,
+                    channel='cli',
+                    target=str(mp),
+                    working_directory=str(mp.parent),
+                    required_runtime=outcome.runtime_required,
+                    runtime_available=False,
+                    source='manual',
+                    validation_status='missing_runtime',
+                    manual_override=True,
+                    selected_instance=str(mp),
+                    config_revision=cfg_rev,
+                    discovery_generation=disc_gen,
+                    failure_code='CLI_RUNTIME_MISSING',
+                    failure_message=f'{aid} 的手动 CLI 缺少所需运行时（{outcome.runtime_required}），未切换到其他程序。',
+                )
+        if ch == 'cli':
+            exe, prefix, req_rt, rt_ok = _build_cli_argv_prefix(mp)
+            if not rt_ok:
+                return ResolvedInvocation(
+                    agent_id=aid,
+                    channel='cli',
+                    target=str(mp),
+                    working_directory=str(mp.parent),
+                    required_runtime=req_rt,
+                    runtime_available=False,
+                    source='manual',
+                    validation_status='missing_runtime',
+                    manual_override=True,
+                    selected_instance=str(mp),
+                    config_revision=cfg_rev,
+                    discovery_generation=disc_gen,
+                    failure_code='CLI_RUNTIME_MISSING',
+                    failure_message=f'{aid} 的手动 CLI 缺少所需运行时（{req_rt}），未切换到其他程序。',
+                )
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel='cli',
+                executable=exe,
+                argv_prefix=prefix,
+                target=str(mp),
+                working_directory=str(mp.parent),
+                required_runtime=req_rt,
+                runtime_available=True,
+                source='manual',
+                validation_status=resolved_status,
+                manual_override=True,
+                selected_instance=str(mp),
+                config_revision=cfg_rev,
+                discovery_generation=disc_gen,
+            )
+        return ResolvedInvocation(
+            agent_id=aid,
+            channel='desktop',
+            executable=str(mp),
+            argv_prefix=(str(mp),),
+            target=str(mp),
+            working_directory=str(mp.parent),
+            source='manual',
+            validation_status=resolved_status,
+            manual_override=True,
+            selected_instance=str(mp),
+            config_revision=cfg_rev,
+            discovery_generation=disc_gen,
+        )
+
+    # 2. AUTHORITATIVE DISCOVERY SNAPSHOT: never bypass disabled discovery sources or reuse a revoked manual entry!
+    if inst is not None:
+        ch_src_orig = str(getattr(inst, 'desktop_source' if ch == 'desktop' else 'cli_source', '') or '').strip()
+        if cfg is not None and (ch_src_orig == 'manual' or snap_manual_override or snap_manual_invalid):
+            # Snapshot entry came from a manual path that has since been revoked in latest config.
+            all_disabled = bool(cfg.sources and not any(cfg.sources.values()) and not cfg.scan_dirs)
+            if all_disabled:
+                return ResolvedInvocation(
+                    agent_id=aid,
+                    channel=ch,
+                    source='',
+                    validation_status='not_found',
+                    manual_override=False,
+                    config_revision=cfg_rev,
+                    discovery_generation=disc_gen,
+                    failure_code='DISCOVERY_SOURCE_DISABLED',
+                    failure_message=f'{aid} 的手动 {ch.upper()} 路径已撤销，且所有自动发现来源已关闭。',
+                )
+            # Re-discover this single agent under latest config (read-only, save_cache=False) so only fresh non-manual discovery applies.
+            try:
+                from agent_discovery.resolver import discover_all
+                fresh_res = discover_all(home=home, config=cfg, use_cache=True, save_cache=False, target_agent_id=aid)
+                inst = fresh_res.installations.get(aid)
+            except Exception:
+                inst = None
+        if inst is None:
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel=ch,
+                source='',
+                validation_status='not_found',
+                manual_override=False,
+                config_revision=cfg_rev,
+                discovery_generation=disc_gen,
+                failure_code='CLI_NOT_DISCOVERED',
+                failure_message=f'{aid} 未发现可用 {ch.upper()}。',
+            )
+        has_ch = bool(getattr(inst, 'has_desktop' if ch == 'desktop' else 'has_cli', False))
+        ch_exe = str(getattr(inst, 'desktop_exe' if ch == 'desktop' else 'cli_exe', '') or '').strip()
+        ch_src = str(getattr(inst, 'desktop_source' if ch == 'desktop' else 'cli_source', '') or '').strip()
+        ch_status = str(getattr(inst, 'desktop_status' if ch == 'desktop' else 'cli_status', 'not_found') or 'not_found')
+        if not has_ch or not ch_exe:
+            all_disabled = bool(cfg is not None and cfg.sources and not any(cfg.sources.values()) and not cfg.scan_dirs)
+            fcode = 'DISCOVERY_SOURCE_DISABLED' if all_disabled else 'CLI_NOT_DISCOVERED'
+            fmsg = (
+                f'{aid} 未发现可用 {ch.upper()}（所有自动发现来源已关闭且无手动路径）。'
+                if all_disabled
+                else f'{aid} 未发现可用 {ch.upper()}。'
+            )
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel=ch,
+                source=ch_src,
+                validation_status=ch_status,
+                config_revision=cfg_rev,
+                discovery_generation=disc_gen,
+                failure_code=fcode,
+                failure_message=fmsg,
+            )
+        target_p = pathlib.Path(ch_exe)
+        if not target_p.is_file():
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel=ch,
+                target=str(target_p),
+                source=ch_src,
+                validation_status='path_invalid',
+                selected_instance=str(target_p),
+                config_revision=cfg_rev,
+                discovery_generation=disc_gen,
+                failure_code='SELECTED_INSTANCE_INVALID',
+                failure_message=f'{aid} 已选中的 {ch.upper()} 实例已不存在（{target_p}），请重新检测。',
+            )
+        if ch == 'cli':
+            if require_current_validation:
+                outcome = validate_manual_path(aid, 'cli', target_p, desktop_paths=desktop_keys)
+                if not outcome.ok:
+                    return ResolvedInvocation(
+                        agent_id=aid,
+                        channel='cli',
+                        target=str(target_p),
+                        source=ch_src,
+                        validation_status=outcome.validation_status,
+                        selected_instance=str(target_p),
+                        config_revision=cfg_rev,
+                        discovery_generation=disc_gen,
+                        failure_code=_map_outcome_failure_code(outcome, is_manual=False),
+                        failure_message=outcome.error_message or f'{aid} 选中的 CLI 实例校验失效。',
+                    )
+            exe, prefix, req_rt, rt_ok = _build_cli_argv_prefix(target_p)
+            if not rt_ok:
+                return ResolvedInvocation(
+                    agent_id=aid,
+                    channel='cli',
+                    target=str(target_p),
+                    working_directory=str(target_p.parent),
+                    required_runtime=req_rt,
+                    runtime_available=False,
+                    source=ch_src,
+                    validation_status='missing_runtime',
+                    selected_instance=str(target_p),
+                    config_revision=cfg_rev,
+                    discovery_generation=disc_gen,
+                    failure_code='CLI_RUNTIME_MISSING',
+                    failure_message=f'{aid} 的 CLI 缺少所需运行时（{req_rt}）。',
+                )
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel='cli',
+                executable=exe,
+                argv_prefix=prefix,
+                target=str(target_p),
+                working_directory=str(target_p.parent),
+                required_runtime=req_rt or (getattr(inst, 'cli_runtime_required', '') or ''),
+                runtime_available=True,
+                source=ch_src,
+                validation_status=ch_status or 'verified',
+                selected_instance=str(target_p),
+                config_revision=cfg_rev,
+                discovery_generation=disc_gen,
+            )
+        return ResolvedInvocation(
+            agent_id=aid,
+            channel='desktop',
+            executable=str(target_p),
+            argv_prefix=(str(target_p),),
+            target=str(target_p),
+            working_directory=str(target_p.parent),
+            source=ch_src,
+            validation_status=ch_status or 'verified',
+            selected_instance=str(target_p),
+            config_revision=cfg_rev,
+            discovery_generation=disc_gen,
+        )
+
+    # 3. Discovery not yet initialized: respect explicit all-sources-disabled config, else legacy fallback
+    if cfg is not None and cfg.sources and not any(cfg.sources.values()):
+        if not cfg.scan_dirs:
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel=ch,
+                config_revision=cfg_rev,
+                failure_code='DISCOVERY_SOURCE_DISABLED',
+                failure_message=f'{aid} 的自动发现来源已全部关闭且无手动路径。',
+            )
+        # Only custom scan_dirs are active: never fall back to PATH or default paths!
+        try:
+            from agent_discovery.resolver import discover_all
+            fresh_only = discover_all(home=home, config=cfg, use_cache=False, save_cache=False, target_agent_id=aid)
+            found_inst = fresh_only.installations.get(aid)
+        except Exception:
+            found_inst = None
+        if found_inst is None or not getattr(found_inst, 'has_desktop' if ch == 'desktop' else 'has_cli', False):
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel=ch,
+                config_revision=cfg_rev,
+                failure_code='DISCOVERY_SOURCE_DISABLED',
+                failure_message=f'{aid} 的自动发现来源已全部关闭且未在扫描目录中发现可用 {ch.upper()}。',
+            )
+        found_path = pathlib.Path(getattr(found_inst, 'desktop_exe' if ch == 'desktop' else 'cli_exe', ''))
+        if ch == 'cli':
+            exe, prefix, req_rt, rt_ok = _build_cli_argv_prefix(found_path)
+            if not rt_ok:
+                return ResolvedInvocation(
+                    agent_id=aid,
+                    channel='cli',
+                    target=str(found_path),
+                    working_directory=str(found_path.parent),
+                    required_runtime=req_rt,
+                    runtime_available=False,
+                    source='custom_scan_dir',
+                    validation_status='missing_runtime',
+                    selected_instance=str(found_path),
+                    config_revision=cfg_rev,
+                    failure_code='CLI_RUNTIME_MISSING',
+                    failure_message=f'{aid} 的 CLI 缺少所需运行时（{req_rt}）。',
+                )
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel='cli',
+                executable=exe,
+                argv_prefix=prefix,
+                target=str(found_path),
+                working_directory=str(found_path.parent),
+                required_runtime=req_rt,
+                runtime_available=True,
+                source='custom_scan_dir',
+                validation_status='verified',
+                selected_instance=str(found_path),
+                config_revision=cfg_rev,
+            )
+        return ResolvedInvocation(
+            agent_id=aid,
+            channel='desktop',
+            executable=str(found_path),
+            argv_prefix=(str(found_path),),
+            target=str(found_path),
+            working_directory=str(found_path.parent),
+            source='custom_scan_dir',
+            validation_status='verified',
+            selected_instance=str(found_path),
+            config_revision=cfg_rev,
+        )
+    cands = _desktop_exe_candidates(aid) if ch == 'desktop' else _cli_exe_candidates(aid)
+    hit = next((p for p in cands if p and p.is_file()), None)
+    if hit is not None:
+        if ch == 'cli':
+            exe, prefix, req_rt, rt_ok = _build_cli_argv_prefix(hit)
+            return ResolvedInvocation(
+                agent_id=aid,
+                channel='cli',
+                executable=exe,
+                argv_prefix=prefix,
+                target=str(hit),
+                working_directory=str(hit.parent),
+                required_runtime=req_rt,
+                runtime_available=rt_ok,
+                source='fallback',
+                validation_status='verified' if rt_ok else 'missing_runtime',
+                selected_instance=str(hit),
+                config_revision=cfg_rev,
+            )
+        return ResolvedInvocation(
+            agent_id=aid,
+            channel='desktop',
+            executable=str(hit),
+            argv_prefix=(str(hit),),
+            target=str(hit),
+            working_directory=str(hit.parent),
+            source='fallback',
+            validation_status='verified',
+            selected_instance=str(hit),
+            config_revision=cfg_rev,
+        )
+    return ResolvedInvocation(
+        agent_id=aid,
+        channel=ch,
+        config_revision=cfg_rev,
+        failure_code='DISCOVERY_NOT_INITIALIZED',
+        failure_message=f'未找到 {aid} 的 {ch.upper()} 可执行文件。',
+    )
+
+
+def resolve_agent_data_root(agent: str) -> pathlib.Path:
+    """Resolve the agent's persistent config/session data root (independent of executable overrides)."""
+    data_roots = {
+        'codex': USER_HOME / '.codex',
+        'claude': USER_HOME / '.claude',
+        'antigravity': USER_HOME / '.gemini/antigravity',
+        'codebuddy': USER_HOME / '.codebuddy',
+        'qoder': USER_HOME / '.qoder',
+        'workbuddy': USER_HOME / '.workbuddy',
+        'workbuddy-ai': USER_HOME / '.workbuddy-ai',
+        'pi': USER_HOME / '.pi/agent',
+        'opencode': USER_HOME / '.local/share/opencode',
+        'dsh': USER_HOME / '.dsh',
+        'zcode': USER_HOME / '.zcode',
+        'trae-cn': USER_HOME / '.trae-cn',
+        'ollama': USER_HOME / '.ollama',
+    }
+    if agent in data_roots:
+        return data_roots[agent]
+    spec = _generic_agent_spec(agent)
+    if spec is not None:
+        return spec.data_root
+    return USER_HOME / '.pi/agent'
+
+
+def resolve_desktop_executable(agent: str) -> pathlib.Path | None:
+    """Resolve the authoritative Desktop executable from unified discovery (never silently overriding invalid manual paths)."""
+    inv = resolve_agent_invocation(agent, 'desktop', purpose='desktop')
+    if inv.executable and not inv.failure_code:
+        return pathlib.Path(inv.executable)
+    return None
+
+
+def resolve_cli_invocation(agent: str) -> ResolvedInvocation:
+    """Resolve structured CLI invocation from unified discovery (respecting manual invalid non-fallback)."""
+    return resolve_agent_invocation(agent, 'cli', purpose='cli')
+
+
+_DESKTOP_RUNTIME_AGENTS = frozenset({'qoder', 'workbuddy', 'workbuddy-ai', 'pi', 'zcode'})
+
+
 def paths(agent):
+    data_root = resolve_agent_data_root(agent)
+    inst = _unified_installation(agent)
+    primary_ch = 'desktop' if agent in _DESKTOP_RUNTIME_AGENTS else 'cli'
+    inv = resolve_agent_invocation(agent, primary_ch, purpose='paths')
+    if inv.failure_code.startswith('CONFIG_') or inv.failure_code == 'DISCOVERY_SOURCE_DISABLED':
+        return pathlib.Path(''), data_root
+    if inv.manual_override or inst is not None:
+        if inv.target and not inv.failure_code:
+            return pathlib.Path(inv.target), data_root
+        if inv.manual_override:
+            return pathlib.Path(''), data_root
+        if primary_ch == 'cli' and inst is not None and getattr(inst, 'has_desktop', False) and getattr(inst, 'desktop_exe', ''):
+            desk_inv = resolve_agent_invocation(agent, 'desktop', purpose='paths')
+            if desk_inv.target and not desk_inv.failure_code:
+                return pathlib.Path(desk_inv.target), data_root
+        return pathlib.Path(''), data_root
+
     if agent == 'codex':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/OpenAI/Codex/bin/codex.exe',
             shutil.which('codex'),
         ], USER_HOME / 'AppData/Local/Programs/OpenAI/Codex/bin/codex.exe')
-        return prog, USER_HOME / '.codex'
+        return prog, data_root
     if agent == 'claude':
         prog = _first_existing([
             USER_HOME / 'AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe',
             shutil.which('claude'),
         ], USER_HOME / 'AppData/Roaming/npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe')
-        return prog, USER_HOME / '.claude'
+        return prog, data_root
     if agent == 'antigravity':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/antigravity/Antigravity.exe',
             shutil.which('agy'),
         ], USER_HOME / 'AppData/Local/Programs/antigravity/Antigravity.exe')
-        return prog, USER_HOME / '.gemini/antigravity'
+        return prog, data_root
     if agent == 'codebuddy':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/codebuddy/bin/codebuddy.exe',
             shutil.which('codebuddy'),
         ], USER_HOME / 'AppData/Local/codebuddy/bin/codebuddy.exe')
-        return prog, USER_HOME / '.codebuddy'
+        return prog, data_root
     if agent == 'qoder':
-        return QODER_EXE, USER_HOME / '.qoder'
+        return QODER_EXE, data_root
     if agent == 'workbuddy':
-        return WORKBUDDY_EXE, USER_HOME / '.workbuddy'
+        return WORKBUDDY_EXE, data_root
     if agent == 'workbuddy-ai':
-        return WORKBUDDY_AI_EXE, USER_HOME / '.workbuddy-ai'
+        return WORKBUDDY_AI_EXE, data_root
     if agent == 'pi':
-        return pi_program(), USER_HOME / '.pi/agent'
+        return pi_program(), data_root
     if agent == 'opencode':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/ai.opencode.desktop/OpenCode.exe',
             shutil.which('opencode'),
         ], USER_HOME / 'AppData/Local/Programs/ai.opencode.desktop/OpenCode.exe')
-        return prog, USER_HOME / '.local/share/opencode'
+        return prog, data_root
     if agent == 'dsh':
         prog = _first_existing([
             DSH_EXE,
             USER_HOME / 'AppData/Local/Programs/DSH Desktop/DSH Desktop.exe',
             shutil.which('dsh'),
         ], DSH_EXE)
-        return prog, USER_HOME / '.dsh'
+        return prog, data_root
     if agent == 'zcode':
-        return ZCODE_EXE, USER_HOME / '.zcode'
+        return ZCODE_EXE, data_root
     if agent == 'trae-cn':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/Trae CN/Trae CN.exe',
             USER_HOME / 'AppData/Local/Programs/Trae CN/bin/trae-cn.cmd',
         ], USER_HOME / 'AppData/Local/Programs/Trae CN/Trae CN.exe')
-        return prog, USER_HOME / '.trae-cn'
+        return prog, data_root
     if agent == 'ollama':
         prog = _first_existing([
             USER_HOME / 'AppData/Local/Programs/Ollama/ollama.exe',
             shutil.which('ollama'),
         ], USER_HOME / 'AppData/Local/Programs/Ollama/ollama.exe')
-        return prog, USER_HOME / '.ollama'
+        return prog, data_root
     spec = _generic_agent_spec(agent)
     if spec is not None:
         return spec.executable, spec.data_root
-    return pi_program(), USER_HOME / '.pi/agent'
+    return pi_program(), data_root
 
 
 def short_process(args, **kwargs):
@@ -507,12 +1101,33 @@ def _msix_package_version(family):
     return ''
 
 
+def _unified_installation(agent):
+    if _AR is None or not hasattr(_AR, 'get_installation'):
+        return None
+    try:
+        return _AR.get_installation(agent)
+    except Exception:
+        return None
+
+
 def _desktop_exe_candidates(agent):
     local = pathlib.Path(os.getenv('LOCALAPPDATA') or USER_HOME / 'AppData/Local')
     programs = local / 'Programs'
+    out = []
+    inst = _unified_installation(agent)
+    if inst is not None:
+        if getattr(inst, 'manual_invalid', {}).get('desktop'):
+            return []
+        if getattr(inst, 'desktop_exe', ''):
+            p = pathlib.Path(inst.desktop_exe)
+            if p.is_file():
+                return [p]
+        return []
     spec = _generic_agent_spec(agent)
     if spec is not None:
-        return [spec.desktop_exe] if spec.desktop_exe else []
+        if spec.desktop_exe and spec.desktop_exe not in out:
+            out.append(spec.desktop_exe)
+        return out
     mapping = {
         'codex': [programs / 'Codex/Codex.exe', programs / 'OpenAI/Codex/Codex.exe'],
         'claude': [local / 'AnthropicClaude/claude.exe', programs / 'Claude/Claude.exe'],
@@ -528,7 +1143,10 @@ def _desktop_exe_candidates(agent):
         'trae-cn': [programs / 'Trae CN/Trae CN.exe'],
         'ollama': [programs / 'Ollama/ollama app.exe'],
     }
-    return [p for p in mapping.get(agent, ()) if p is not None]
+    for p in mapping.get(agent, ()):
+        if p is not None and p not in out:
+            out.append(p)
+    return out
 
 
 def _first_line(out):
@@ -576,9 +1194,21 @@ def _cli_exe_candidates(agent):
     local = pathlib.Path(os.getenv('LOCALAPPDATA') or USER_HOME / 'AppData/Local')
     roaming = pathlib.Path(os.getenv('APPDATA') or USER_HOME / 'AppData/Roaming')
     programs = local / 'Programs'
+    cands = []
+    inst = _unified_installation(agent)
+    if inst is not None:
+        if getattr(inst, 'manual_invalid', {}).get('cli'):
+            return []
+        if getattr(inst, 'cli_exe', ''):
+            p = pathlib.Path(inst.cli_exe)
+            if p.is_file():
+                return [p]
+        return []
     spec = _generic_agent_spec(agent)
     if spec is not None:
-        return [spec.cli_exe] if spec.cli_exe else []
+        if spec.cli_exe and spec.cli_exe not in cands:
+            cands.append(spec.cli_exe)
+        return cands
     mapping = {
         'codex': [programs / 'OpenAI/Codex/bin/codex.exe'],
         'claude': [USER_HOME / '.local/bin/claude.exe', roaming / 'npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe'],
@@ -598,7 +1228,9 @@ def _cli_exe_candidates(agent):
         'workbuddy': ('workbuddy',), 'workbuddy-ai': ('workbuddy-ai',),
         'zcode': ('zcode',), 'pi': ('pi',),
     }
-    cands = list(mapping.get(agent, ()))
+    for p in mapping.get(agent, ()):
+        if p not in cands:
+            cands.append(p)
     for cmd in cmds.get(agent, ()):
         found = shutil.which(cmd)
         if found:
@@ -742,13 +1374,16 @@ def model_snapshot(agent, with_hash=True):
     runtime_params = {}
     capabilities = None
 
+    has_config = False
     if agent == 'codex':
         source = home / 'config.toml'
-        cfg = _read_toml(source)
-        req_model = cfg.get('model') or ''
+        has_config = source.is_file()
+        cfg = _read_toml(source) if has_config else {}
+        req_model = str(cfg.get('model') or '').strip()
         selected = req_model
-        provider_name = cfg.get('model_provider') or 'OpenAI'
-        protocol = 'OpenAI Responses'
+        if has_config or req_model:
+            provider_name = cfg.get('model_provider') or 'OpenAI'
+            protocol = 'OpenAI Responses'
         effort = cfg.get('model_reasoning_effort') or cfg.get('reasoning_effort')
         if cfg.get('model_context_window'):
             try:
@@ -763,16 +1398,21 @@ def model_snapshot(agent, with_hash=True):
             runtime_params['sandbox'] = cfg['sandbox_mode']
         capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'codebuddy':
-        settings = read_json(home / 'settings.json', {})
-        source = home / 'models.json'
-        selected = str(settings.get('model') or f'custom-local:{MODEL}')
-        req_model = _strip_model_prefix(selected)
-        model = _pick_custom_model_list(read_json(source, {}), req_model)
+        settings_path = home / 'settings.json'
+        models_path = home / 'models.json'
+        has_config = settings_path.is_file() or models_path.is_file()
+        settings = read_json(settings_path, {}) if settings_path.is_file() else {}
+        source = models_path if models_path.is_file() else settings_path
+        selected = str(settings.get('model') or '').strip()
+        req_model = _strip_model_prefix(selected) if selected else ''
+        model = _pick_custom_model_list(read_json(models_path, {}), req_model) if models_path.is_file() else {}
         if not req_model and model.get('id'):
-            req_model = str(model['id'])
+            req_model = str(model['id']).strip()
             selected = 'custom-local:' + req_model
-        endpoint, protocol = model.get('url'), 'OpenAI Chat Completions'
-        provider_name = model.get('vendor') or ('OpenCode Go' if 'opencode.ai' in str(endpoint or '') else 'Custom')
+        endpoint = model.get('url')
+        if has_config or req_model:
+            protocol = 'OpenAI Chat Completions'
+            provider_name = model.get('vendor') or ('OpenCode Go' if 'opencode.ai' in str(endpoint or '') else ('Custom' if req_model else ''))
         context, output = model.get('maxInputTokens'), model.get('maxOutputTokens')
         effort = settings.get('reasoningEffort') or (model.get('reasoning') or {}).get('defaultEffort')
         if model.get('supportsReasoning'):
@@ -784,21 +1424,24 @@ def model_snapshot(agent, with_hash=True):
         }
     elif agent == 'claude':
         source = home / 'settings.json'
-        settings = read_json(source, {})
+        has_config = source.is_file()
+        settings = read_json(source, {}) if has_config else {}
         env = settings.get('env') or {}
-        req_model = str(settings.get('model') or env.get('ANTHROPIC_MODEL') or MODEL)
+        req_model = str(settings.get('model') or env.get('ANTHROPIC_MODEL') or '').strip()
         selected = req_model
         endpoint = env.get('ANTHROPIC_BASE_URL')
-        protocol = 'Anthropic Messages'
-        provider_name = 'OpenCode Go' if 'opencode.ai' in str(endpoint or '') else 'Anthropic'
+        if has_config or req_model:
+            protocol = 'Anthropic Messages'
+            provider_name = 'OpenCode Go' if 'opencode.ai' in str(endpoint or '') else 'Anthropic'
         try:
             context = int(env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS') or 0) or None
         except (TypeError, ValueError):
             context = None
-        try:
-            output = int(env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS') or 64000) or None
-        except (TypeError, ValueError):
-            output = 64000
+        if has_config or req_model:
+            try:
+                output = int(env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS') or 64000) or None
+            except (TypeError, ValueError):
+                output = 64000
         effort = settings.get('effortLevel') or env.get('CLAUDE_CODE_EFFORT_LEVEL')
         if settings.get('alwaysThinkingEnabled'):
             thinking_mode = 'always'
@@ -806,45 +1449,56 @@ def model_snapshot(agent, with_hash=True):
         capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'antigravity':
         source = USER_HOME / '.gemini/config/config.json'
-        cfg = read_json(source, {})
+        has_config = source.is_file()
+        cfg = read_json(source, {}) if has_config else {}
         user_settings = cfg.get('userSettings') or {}
-        provider_name = 'Google Antigravity'
-        protocol = 'Gemini Agent RPC'
-        req_model = str(user_settings.get('defaultModel') or 'gemini-4-neon-high')
+        req_model = str(user_settings.get('defaultModel') or '').strip()
         selected = req_model
-        effort = 'high' if 'high' in req_model.lower() else 'auto'
-        thinking_mode = 'adaptive'
+        if has_config or req_model:
+            provider_name = 'Google Antigravity'
+            protocol = 'Gemini Agent RPC'
+            if req_model:
+                effort = 'high' if 'high' in req_model.lower() else 'auto'
+                thinking_mode = 'adaptive'
         if user_settings.get('autoExecutionPolicy'):
             runtime_params['auto_exec'] = str(user_settings['autoExecutionPolicy']).rsplit('_', 1)[-1].lower()
         capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'qoder':
         source = home / 'settings.json'
-        settings = read_json(source, {})
+        has_config = source.is_file()
+        settings = read_json(source, {}) if has_config else {}
         model_cfg = settings.get('model') if isinstance(settings.get('model'), dict) else {}
-        selected = str(model_cfg.get('name') or f'opencode-go/{MODEL}')
-        req_model = _strip_model_prefix(selected)
-        prov_key = selected.split('/', 1)[0] if '/' in selected else 'opencode-go'
-        provider = (settings.get('providers') or {}).get(prov_key) or (settings.get('providers') or {}).get('opencode-go') or {}
-        model = next((m for m in provider.get('models', []) if m.get('model') == req_model), {})
+        selected = str(model_cfg.get('name') or '').strip()
+        req_model = _strip_model_prefix(selected) if selected else ''
+        prov_key = selected.split('/', 1)[0] if '/' in selected else ''
+        provider = (settings.get('providers') or {}).get(prov_key) if prov_key else {}
+        if not provider and has_config:
+            provider = (settings.get('providers') or {}).get('opencode-go') or {}
+        model = next((m for m in provider.get('models', []) if req_model and m.get('model') == req_model), {})
         endpoint = provider.get('baseUrl')
-        protocol = provider.get('protocol') or 'OpenAI Chat Completions'
-        provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else prov_key
+        if has_config or req_model:
+            protocol = provider.get('protocol') or ('OpenAI Chat Completions' if (req_model or provider) else '')
+            provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else (prov_key or ('OpenCode Go' if provider else ''))
         context = model.get('contextWindow')
         output = model.get('maxOutputTokens')
-        prefs = (model_cfg.get('preferences') or {}).get(selected) or {}
+        prefs = (model_cfg.get('preferences') or {}).get(selected) or {} if selected else {}
         effort = ((prefs.get('reasoning') or {}).get('effort')
-                  or ('max' if provider else None))
+                  or ('max' if provider and req_model else None))
         if (prefs.get('reasoning') or {}).get('enabled') is True:
             thinking_mode = 'enabled'
     elif agent in ('workbuddy', 'workbuddy-ai'):
-        source = home / 'models.json'
-        settings = read_json(home / 'settings.json', {})
-        model = _pick_custom_model_list(read_json(source, []), settings.get('model') or MODEL)
-        req_model = str(model.get('id') or settings.get('model') or '')
+        models_path = home / 'models.json'
+        settings_path = home / 'settings.json'
+        has_config = models_path.is_file() or settings_path.is_file()
+        source = models_path if models_path.is_file() else settings_path
+        settings = read_json(settings_path, {}) if settings_path.is_file() else {}
+        model = _pick_custom_model_list(read_json(models_path, []), settings.get('model') or '') if models_path.is_file() else {}
+        req_model = str(model.get('id') or settings.get('model') or '').strip()
         selected = ('custom-local:' + req_model) if req_model else ''
         endpoint = model.get('url')
-        protocol = 'OpenAI Chat Completions' if endpoint else 'WorkBuddy Cloud'
-        provider_name = model.get('vendor') or ('WorkBuddy 云端' if agent == 'workbuddy' else 'WorkBuddy AI Cloud')
+        if has_config or req_model:
+            protocol = 'OpenAI Chat Completions' if endpoint else 'WorkBuddy Cloud'
+            provider_name = model.get('vendor') or ('WorkBuddy 云端' if agent == 'workbuddy' else 'WorkBuddy AI Cloud')
         context = model.get('maxInputTokens')
         output = model.get('maxOutputTokens')
         effort = (model.get('reasoning') or {}).get('defaultEffort')
@@ -856,16 +1510,20 @@ def model_snapshot(agent, with_hash=True):
             'structured_output': True,
         }
     elif agent == 'pi':
-        source = home / 'models.json'
-        settings = read_json(home / 'settings.json', {})
-        prov_key = str(settings.get('defaultProvider') or 'opencode-go')
-        req_model = str(settings.get('defaultModel') or MODEL)
-        selected = f'{prov_key}/{req_model}'
-        provider = (read_json(source, {}).get('providers') or {}).get(prov_key) or {}
-        model = next((m for m in provider.get('models', []) if m.get('id') == req_model), {})
+        models_path = home / 'models.json'
+        settings_path = home / 'settings.json'
+        has_config = models_path.is_file() or settings_path.is_file()
+        source = models_path if models_path.is_file() else settings_path
+        settings = read_json(settings_path, {}) if settings_path.is_file() else {}
+        prov_key = str(settings.get('defaultProvider') or '').strip()
+        req_model = str(settings.get('defaultModel') or '').strip()
+        selected = f'{prov_key}/{req_model}' if (prov_key and req_model) else req_model
+        provider = ((read_json(models_path, {}).get('providers') or {}).get(prov_key) or {}) if (models_path.is_file() and prov_key) else {}
+        model = next((m for m in provider.get('models', []) if req_model and m.get('id') == req_model), {})
         endpoint = provider.get('baseUrl') or model.get('baseUrl')
-        protocol = provider.get('api') or model.get('api') or 'openai-completions'
-        provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else prov_key
+        if has_config or req_model:
+            protocol = provider.get('api') or model.get('api') or ('openai-completions' if req_model else '')
+            provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else prov_key
         context = model.get('contextWindow')
         output = model.get('maxTokens')
         effort = (settings.get('modelThinkingLevels') or {}).get(selected) or settings.get('defaultThinkingLevel')
@@ -877,53 +1535,65 @@ def model_snapshot(agent, with_hash=True):
             thinking_mode = 'enabled'
     elif agent == 'opencode':
         cfg_file = USER_HOME / '.config/opencode/opencode.json'
-        cfg = read_json(cfg_file, {})
+        has_cfg_file = cfg_file.is_file()
+        cfg = read_json(cfg_file, {}) if has_cfg_file else {}
         meta = _opencode_latest_session_meta(home)
-        source = cfg_file if cfg_file.is_file() else (home / 'opencode.db')
-        req_model = str(cfg.get('model') or meta.get('model') or '')
+        has_config = has_cfg_file or (home / 'opencode.db').is_file()
+        source = cfg_file if has_cfg_file else (home / 'opencode.db')
+        req_model = str(cfg.get('model') or '').strip()
         prov_key = str(meta.get('provider') or ('opencode-go' if req_model else ''))
         selected = f'{prov_key}/{req_model}' if prov_key and req_model else req_model
-        provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else (prov_key or 'OpenCode')
-        protocol = 'OpenCode Agent SDK'
+        if has_config or req_model:
+            provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else (prov_key or 'OpenCode')
+            protocol = 'OpenCode Agent SDK'
         effort = meta.get('effort') or None
         if meta.get('agent_mode'):
             runtime_params['agent_mode'] = meta['agent_mode']
         capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'dsh':
         dsh_def, source = _read_dsh_default_model(home)
-        req_model = dsh_def.get('model') or ''
-        provider_name = dsh_def.get('provider') or 'DeepSeek Official'
-        selected = f'{provider_name}/{req_model}' if req_model else ''
-        protocol = 'DeepSeek Harness'
+        has_config = bool(source and pathlib.Path(source).is_file())
+        req_model = str(dsh_def.get('model') or '').strip()
+        if has_config or req_model:
+            provider_name = dsh_def.get('provider') or 'DeepSeek Official'
+            protocol = 'DeepSeek Harness'
+        selected = f'{provider_name}/{req_model}' if (provider_name and req_model) else req_model
         effort = dsh_def.get('reasoningEffort')
         thinking_mode = 'enabled' if effort and effort not in ('none', 'off') else None
         capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'zcode':
         source = home / 'v2/provider_config.json'
-        cfg = (read_json(source, {}).get('config') or {})
+        has_config = source.is_file()
+        cfg = (read_json(source, {}).get('config') or {}) if has_config else {}
         sel = cfg.get('defaultModelSelection') or {}
-        req_model = str(sel.get('modelId') or '')
-        provider_name = str(sel.get('providerId') or 'ZCode')
-        selected = f'{provider_name}/{req_model}' if req_model else ''
-        protocol = 'ZCode Agent API'
+        req_model = str(sel.get('modelId') or '').strip()
+        if has_config or req_model:
+            provider_name = str(sel.get('providerId') or 'ZCode')
+            protocol = 'ZCode Agent API'
+        selected = f'{provider_name}/{req_model}' if (provider_name and req_model) else req_model
         thinking_mode = 'enabled' if read_json(home / 'v2/setting.json', {}).get('messageStreamShowReasoning') else None
         capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'trae-cn':
         source = USER_HOME / 'AppData/Roaming/Trae CN/User/settings.json'
-        manifest = read_json(program.parent / 'manifest.json', {})
-        provider_name = 'Trae CN Cloud'
-        protocol = 'Trae IDE Agent'
-        req_model = 'Trae Auto'
-        selected = 'trae-cn/auto'
+        has_config = source.is_file()
+        settings = read_json(source, {}) if has_config else {}
+        manifest = read_json(program.parent / 'manifest.json', {}) if program.is_file() else {}
+        req_model = str(settings.get('trae.model') or settings.get('model') or '').strip()
+        selected = req_model
+        if has_config or req_model:
+            provider_name = 'Trae CN Cloud'
+            protocol = 'Trae IDE Agent'
         if manifest.get('channel'):
             runtime_params['channel'] = manifest['channel']
         capabilities = {'tools': True, 'reasoning': True}
     elif agent == 'ollama':
         source = home / 'models/manifests'
         local_models = _ollama_local_models(home)
-        provider_name = 'Ollama Local'
-        protocol = 'Ollama REST / OpenAI'
-        endpoint = 'http://127.0.0.1:11434'
+        has_config = source.is_dir() and bool(local_models)
+        if has_config:
+            provider_name = 'Ollama Local'
+            protocol = 'Ollama REST / OpenAI'
+            endpoint = 'http://127.0.0.1:11434'
         req_model = local_models[0] if local_models else ''
         selected = req_model
         runtime_params['local_models'] = len(local_models)
@@ -931,14 +1601,14 @@ def model_snapshot(agent, with_hash=True):
     else:
         gen_spec = _generic_agent_spec(agent)
         if gen_spec is not None:
-            provider_name = gen_spec.provider or gen_spec.label
-            protocol = gen_spec.protocol or 'Generic CLI'
-            req_model = gen_spec.default_model or ''
+            # Never populate configured model from catalog presets; read real config files only.
+            req_model = ''
             source = home
             for rel in gen_spec.config_files:
                 cfg_path = home / rel
                 if not cfg_path.is_file():
                     continue
+                has_config = True
                 source = cfg_path
                 suffix = cfg_path.suffix.lower()
                 if suffix in ('.yaml', '.yml'):
@@ -978,6 +1648,9 @@ def model_snapshot(agent, with_hash=True):
                             effort = mt['default_effort']
                 if req_model:
                     break
+            if has_config or req_model:
+                provider_name = provider_name or gen_spec.provider or gen_spec.label
+                protocol = protocol or gen_spec.protocol or 'Generic CLI'
             selected = req_model
             runtime_params['discovery_source'] = gen_spec.source
             capabilities = {'tools': True, 'reasoning': True}
@@ -994,21 +1667,26 @@ def model_snapshot(agent, with_hash=True):
 
     gen_spec = _generic_agent_spec(agent)
     adapter_desc = ('isolated config snapshot / upstream usage relay' if gen_spec is None else ('declarative CLI manifest' if gen_spec.source == 'manifest' else 'generic local CLI / auto-discovered'))
+    is_installed = program.is_file() or bool(gen_spec and gen_spec.installed)
     snapshot = {
         'agent': agent,
         'label': agent_label(agent),
         'kind': agent_kind(agent),
         'executable': str(program),
-        'installed': program.is_file() or bool(gen_spec and gen_spec.installed),
+        'installed': is_installed,
+        'has_config': has_config,
         'desktop_version': desktop_version(agent),
         'cli_version': cli_version(agent),
-        'config_source': str(source),
+        'config_source': str(source) if has_config else '未配置',
         'provider': provider_name or '未配置',
         'protocol': protocol or '未配置',
         'selected_model': selected,
         'request_model': req_model,
+        'configured_model': req_model,
         'default_model': req_model,
         'active_model': req_model,
+        'observed_model': '',
+        'historical_model': '',
         'catalog_name': offered.get('name') or req_model,
         'canonical_id': offered.get('canonical_id'),
         'endpoint': endpoint,
@@ -1019,8 +1697,8 @@ def model_snapshot(agent, with_hash=True):
         'runtime_params': runtime_params,
         'runtime_active': False,
         'runtime_state': 'stopped',
-        'runtime_status_text': '未运行 · 默认模型',
-        'model_source': 'default',
+        'runtime_status_text': '未运行 · 默认模型' if req_model else '未运行 · 未配置',
+        'model_source': 'default' if req_model else 'none',
         'capabilities': capabilities,
         'modalities': offered.get('modalities'),
         'catalog_limits': offered.get('limit'),
@@ -1044,19 +1722,22 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
     process/session), returns the real-time running model and every observed
     live parameter (context window/usage, max output tokens, reasoning effort,
     thinking mode, sampling/runtime parameters, TPS, PID).
-    When the agent is NOT running, strictly returns the agent's default model
-    and default configuration parameters.
+    When the agent is NOT running, strictly returns the agent's real configured
+    model (or empty string if unconfigured) and never invents a fake model.
     """
     base = copy.deepcopy(config_snapshot or {})
     agent = base.get('agent') or ''
-    default_model = base.get('default_model') or base.get('request_model') or ''
+    default_model = str(base.get('configured_model') or base.get('default_model') or base.get('request_model') or '').strip()
+    base['configured_model'] = default_model
     base['default_model'] = default_model
     base['active_model'] = default_model
     base['request_model'] = default_model
+    base['observed_model'] = ''
+    base['historical_model'] = ''
     base['runtime_active'] = False
     base['runtime_state'] = 'stopped'
-    base['runtime_status_text'] = '未运行 · 默认模型'
-    base['model_source'] = 'default'
+    base['runtime_status_text'] = '未运行 · 默认模型' if default_model else '未运行 · 未配置'
+    base['model_source'] = 'default' if default_model else 'none'
     base['context_ratio'] = None
     base['last_input_tokens'] = None
     base['live_tps'] = None
@@ -1106,6 +1787,13 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
     all_sessions = [a for a in (live_snapshot.get('agents') or [])
                     if isinstance(a, dict) and a.get('agent') == agent]
     running_sessions = [a for a in all_sessions if a.get('running')]
+    hist_model = next(
+        (str(a.get('model') or '').strip() for a in all_sessions
+         if str(a.get('model') or '').strip() and str(a.get('model') or '').strip() != '—'),
+        '',
+    )
+    base['historical_model'] = hist_model
+    base['has_history'] = bool(all_sessions)
     process_running = bool(source and source.get('running'))
     if not process_running and not running_sessions:
         base['runtime_params'] = params
@@ -1138,6 +1826,7 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
                             else live_item.get('model_tps'))
         if has_live_model:
             base['model_source'] = 'live'
+            base['observed_model'] = raw_model
             base['active_model'] = raw_model
             base['request_model'] = raw_model
             offered = _catalog_entry(raw_model)
@@ -1169,8 +1858,8 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
                 params[pkey] = live_params[pkey]
     else:
         base['runtime_state'] = 'idle_process'
-        base['runtime_status_text'] = '进程在线 · 默认模型'
-        base['model_source'] = 'default'
+        base['runtime_status_text'] = '进程在线 · 默认模型' if default_model else '进程在线 · 未配置'
+        base['model_source'] = 'default' if default_model else 'none'
         base['live_status'] = 'idle'
         base['live_status_text'] = '进程在线'
 
@@ -1180,9 +1869,10 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
 
 def refresh_catalog():
     import urllib.request
+    import tls_http as _TLS
     req = urllib.request.Request('https://opencode.ai/zen/go/v1/models', headers={
         'Authorization': 'Bearer ' + credential(), 'User-Agent': 'agent-bench-desktop/1.0'})
-    with urllib.request.urlopen(req, timeout=25) as response:
+    with _TLS.urlopen_secure(req, timeout=25, urlopen_fn=urllib.request.urlopen) as response:
         data = json.load(response)
     write_json(APP_HOME / 'data/model-catalog.json', data)
     return data
@@ -1706,7 +2396,24 @@ def prepare_config(agent, folder, relay, isolated=False):
 
 
 def command_for(agent, config, prompt_path, session, no_tools):
-    program, _ = paths(agent)
+    from agent_discovery.models import InvocationError
+    primary_ch = 'desktop' if agent in _DESKTOP_RUNTIME_AGENTS else 'cli'
+    inv = resolve_agent_invocation(agent, primary_ch, purpose='run', require_current_validation=True)
+    inst = _unified_installation(agent)
+    if inv.manual_override or inst is not None:
+        if inv.failure_code or not inv.target:
+            raise InvocationError(
+                inv.failure_message or f'{agent} 的 {primary_ch.upper()} 路径不可用，请重新配置或检测。',
+                failure_code=inv.failure_code or 'CLI_NOT_DISCOVERED',
+            )
+        program = pathlib.Path(inv.target)
+    else:
+        program, _ = paths(agent)
+        if not str(program) or inv.failure_code == 'DISCOVERY_SOURCE_DISABLED':
+            raise InvocationError(
+                inv.failure_message or f'{agent} 的 {primary_ch.upper()} 路径不可用。',
+                failure_code=inv.failure_code or 'CLI_NOT_DISCOVERED',
+            )
     env = os.environ.copy()
     for key in ('ACC_PRODUCT_CONFIG_PATH', 'WORKBUDDY_CONFIG_DIR', 'CODEBUDDY_FORCE_LITE_WB_BUNDLE',
                 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'PI_CODING_AGENT_DIR'):
@@ -1739,7 +2446,11 @@ def command_for(agent, config, prompt_path, session, no_tools):
         args = [str(program), str(pathlib.Path(__file__).with_name('qoder_runner.mjs')), str(prompt_path), str(config / 'provider.json'), session, str(no_tools).lower()]
     elif _generic_agent_spec(agent) is not None:
         spec = _generic_agent_spec(agent)
-        exe = spec.cli_exe if (spec.cli_exe and spec.cli_exe.is_file()) else program
+        exe = (
+            program
+            if (inv.manual_override or (str(program) and program.is_file()))
+            else (spec.cli_exe if (spec.cli_exe and spec.cli_exe.is_file()) else program)
+        )
         for k, v in spec.extra_env:
             env[k] = v
         template = list(spec.run_args) if spec.run_args else ([] if spec.stdin_prompt else ['-p', '{prompt}'])

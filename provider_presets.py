@@ -313,7 +313,7 @@ def resolve(payload, *, live: bool):
     if 'providerId' not in payload and 'provider' not in payload and payload.get('endpoint'):
         return payload
     protocol = payload.get('protocol', 'openai')
-    if protocol not in ('openai', 'responses', 'anthropic'):
+    if protocol not in ('openai', 'responses', 'anthropic', 'gemini'):
         raise ValueError('请选择支持的 HTTP 协议')
     if not live:
         return dict(payload, endpoint='https://custom-demo.invalid/v1', apiKey='')

@@ -13,6 +13,10 @@
     '<svg class="ui-select-check" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">' +
     '<path d="M3.5 8.2L6.6 11.2L12.5 4.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
     '</svg>';
+  const SEARCH_SVG =
+    '<svg class="ui-select-search-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>' +
+    '</svg>';
 
   const selectDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
   const instances = new WeakMap();
@@ -86,6 +90,11 @@
     if (activeInst) closeMenu(false);
 
     const menu = ensurePortal();
+    if (inst.select.closest('#fp-pane-specific')) {
+      menu.dataset.size = 'spec';
+    } else {
+      delete menu.dataset.size;
+    }
     clearTimeout(closeTimer);
     activeInst = inst;
     inst.setOpen(true);
@@ -98,12 +107,16 @@
     if (showSearch) {
       const searchWrap = document.createElement('div');
       searchWrap.className = 'ui-select-search-wrap';
+      const searchField = document.createElement('label');
+      searchField.className = 'ui-select-search-field';
+      searchField.insertAdjacentHTML('beforeend', SEARCH_SVG);
       filterInput = document.createElement('input');
       filterInput.type = 'search';
       filterInput.className = 'ui-select-search';
       filterInput.placeholder = `筛选 ${opts.length} 个选项…`;
       filterInput.setAttribute('aria-label', '筛选下拉选项');
-      searchWrap.appendChild(filterInput);
+      searchField.appendChild(filterInput);
+      searchWrap.appendChild(searchField);
       menu.appendChild(searchWrap);
     }
 

@@ -3,3 +3,4 @@
 *.png binary
 *.bin binary
 app/data/* -text -whitespace
+app/data/** -text -whitespace

@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
@@ -23,6 +25,8 @@ namespace AgentBenchInstaller
         public string RequestedDir = "";
         public string ShortcutPath = "";
         public string LaunchExe = "";
+        public string NewVersion = "";
+        public string PreviousVersion = "";
         public bool Isolated;
         public List<string> ExcludedRoots = new List<string>();
     }
@@ -157,10 +161,61 @@ namespace AgentBenchInstaller
             return false;
         }
 
+        static string ExtractJsonVersion(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            int idx = text.IndexOf("\"version\"", StringComparison.Ordinal);
+            if (idx < 0) return "";
+            int colon = text.IndexOf(':', idx);
+            int first = colon >= 0 ? text.IndexOf('"', colon + 1) : -1;
+            int second = first >= 0 ? text.IndexOf('"', first + 1) : -1;
+            if (first >= 0 && second > first)
+                return text.Substring(first + 1, second - first - 1).Trim();
+            return "";
+        }
+
+        static string ReadPayloadVersion()
+        {
+            try
+            {
+                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadResource))
+                {
+                    if (stream == null) return "";
+                    using (var archive = new ZipArchive(stream, ZipArchiveMode.Read, true))
+                    {
+                        ZipArchiveEntry entry = archive.GetEntry("install-manifest.json");
+                        if (entry == null) return "";
+                        using (var reader = new StreamReader(entry.Open(), Encoding.UTF8))
+                            return ExtractJsonVersion(reader.ReadToEnd());
+                    }
+                }
+            }
+            catch { return ""; }
+        }
+
+        static string ReadExistingVersion(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return "";
+            foreach (string name in new[] { "install-manifest.json", "install-info.json" })
+            {
+                try
+                {
+                    string p = Path.Combine(dir, name);
+                    if (!File.Exists(p)) continue;
+                    string v = ExtractJsonVersion(File.ReadAllText(p, Encoding.UTF8));
+                    if (!string.IsNullOrEmpty(v)) return v;
+                }
+                catch { }
+            }
+            return "";
+        }
+
         internal static InstallResult ExecuteInstall(Options o, Action<int, string> onProgress)
         {
             string requestedDir = ResolveInstallDir(o);
             string installDir = requestedDir;
+            string newVersion = ReadPayloadVersion();
+            string previousVersion = ReadExistingVersion(requestedDir);
             string plannedShortcut = "";
             string safeWorkDir = null;
             bool preflightPassed = false;
@@ -172,7 +227,7 @@ namespace AgentBenchInstaller
                 {
                     installDir = SelectSafeInstallDir(requestedDir);
                     PreflightInstall(installDir);
-                    plannedShortcut = PreflightShortcut(o, requestedDir, installDir);
+                    plannedShortcut = PreflightShortcut(o, requestedDir, installDir, newVersion);
                 }
                 catch (Exception ex)
                 {
@@ -181,7 +236,12 @@ namespace AgentBenchInstaller
                 }
                 preflightPassed = true;
                 if (!string.Equals(installDir, requestedDir, StringComparison.OrdinalIgnoreCase))
-                    Report(onProgress, 10, "原目录非空，为保护已有文件已隔离到新目录：" + installDir);
+                {
+                    string isoMsg = !string.IsNullOrEmpty(previousVersion)
+                        ? "检测到原目录已有版本 " + previousVersion + "，已安全隔离安装新版本 " + (string.IsNullOrEmpty(newVersion) ? "" : newVersion + " ") + "到：" + installDir
+                        : "原目录非空，为保护已有文件已隔离到新目录：" + installDir;
+                    Report(onProgress, 10, isoMsg);
+                }
 
                 List<string> excludedRoots = BuildExcludedRoots(requestedDir, installDir);
                 safeWorkDir = CreateSafeWorkingDirectory(excludedRoots);
@@ -223,7 +283,7 @@ namespace AgentBenchInstaller
                 }
 
                 Report(onProgress, 96, "正在写入安装信息…");
-                WriteInstallInfo(installDir, requestedDir, shortcutPath, launchExe);
+                WriteInstallInfo(installDir, requestedDir, shortcutPath, launchExe, previousVersion);
                 Report(onProgress, 100, "安装完成。");
 
                 return new InstallResult
@@ -232,6 +292,8 @@ namespace AgentBenchInstaller
                     RequestedDir = requestedDir,
                     ShortcutPath = shortcutPath,
                     LaunchExe = launchExe,
+                    NewVersion = newVersion,
+                    PreviousVersion = previousVersion,
                     Isolated = !string.Equals(installDir, requestedDir, StringComparison.OrdinalIgnoreCase),
                     ExcludedRoots = excludedRoots,
                 };
@@ -1223,7 +1285,7 @@ namespace AgentBenchInstaller
             return shortcutDir;
         }
 
-        static string SelectShortcutPath(string shortcutDir)
+        static string SelectShortcutPath(string shortcutDir, string version = "")
         {
             string canonical = Path.Combine(shortcutDir, ShortcutName);
             EnsurePathChainNoReparse(canonical);
@@ -1267,10 +1329,10 @@ namespace AgentBenchInstaller
                     // A regular file appeared after preflight; preserve it and pick another name.
                 }
             }
-            return SelectShortcutPath(shortcutDir);
+            return SelectShortcutPath(shortcutDir, ReadPayloadVersion());
         }
 
-        static string PreflightShortcut(Options o, string requestedDir, string installDir)
+        static string PreflightShortcut(Options o, string requestedDir, string installDir, string version = "")
         {
             if (o.NoShortcut) return "";
             string shortcutDir = ResolveShortcutDirectory(o);
@@ -1282,7 +1344,7 @@ namespace AgentBenchInstaller
                 throw new InvalidOperationException("快捷方式目录不是普通目录，拒绝写入：" + shortcutDir);
             if (PathsOverlap(shortcutDir, requestedDir) || PathsOverlap(shortcutDir, installDir))
                 throw new InvalidOperationException("快捷方式目录与安装目录或原安装目录重叠，拒绝写入：" + shortcutDir);
-            string selected = SelectShortcutPath(shortcutDir);
+            string selected = SelectShortcutPath(shortcutDir, version);
             EnsurePathChainNoReparse(selected);
             return selected;
         }
@@ -1521,30 +1583,17 @@ namespace AgentBenchInstaller
             }
         }
 
-        static void WriteInstallInfo(string installDir, string requestedDir, string shortcutPath, string launchExe)
+        static void WriteInstallInfo(string installDir, string requestedDir, string shortcutPath, string launchExe, string previousVersion = "")
         {
             try
             {
-                string version = "";
-                string manifest = Path.Combine(installDir, "install-manifest.json");
-                if (File.Exists(manifest))
-                {
-                    string text = File.ReadAllText(manifest, Encoding.UTF8);
-                    int idx = text.IndexOf("\"version\"", StringComparison.Ordinal);
-                    if (idx >= 0)
-                    {
-                        int colon = text.IndexOf(':', idx);
-                        int first = colon >= 0 ? text.IndexOf('"', colon + 1) : -1;
-                        int second = first >= 0 ? text.IndexOf('"', first + 1) : -1;
-                        if (first >= 0 && second > first)
-                            version = text.Substring(first + 1, second - first - 1);
-                    }
-                }
+                string version = ReadExistingVersion(installDir);
                 bool isolated = !string.Equals(installDir, requestedDir, StringComparison.OrdinalIgnoreCase);
                 var sb = new StringBuilder();
                 sb.Append("{\r\n");
                 sb.Append("  \"app\": \"Agent Bench\",\r\n");
                 sb.Append("  \"version\": ").Append(JsonString(version)).Append(",\r\n");
+                sb.Append("  \"previousVersion\": ").Append(JsonString(previousVersion)).Append(",\r\n");
                 sb.Append("  \"installDir\": ").Append(JsonString(installDir)).Append(",\r\n");
                 sb.Append("  \"requestedInstallDir\": ").Append(JsonString(requestedDir)).Append(",\r\n");
                 sb.Append("  \"isolated\": ").Append(isolated ? "true" : "false").Append(",\r\n");
@@ -1804,64 +1853,1293 @@ namespace AgentBenchInstaller
         }
     }
 
+    sealed class BenchTheme
+    {
+        public Color Canvas;
+        public Color Surface;
+        public Color Sidebar;
+        public Color Border;
+        public Color Track;
+        public Color Accent;
+        public Color AccentHover;
+        public Color AccentPressed;
+        public Color BtnEdge;
+        public Color ChipBg;
+        public Color InkPrimary;
+        public Color InkMuted;
+        public Color InkFaint;
+        public Color OkGreen;
+        public Color OkWash;
+        public Color WarnAmber;
+        public Color WarnWash;
+        public Color ErrorRed;
+        public Color ErrorWash;
+        public Color DangerHover;
+        public Color DangerPressed;
+
+        public static BenchTheme ForCurrentSeason()
+        {
+            int m = DateTime.Now.Month;
+            var t = new BenchTheme
+            {
+                Surface = Color.White,
+                InkPrimary = Color.FromArgb(36, 33, 25),
+                InkMuted = Color.FromArgb(70, 63, 51),
+                InkFaint = Color.FromArgb(89, 80, 66),
+                OkGreen = Color.FromArgb(59, 102, 72),
+                OkWash = Color.FromArgb(237, 244, 234),
+                WarnAmber = Color.FromArgb(180, 83, 9),
+                WarnWash = Color.FromArgb(251, 236, 226),
+                ErrorRed = Color.FromArgb(159, 92, 85),
+                ErrorWash = Color.FromArgb(248, 237, 234),
+                DangerHover = Color.FromArgb(180, 60, 60),
+                DangerPressed = Color.FromArgb(150, 44, 44),
+            };
+            if (m >= 3 && m <= 5)
+            {
+                // 春 · 苔石新绿
+                t.Canvas = Color.FromArgb(248, 251, 245);
+                t.Sidebar = Color.FromArgb(237, 242, 230);
+                t.Border = Color.FromArgb(205, 217, 190);
+                t.Track = Color.FromArgb(222, 231, 211);
+                t.Accent = Color.FromArgb(53, 94, 67);
+                t.AccentHover = Color.FromArgb(40, 74, 52);
+                t.AccentPressed = Color.FromArgb(29, 56, 38);
+                t.BtnEdge = Color.FromArgb(111, 146, 121);
+                t.ChipBg = Color.FromArgb(228, 239, 224);
+                t.OkGreen = Color.FromArgb(53, 94, 67);
+            }
+            else if (m >= 6 && m <= 8)
+            {
+                // 夏 · 碧水松青
+                t.Canvas = Color.FromArgb(245, 251, 250);
+                t.Sidebar = Color.FromArgb(230, 243, 241);
+                t.Border = Color.FromArgb(191, 219, 216);
+                t.Track = Color.FromArgb(211, 232, 230);
+                t.Accent = Color.FromArgb(42, 69, 72);
+                t.AccentHover = Color.FromArgb(31, 53, 56);
+                t.AccentPressed = Color.FromArgb(22, 39, 41);
+                t.BtnEdge = Color.FromArgb(78, 137, 139);
+                t.ChipBg = Color.FromArgb(220, 240, 238);
+                t.OkGreen = Color.FromArgb(45, 106, 93);
+                t.OkWash = Color.FromArgb(231, 245, 242);
+            }
+            else if (m >= 9 && m <= 11)
+            {
+                // 秋 · 琥珀赭石
+                t.Canvas = Color.FromArgb(253, 249, 243);
+                t.Sidebar = Color.FromArgb(248, 238, 226);
+                t.Border = Color.FromArgb(230, 208, 182);
+                t.Track = Color.FromArgb(241, 225, 204);
+                t.Accent = Color.FromArgb(84, 56, 40);
+                t.AccentHover = Color.FromArgb(65, 42, 30);
+                t.AccentPressed = Color.FromArgb(48, 30, 21);
+                t.BtnEdge = Color.FromArgb(163, 112, 68);
+                t.ChipBg = Color.FromArgb(244, 230, 212);
+            }
+            else
+            {
+                // 冬 · 寒雾岩蓝
+                t.Canvas = Color.FromArgb(247, 250, 253);
+                t.Sidebar = Color.FromArgb(234, 241, 247);
+                t.Border = Color.FromArgb(200, 214, 227);
+                t.Track = Color.FromArgb(218, 229, 239);
+                t.Accent = Color.FromArgb(35, 71, 92);
+                t.AccentHover = Color.FromArgb(26, 54, 71);
+                t.AccentPressed = Color.FromArgb(21, 45, 60);
+                t.BtnEdge = Color.FromArgb(104, 128, 153);
+                t.ChipBg = Color.FromArgb(221, 234, 244);
+            }
+            return t;
+        }
+    }
+
+    static class BenchGfx
+    {
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("user32.dll")]
+        static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+        public static void ApplyWin11RoundedCorners(IntPtr hwnd)
+        {
+            try
+            {
+                int pref = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(hwnd, 33, ref pref, sizeof(int));
+            }
+            catch { }
+        }
+
+        public static void DragWindow(Form form)
+        {
+            if (form == null || !form.IsHandleCreated) return;
+            try
+            {
+                ReleaseCapture();
+                SendMessage(form.Handle, 0x00A1, 0x0002, 0);
+            }
+            catch { }
+        }
+
+        public static GraphicsPath RoundedRect(RectangleF r, float radius)
+        {
+            var path = new GraphicsPath();
+            float d = radius * 2.0f;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            if (d <= 0.5f)
+            {
+                path.AddRectangle(r);
+                path.CloseFigure();
+                return path;
+            }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        public static float EaseOutCubic(float t)
+        {
+            if (t <= 0f) return 0f;
+            if (t >= 1f) return 1f;
+            float inv = 1f - t;
+            return 1f - inv * inv * inv;
+        }
+
+        public static Color WithAlpha(Color c, int alpha)
+        {
+            if (alpha < 0) alpha = 0;
+            if (alpha > 255) alpha = 255;
+            return Color.FromArgb(alpha, c.R, c.G, c.B);
+        }
+
+        public static void PaintRipple(Graphics g, GraphicsPath clipPath, PointF origin, float radius, Color centerColor)
+        {
+            if (radius < 2f || centerColor.A <= 1) return;
+            GraphicsState st = g.Save();
+            try
+            {
+                g.SetClip(clipPath, CombineMode.Intersect);
+                RectangleF ell = new RectangleF(origin.X - radius, origin.Y - radius, radius * 2f, radius * 2f);
+                using (var gp = new GraphicsPath())
+                {
+                    gp.AddEllipse(ell);
+                    using (var pgb = new PathGradientBrush(gp))
+                    {
+                        pgb.CenterPoint = origin;
+                        pgb.CenterColor = centerColor;
+                        pgb.SurroundColors = new Color[] { Color.FromArgb(0, centerColor.R, centerColor.G, centerColor.B) };
+                        g.FillEllipse(pgb, ell);
+                    }
+                }
+            }
+            finally
+            {
+                g.Restore(st);
+            }
+        }
+
+        public static Font MakeUiFont(float sizePt, FontStyle style)
+        {
+            string[] preferred = new string[] { "HarmonyOS Sans SC", "Segoe UI Variable Text", "Microsoft YaHei UI", "Segoe UI" };
+            for (int i = 0; i < preferred.Length; i++)
+            {
+                try
+                {
+                    var f = new Font(preferred[i], sizePt, style);
+                    if (string.Equals(f.Name, preferred[i], StringComparison.OrdinalIgnoreCase))
+                        return f;
+                    f.Dispose();
+                }
+                catch { }
+            }
+            return new Font("Microsoft YaHei UI", sizePt, style);
+        }
+
+        public static Font MakeMonoFont(float sizePt)
+        {
+            string[] preferred = new string[] { "Cascadia Mono", "Consolas", "Microsoft YaHei UI" };
+            for (int i = 0; i < preferred.Length; i++)
+            {
+                try
+                {
+                    var f = new Font(preferred[i], sizePt, FontStyle.Regular);
+                    if (string.Equals(f.Name, preferred[i], StringComparison.OrdinalIgnoreCase))
+                        return f;
+                    f.Dispose();
+                }
+                catch { }
+            }
+            return new Font("Consolas", sizePt, FontStyle.Regular);
+        }
+
+        public static Image LoadEmbeddedImage(string resourceName)
+        {
+            try
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream s = asm.GetManifestResourceStream(resourceName))
+                {
+                    if (s == null) return null;
+                    using (var tmp = Image.FromStream(s))
+                    {
+                        return new Bitmap(tmp);
+                    }
+                }
+            }
+            catch { return null; }
+        }
+
+        public static Icon LoadEmbeddedIcon(string resourceName)
+        {
+            try
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream s = asm.GetManifestResourceStream(resourceName))
+                {
+                    if (s == null) return null;
+                    return new Icon(s);
+                }
+            }
+            catch { return null; }
+        }
+    }
+
+    enum BenchButtonKind { Primary, Outline, DriveChip, WinMin, WinClose }
+
+    sealed class BenchTactileButton : Control
+    {
+        readonly BenchTheme _theme;
+        readonly BenchButtonKind _kind;
+        readonly float _scale;
+        readonly System.Windows.Forms.Timer _animTimer;
+        readonly Stopwatch _clock = new Stopwatch();
+
+        bool _hovered;
+        bool _pressed;
+        bool _selected;
+        float _curScale = 1.0f;
+        float _targetScale = 1.0f;
+
+        bool _rippleActive;
+        bool _rippleReleasing;
+        PointF _rippleOrigin;
+        float _rippleMaxRadius;
+        long _rippleStartMs;
+        long _rippleReleaseMs;
+
+        public bool Selected
+        {
+            get { return _selected; }
+            set { if (_selected != value) { _selected = value; Invalidate(); } }
+        }
+
+        public BenchTactileButton(BenchTheme theme, BenchButtonKind kind, float scale)
+        {
+            _theme = theme;
+            _kind = kind;
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor |
+                ControlStyles.Selectable, true);
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+            TabStop = (kind != BenchButtonKind.WinMin && kind != BenchButtonKind.WinClose);
+            _clock.Start();
+            _animTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _animTimer.Tick += OnAnimTick;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        float PressScaleTarget()
+        {
+            if (_kind == BenchButtonKind.WinMin || _kind == BenchButtonKind.WinClose) return 0.92f;
+            if (_kind == BenchButtonKind.DriveChip) return 0.985f;
+            return 0.968f;
+        }
+
+        void StartAnim()
+        {
+            if (!_animTimer.Enabled) _animTimer.Start();
+        }
+
+        void OnAnimTick(object sender, EventArgs e)
+        {
+            bool needMore = false;
+            float diff = _targetScale - _curScale;
+            float speed = _pressed ? 0.45f : 0.22f;
+            if (Math.Abs(diff) > 0.0015f)
+            {
+                _curScale += diff * speed;
+                needMore = true;
+            }
+            else
+            {
+                _curScale = _targetScale;
+            }
+
+            if (_rippleActive)
+            {
+                long now = _clock.ElapsedMilliseconds;
+                if (_rippleReleasing && (now - _rippleReleaseMs) >= 240)
+                {
+                    _rippleActive = false;
+                    _rippleReleasing = false;
+                }
+                else
+                {
+                    needMore = true;
+                }
+            }
+
+            Invalidate();
+            if (!needMore) _animTimer.Stop();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            _hovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hovered = false;
+            if (_pressed)
+            {
+                _pressed = false;
+                _targetScale = 1.0f;
+                if (_rippleActive && !_rippleReleasing)
+                {
+                    _rippleReleasing = true;
+                    _rippleReleaseMs = _clock.ElapsedMilliseconds;
+                }
+                StartAnim();
+            }
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!Enabled || e.Button != MouseButtons.Left) return;
+            _pressed = true;
+            _targetScale = PressScaleTarget();
+            if (_kind != BenchButtonKind.WinMin && _kind != BenchButtonKind.WinClose)
+            {
+                _rippleActive = true;
+                _rippleReleasing = false;
+                _rippleOrigin = new PointF(e.X, e.Y);
+                float dx = Math.Max(e.X, Width - e.X);
+                float dy = Math.Max(e.Y, Height - e.Y);
+                _rippleMaxRadius = (float)Math.Sqrt(dx * dx + dy * dy) + 6f;
+                _rippleStartMs = _clock.ElapsedMilliseconds;
+            }
+            StartAnim();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_pressed)
+            {
+                _pressed = false;
+                _targetScale = 1.0f;
+                if (_rippleActive && !_rippleReleasing)
+                {
+                    _rippleReleasing = true;
+                    _rippleReleaseMs = _clock.ElapsedMilliseconds;
+                }
+                StartAnim();
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter))
+            {
+                OnClick(EventArgs.Empty);
+                e.Handled = true;
+            }
+        }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+            if (!Enabled)
+            {
+                _pressed = false;
+                _hovered = false;
+                _targetScale = 1.0f;
+                _curScale = 1.0f;
+                _rippleActive = false;
+            }
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            float pad = 1.5f;
+            float w = Width - pad * 2f;
+            float h = Height - pad * 2f;
+            if (w <= 2f || h <= 2f) return;
+
+            float sw = w * _curScale;
+            float sh = h * _curScale;
+            RectangleF rect = new RectangleF((Width - sw) * 0.5f, (Height - sh) * 0.5f, sw, sh);
+            float radius = (_kind == BenchButtonKind.WinMin || _kind == BenchButtonKind.WinClose) ? 6f * _scale : 10f * _scale;
+
+            using (GraphicsPath path = BenchGfx.RoundedRect(rect, radius))
+            {
+                Color fill = Color.Transparent;
+                Color border = Color.Transparent;
+                Color fg = _theme.InkPrimary;
+                float borderW = 1.0f;
+
+                if (_kind == BenchButtonKind.Primary)
+                {
+                    if (!Enabled)
+                    {
+                        fill = _theme.Track;
+                        border = _theme.Border;
+                        fg = _theme.InkFaint;
+                    }
+                    else if (_pressed)
+                    {
+                        fill = _theme.AccentPressed;
+                        border = _theme.AccentPressed;
+                        fg = Color.White;
+                    }
+                    else if (_hovered)
+                    {
+                        fill = _theme.AccentHover;
+                        border = _theme.Accent;
+                        fg = Color.White;
+                    }
+                    else
+                    {
+                        fill = _theme.Accent;
+                        border = _theme.AccentPressed;
+                        fg = Color.White;
+                    }
+                }
+                else if (_kind == BenchButtonKind.Outline)
+                {
+                    if (!Enabled)
+                    {
+                        fill = _theme.Canvas;
+                        border = _theme.Border;
+                        fg = _theme.InkFaint;
+                    }
+                    else if (_pressed)
+                    {
+                        fill = _theme.ChipBg;
+                        border = _theme.BtnEdge;
+                        fg = _theme.Accent;
+                    }
+                    else if (_hovered)
+                    {
+                        fill = _theme.Surface;
+                        border = _theme.BtnEdge;
+                        fg = _theme.Accent;
+                    }
+                    else
+                    {
+                        fill = _theme.Surface;
+                        border = _theme.Border;
+                        fg = _theme.InkPrimary;
+                    }
+                }
+                else if (_kind == BenchButtonKind.DriveChip)
+                {
+                    if (_selected)
+                    {
+                        fill = _theme.ChipBg;
+                        border = _theme.Accent;
+                        borderW = 1.5f;
+                        fg = _theme.InkPrimary;
+                    }
+                    else if (_pressed)
+                    {
+                        fill = _theme.ChipBg;
+                        border = _theme.BtnEdge;
+                        fg = _theme.Accent;
+                    }
+                    else if (_hovered)
+                    {
+                        fill = _theme.Surface;
+                        border = _theme.BtnEdge;
+                        fg = _theme.Accent;
+                    }
+                    else
+                    {
+                        fill = _theme.Canvas;
+                        border = _theme.Border;
+                        fg = _theme.InkMuted;
+                    }
+                }
+                else if (_kind == BenchButtonKind.WinMin)
+                {
+                    fill = _pressed ? _theme.Border : (_hovered ? _theme.Track : Color.Transparent);
+                    fg = _hovered ? _theme.InkPrimary : _theme.InkMuted;
+                }
+                else if (_kind == BenchButtonKind.WinClose)
+                {
+                    fill = !Enabled ? Color.Transparent : (_pressed ? _theme.DangerPressed : (_hovered ? _theme.DangerHover : Color.Transparent));
+                    fg = !Enabled ? _theme.Border : ((_hovered || _pressed) ? Color.White : _theme.InkMuted);
+                }
+
+                if (fill.A > 0)
+                {
+                    using (var b = new SolidBrush(fill))
+                        g.FillPath(b, path);
+                }
+
+                if (_rippleActive)
+                {
+                    long now = _clock.ElapsedMilliseconds;
+                    float grow = BenchGfx.EaseOutCubic((now - _rippleStartMs) / 340f);
+                    float r = _rippleMaxRadius * (0.08f + 0.92f * grow);
+                    float fade = 1f;
+                    if (_rippleReleasing)
+                    {
+                        fade = 1f - Math.Min(1f, (now - _rippleReleaseMs) / 240f);
+                    }
+                    Color baseTint = (_kind == BenchButtonKind.Primary)
+                        ? Color.White
+                        : _theme.Accent;
+                    int maxAlpha = (_kind == BenchButtonKind.Primary) ? 68 : 38;
+                    BenchGfx.PaintRipple(g, path, _rippleOrigin, r, BenchGfx.WithAlpha(baseTint, (int)(maxAlpha * fade)));
+                }
+
+                if (_pressed && Enabled && _kind != BenchButtonKind.WinMin && _kind != BenchButtonKind.WinClose)
+                {
+                    using (var innerPen = new Pen(BenchGfx.WithAlpha(Color.Black, _kind == BenchButtonKind.Primary ? 38 : 20), 1.5f))
+                        g.DrawPath(innerPen, path);
+                }
+
+                if (border.A > 0)
+                {
+                    using (var pen = new Pen(border, borderW))
+                        g.DrawPath(pen, path);
+                }
+
+                if (_kind == BenchButtonKind.WinMin)
+                {
+                    float cx = rect.X + rect.Width * 0.5f;
+                    float cy = rect.Y + rect.Height * 0.5f;
+                    float half = 5f * _scale;
+                    using (var p = new Pen(fg, 1.4f * _scale))
+                    {
+                        p.StartCap = LineCap.Round;
+                        p.EndCap = LineCap.Round;
+                        g.DrawLine(p, cx - half, cy, cx + half, cy);
+                    }
+                }
+                else if (_kind == BenchButtonKind.WinClose)
+                {
+                    float cx = rect.X + rect.Width * 0.5f;
+                    float cy = rect.Y + rect.Height * 0.5f;
+                    float half = 4.2f * _scale;
+                    using (var p = new Pen(fg, 1.4f * _scale))
+                    {
+                        p.StartCap = LineCap.Round;
+                        p.EndCap = LineCap.Round;
+                        g.DrawLine(p, cx - half, cy - half, cx + half, cy + half);
+                        g.DrawLine(p, cx + half, cy - half, cx - half, cy + half);
+                    }
+                }
+                else if (_kind == BenchButtonKind.DriveChip)
+                {
+                    float dotR = 3.2f * _scale;
+                    float dotX = rect.X + 12f * _scale;
+                    float dotY = rect.Y + rect.Height * 0.5f;
+                    using (var db = new SolidBrush(_selected ? _theme.Accent : _theme.Border))
+                        g.FillEllipse(db, dotX - dotR, dotY - dotR, dotR * 2f, dotR * 2f);
+                    RectangleF textRect = new RectangleF(dotX + dotR + 6f * _scale, rect.Y, rect.Width - (dotX + dotR + 14f * _scale - rect.X), rect.Height);
+                    using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    using (var tb = new SolidBrush(fg))
+                        g.DrawString(Text, Font, tb, textRect, sf);
+                }
+                else
+                {
+                    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    using (var tb = new SolidBrush(fg))
+                        g.DrawString(Text, Font, tb, rect, sf);
+                }
+            }
+        }
+    }
+
+    sealed class BenchCheckBox : Control
+    {
+        readonly BenchTheme _theme;
+        readonly float _scale;
+        readonly System.Windows.Forms.Timer _animTimer;
+        bool _checked;
+        bool _hovered;
+        bool _pressed;
+        float _curScale = 1.0f;
+        float _targetScale = 1.0f;
+
+        public event EventHandler CheckedChanged;
+
+        public bool Checked
+        {
+            get { return _checked; }
+            set
+            {
+                if (_checked != value)
+                {
+                    _checked = value;
+                    Invalidate();
+                    if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
+                }
+            }
+        }
+
+        public BenchCheckBox(BenchTheme theme, float scale)
+        {
+            _theme = theme;
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor |
+                ControlStyles.Selectable, true);
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+            TabStop = true;
+            _animTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _animTimer.Tick += delegate
+            {
+                float diff = _targetScale - _curScale;
+                if (Math.Abs(diff) > 0.0015f) _curScale += diff * (_pressed ? 0.45f : 0.24f);
+                else { _curScale = _targetScale; _animTimer.Stop(); }
+                Invalidate();
+            };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { _animTimer.Stop(); _animTimer.Dispose(); }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hovered = false;
+            if (_pressed) { _pressed = false; _targetScale = 1.0f; _animTimer.Start(); }
+            Invalidate();
+        }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            _pressed = true;
+            _targetScale = 0.985f;
+            _animTimer.Start();
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_pressed)
+            {
+                _pressed = false;
+                _targetScale = 1.0f;
+                _animTimer.Start();
+            }
+        }
+        protected override void OnClick(EventArgs e)
+        {
+            base.OnClick(e);
+            Checked = !Checked;
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Space) { Checked = !Checked; e.Handled = true; }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            float sw = (Width - 2f) * _curScale;
+            float sh = (Height - 2f) * _curScale;
+            RectangleF rowRect = new RectangleF((Width - sw) * 0.5f, (Height - sh) * 0.5f, sw, sh);
+            if (_hovered || _pressed)
+            {
+                using (var rp = BenchGfx.RoundedRect(rowRect, 8f * _scale))
+                using (var rb = new SolidBrush(_pressed ? _theme.ChipBg : _theme.Canvas))
+                    g.FillPath(rb, rp);
+            }
+
+            float boxSize = 17f * _scale;
+            float boxX = rowRect.X + 6f * _scale;
+            float boxY = rowRect.Y + (rowRect.Height - boxSize) * 0.5f;
+            RectangleF boxRect = new RectangleF(boxX, boxY, boxSize, boxSize);
+            using (var bp = BenchGfx.RoundedRect(boxRect, 5f * _scale))
+            {
+                using (var bb = new SolidBrush(_checked ? _theme.Accent : _theme.Surface))
+                    g.FillPath(bb, bp);
+                using (var pen = new Pen(_checked ? _theme.Accent : (_hovered ? _theme.BtnEdge : _theme.Border), 1.4f))
+                    g.DrawPath(pen, bp);
+            }
+            if (_checked)
+            {
+                using (var ck = new Pen(Color.White, 2.0f * _scale))
+                {
+                    ck.StartCap = LineCap.Round;
+                    ck.EndCap = LineCap.Round;
+                    ck.LineJoin = LineJoin.Round;
+                    PointF p1 = new PointF(boxX + boxSize * 0.24f, boxY + boxSize * 0.52f);
+                    PointF p2 = new PointF(boxX + boxSize * 0.44f, boxY + boxSize * 0.72f);
+                    PointF p3 = new PointF(boxX + boxSize * 0.78f, boxY + boxSize * 0.30f);
+                    g.DrawLines(ck, new PointF[] { p1, p2, p3 });
+                }
+            }
+
+            RectangleF textRect = new RectangleF(boxX + boxSize + 9f * _scale, rowRect.Y, rowRect.Right - (boxX + boxSize + 12f * _scale), rowRect.Height);
+            using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            using (var tb = new SolidBrush(_theme.InkPrimary))
+                g.DrawString(Text, Font, tb, textRect, sf);
+        }
+    }
+
+    sealed class BenchCardPanel : Panel
+    {
+        readonly BenchTheme _theme;
+        readonly float _scale;
+        public BenchCardPanel(BenchTheme theme, float scale)
+        {
+            _theme = theme;
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = theme.Canvas;
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var p = BenchGfx.RoundedRect(r, 14f * _scale))
+            {
+                using (var b = new SolidBrush(_theme.Surface)) g.FillPath(b, p);
+                using (var pen = new Pen(_theme.Border, 1.0f)) g.DrawPath(pen, p);
+            }
+        }
+    }
+
+    sealed class BenchPathInput : Panel
+    {
+        readonly BenchTheme _theme;
+        readonly float _scale;
+        readonly TextBox _inner;
+        bool _focused;
+
+        public TextBox InnerBox { get { return _inner; } }
+
+        public BenchPathInput(BenchTheme theme, float scale)
+        {
+            _theme = theme;
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = theme.Surface;
+            _inner = new TextBox
+            {
+                BorderStyle = BorderStyle.None,
+                BackColor = theme.Canvas,
+                ForeColor = theme.InkPrimary,
+                Font = BenchGfx.MakeMonoFont(9.5f),
+            };
+            _inner.GotFocus += delegate { _focused = true; Invalidate(); };
+            _inner.LostFocus += delegate { _focused = false; Invalidate(); };
+            Controls.Add(_inner);
+            Resize += delegate { LayoutInner(); };
+            Click += delegate { _inner.Focus(); };
+        }
+
+        void LayoutInner()
+        {
+            int padX = (int)Math.Round(10f * _scale);
+            int top = Math.Max(2, (Height - _inner.Height) / 2);
+            _inner.Location = new Point(padX, top);
+            _inner.Width = Math.Max(20, Width - padX * 2);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var p = BenchGfx.RoundedRect(r, 9f * _scale))
+            {
+                using (var b = new SolidBrush(_theme.Canvas)) g.FillPath(b, p);
+                using (var pen = new Pen(_focused ? _theme.Accent : _theme.Border, _focused ? 1.5f : 1.0f)) g.DrawPath(pen, p);
+            }
+        }
+    }
+
+    sealed class BenchHintBanner : Control
+    {
+        readonly BenchTheme _theme;
+        readonly float _scale;
+        Color _bg;
+        Color _fg;
+        string _glyph = "✓";
+
+        public BenchHintBanner(BenchTheme theme, float scale)
+        {
+            _theme = theme;
+            _scale = scale;
+            _bg = theme.OkWash;
+            _fg = theme.OkGreen;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = theme.Surface;
+        }
+
+        public void SetState(string message, bool isError, bool isWarning)
+        {
+            Text = message ?? "";
+            if (isError) { _bg = _theme.ErrorWash; _fg = _theme.ErrorRed; _glyph = "!"; }
+            else if (isWarning) { _bg = _theme.WarnWash; _fg = _theme.WarnAmber; _glyph = "!"; }
+            else { _bg = _theme.OkWash; _fg = _theme.OkGreen; _glyph = "✓"; }
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            using (var p = BenchGfx.RoundedRect(r, 9f * _scale))
+            using (var b = new SolidBrush(_bg))
+                g.FillPath(b, p);
+
+            float padX = 10f * _scale;
+            RectangleF textR = new RectangleF(padX, 2f, Width - padX * 2f, Height - 4f);
+            using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+            using (var tb = new SolidBrush(_fg))
+                g.DrawString(_glyph + "  " + Text, Font, tb, textR, sf);
+        }
+    }
+
+    sealed class BenchSidebarNav : Control
+    {
+        readonly BenchTheme _theme;
+        readonly float _scale;
+        readonly string[] _labels = new string[] { "安装配置", "正在安装", "安装完成" };
+        readonly Font _fontRegular;
+        readonly Font _fontBold;
+        readonly Font _numFont;
+        readonly System.Windows.Forms.Timer _animTimer;
+        readonly Stopwatch _clock = new Stopwatch();
+
+        int _activeIndex;
+        float _pillY;
+        float _pillStartY;
+        float _pillTargetY;
+        long _pillStartMs;
+        bool _pillAnimating;
+
+        public BenchSidebarNav(BenchTheme theme, float scale)
+        {
+            _theme = theme;
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = theme.Sidebar;
+            _fontRegular = BenchGfx.MakeUiFont(9.5f, FontStyle.Regular);
+            _fontBold = BenchGfx.MakeUiFont(9.5f, FontStyle.Bold);
+            _numFont = BenchGfx.MakeUiFont(8.2f, FontStyle.Bold);
+            _clock.Start();
+            _animTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            _animTimer.Tick += delegate
+            {
+                float t = (_clock.ElapsedMilliseconds - _pillStartMs) / 250f;
+                if (t >= 1f)
+                {
+                    _pillY = _pillTargetY;
+                    _pillAnimating = false;
+                    _animTimer.Stop();
+                }
+                else
+                {
+                    _pillY = _pillStartY + (_pillTargetY - _pillStartY) * BenchGfx.EaseOutCubic(t);
+                }
+                Invalidate();
+            };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+                _fontRegular.Dispose();
+                _fontBold.Dispose();
+                _numFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        float RowStep() { return 44f * _scale; }
+        float RowHeight() { return 40f * _scale; }
+
+        public void SetStep(int index)
+        {
+            if (index < 0) index = 0;
+            if (index > 2) index = 2;
+            _activeIndex = index;
+            _pillStartY = _pillY;
+            _pillTargetY = index * RowStep();
+            _pillStartMs = _clock.ElapsedMilliseconds;
+            _pillAnimating = true;
+            if (!_animTimer.Enabled) _animTimer.Start();
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            float rowH = RowHeight();
+            float pillY = _pillAnimating ? _pillY : _activeIndex * RowStep();
+            RectangleF pillR = new RectangleF(0.5f, pillY + 0.5f, Width - 1.5f, rowH - 1f);
+            using (var pp = BenchGfx.RoundedRect(pillR, 10f * _scale))
+            {
+                using (var pb = new SolidBrush(_theme.Surface)) g.FillPath(pb, pp);
+                using (var ppen = new Pen(_theme.Border, 1.0f)) g.DrawPath(ppen, pp);
+            }
+            float barW = 3f * _scale;
+            float barPadY = 9f * _scale;
+            RectangleF barR = new RectangleF(5f * _scale, pillY + barPadY, barW, rowH - barPadY * 2f);
+            using (var bp = BenchGfx.RoundedRect(barR, 1.5f * _scale))
+            using (var bb = new SolidBrush(_theme.Accent))
+                g.FillPath(bb, bp);
+
+            for (int i = 0; i < _labels.Length; i++)
+            {
+                float y = i * RowStep();
+                bool active = (i == _activeIndex);
+                bool done = (i < _activeIndex);
+                float badgeSize = 20f * _scale;
+                float bx = 16f * _scale;
+                float by = y + (rowH - badgeSize) * 0.5f;
+                RectangleF br = new RectangleF(bx, by, badgeSize, badgeSize);
+                Color bBg = active ? _theme.Accent : (done ? _theme.OkWash : _theme.Track);
+                Color bFg = active ? Color.White : (done ? _theme.OkGreen : _theme.InkMuted);
+                using (var bb = new SolidBrush(bBg)) g.FillEllipse(bb, br);
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                using (var tb = new SolidBrush(bFg))
+                    g.DrawString(done ? "✓" : (i + 1).ToString(), _numFont, tb, br, sf);
+
+                RectangleF tr = new RectangleF(bx + badgeSize + 9f * _scale, y, Width - (bx + badgeSize + 14f * _scale), rowH);
+                using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
+                using (var tb = new SolidBrush(active ? _theme.InkPrimary : _theme.InkMuted))
+                    g.DrawString(_labels[i], active ? _fontBold : _fontRegular, tb, tr, sf);
+            }
+        }
+    }
+
+    sealed class BenchProgressGauge : Control
+    {
+        readonly BenchTheme _theme;
+        readonly float _scale;
+        readonly Font _pctFont;
+        readonly Font _statusFont;
+        readonly Font _targetFont;
+        readonly System.Windows.Forms.Timer _animTimer;
+
+        float _displayPct = 5f;
+        float _targetPct = 5f;
+        string _statusText = "正在准备安装…";
+        string _targetText = "";
+
+        public BenchProgressGauge(BenchTheme theme, float scale)
+        {
+            _theme = theme;
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = theme.Surface;
+            _pctFont = BenchGfx.MakeUiFont(12.5f, FontStyle.Bold);
+            _statusFont = BenchGfx.MakeUiFont(9.8f, FontStyle.Bold);
+            _targetFont = BenchGfx.MakeMonoFont(8.5f);
+            _animTimer = new System.Windows.Forms.Timer { Interval = 16 };
+            _animTimer.Tick += delegate
+            {
+                float diff = _targetPct - _displayPct;
+                if (Math.Abs(diff) < 0.25f) { _displayPct = _targetPct; _animTimer.Stop(); }
+                else { _displayPct += diff * 0.22f; }
+                Invalidate();
+            };
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+                _pctFont.Dispose();
+                _statusFont.Dispose();
+                _targetFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        public void SetProgress(int percent, string status, string target)
+        {
+            int clamped = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+            _targetPct = clamped;
+            if (status != null) _statusText = status;
+            if (target != null) _targetText = target;
+            if (!_animTimer.Enabled) _animTimer.Start();
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            float gaugeSize = 78f * _scale;
+            float gx = 4f * _scale;
+            float gy = (Height - gaugeSize) * 0.5f;
+            float stroke = 6.5f * _scale;
+            RectangleF arcR = new RectangleF(gx + stroke * 0.5f, gy + stroke * 0.5f, gaugeSize - stroke, gaugeSize - stroke);
+
+            using (var trackPen = new Pen(_theme.Track, stroke))
+            {
+                trackPen.StartCap = LineCap.Round;
+                trackPen.EndCap = LineCap.Round;
+                g.DrawArc(trackPen, arcR, 135f, 270f);
+            }
+            float sweep = 270f * (_displayPct / 100f);
+            if (sweep > 1f)
+            {
+                using (var valPen = new Pen(_theme.Accent, stroke))
+                {
+                    valPen.StartCap = LineCap.Round;
+                    valPen.EndCap = LineCap.Round;
+                    g.DrawArc(valPen, arcR, 135f, sweep);
+                }
+            }
+            RectangleF pctR = new RectangleF(gx, gy, gaugeSize, gaugeSize);
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var tb = new SolidBrush(_theme.InkPrimary))
+                g.DrawString(((int)Math.Round(_displayPct)).ToString() + "%", _pctFont, tb, pctR, sf);
+
+            float rx = gx + gaugeSize + 18f * _scale;
+            float rw = Math.Max(40f, Width - rx - 4f * _scale);
+            RectangleF stR = new RectangleF(rx, gy + 6f * _scale, rw, 22f * _scale);
+            using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+            using (var tb = new SolidBrush(_theme.InkPrimary))
+                g.DrawString(_statusText, _statusFont, tb, stR, sf);
+
+            RectangleF tgR = new RectangleF(rx, gy + 30f * _scale, rw, 18f * _scale);
+            using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisPath, FormatFlags = StringFormatFlags.NoWrap })
+            using (var tb = new SolidBrush(_theme.InkFaint))
+                g.DrawString(_targetText, _targetFont, tb, tgR, sf);
+
+            float barH = 8f * _scale;
+            RectangleF barTrack = new RectangleF(rx, gy + 56f * _scale, rw, barH);
+            using (var tp = BenchGfx.RoundedRect(barTrack, barH * 0.5f))
+            using (var tb = new SolidBrush(_theme.Track))
+                g.FillPath(tb, tp);
+            float fillW = Math.Max(barH, rw * (_displayPct / 100f));
+            RectangleF barFill = new RectangleF(rx, gy + 56f * _scale, fillW, barH);
+            using (var fp = BenchGfx.RoundedRect(barFill, barH * 0.5f))
+            using (var fb = new SolidBrush(_theme.Accent))
+                g.FillPath(fb, fp);
+        }
+    }
+
+    sealed class BenchStageList : Control
+    {
+        readonly BenchTheme _theme;
+        readonly float _scale;
+        readonly Font _fontRegular;
+        readonly Font _fontBold;
+        readonly Font _badgeFont;
+        readonly string[] _stages;
+        int _percent;
+
+        public BenchStageList(BenchTheme theme, float scale, bool bundledPython)
+        {
+            _theme = theme;
+            _scale = scale;
+            _stages = new string[]
+            {
+                "校验目标磁盘与安装目录",
+                bundledPython ? "解压程序文件与内置 Python 3.14" : "解压程序文件并准备 Python 运行环境",
+                "创建桌面快捷方式并写入配置"
+            };
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = theme.Surface;
+            _fontRegular = BenchGfx.MakeUiFont(9.0f, FontStyle.Regular);
+            _fontBold = BenchGfx.MakeUiFont(9.0f, FontStyle.Bold);
+            _badgeFont = BenchGfx.MakeUiFont(8.0f, FontStyle.Regular);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { _fontRegular.Dispose(); _fontBold.Dispose(); _badgeFont.Dispose(); }
+            base.Dispose(disposing);
+        }
+
+        public void SetPercent(int percent)
+        {
+            _percent = percent;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+            int activeStage = _percent >= 100 ? 3 : (_percent >= 90 ? 2 : (_percent >= 15 ? 1 : 0));
+            float rowH = Height / 3.0f;
+            float badgeW = 54f * _scale;
+            float badgeH = 20f * _scale;
+
+            for (int i = 0; i < _stages.Length; i++)
+            {
+                float y = i * rowH;
+                bool done = i < activeStage;
+                bool active = i == activeStage;
+                string prefix = done ? "✓  " : (active ? "●  " : "○  ");
+                Color fg = done ? _theme.OkGreen : (active ? _theme.InkPrimary : _theme.InkFaint);
+                RectangleF textR = new RectangleF(2f, y, Width - badgeW - 10f * _scale, rowH);
+                using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                using (var tb = new SolidBrush(fg))
+                    g.DrawString(prefix + _stages[i], active ? _fontBold : _fontRegular, tb, textR, sf);
+
+                RectangleF br = new RectangleF(Width - badgeW - 2f, y + (rowH - badgeH) * 0.5f, badgeW, badgeH);
+                Color bBg = done ? _theme.OkWash : (active ? _theme.ChipBg : _theme.Canvas);
+                Color bFg = done ? _theme.OkGreen : (active ? _theme.InkPrimary : _theme.InkFaint);
+                string bText = done ? "已完成" : (active ? "进行中" : "等待中");
+                using (var bp = BenchGfx.RoundedRect(br, badgeH * 0.5f))
+                {
+                    using (var bb = new SolidBrush(bBg)) g.FillPath(bb, bp);
+                    if (!done)
+                    {
+                        using (var pen = new Pen(_theme.Border, 1.0f)) g.DrawPath(pen, bp);
+                    }
+                }
+                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                using (var tb = new SolidBrush(bFg))
+                    g.DrawString(bText, _badgeFont, tb, br, sf);
+            }
+        }
+    }
+
     sealed class SetupForm : Form
     {
-        static readonly Color HeaderBg = Color.FromArgb(28, 54, 43);
-        static readonly Color BodyBg = Color.FromArgb(247, 249, 248);
-        static readonly Color FooterBg = Color.FromArgb(239, 244, 241);
-        static readonly Color CardBorder = Color.FromArgb(212, 222, 217);
-        static readonly Color AccentGreen = Color.FromArgb(31, 90, 67);
-        static readonly Color AccentGreenHover = Color.FromArgb(24, 74, 55);
-        static readonly Color ChipSelectedBg = Color.FromArgb(230, 242, 236);
-        static readonly Color InkPrimary = Color.FromArgb(29, 43, 37);
-        static readonly Color InkMuted = Color.FromArgb(88, 107, 99);
-        static readonly Color OkGreen = Color.FromArgb(24, 110, 72);
-        static readonly Color WarnAmber = Color.FromArgb(176, 98, 14);
-        static readonly Color ErrorRed = Color.FromArgb(190, 42, 42);
-
         readonly Options _options;
+        readonly BenchTheme _theme;
         readonly float _scale;
         readonly Font _chipFontRegular;
         readonly Font _chipFontBold;
         readonly List<DriveChoice> _drives;
-        readonly List<Button> _driveButtons = new List<Button>();
+        readonly List<BenchTactileButton> _driveButtons = new List<BenchTactileButton>();
+        readonly Image _logoImage;
+        readonly Icon _taskbarIcon;
+
+        readonly BenchSidebarNav _sidebarNav;
+        readonly Label _titlebarStepLabel;
+        readonly BenchTactileButton _winMinBtn;
+        readonly BenchTactileButton _winCloseBtn;
 
         readonly Panel _configPanel;
         readonly Panel _progressPanel;
         readonly Panel _donePanel;
 
         readonly TextBox _pathBox;
-        readonly Button _browseBtn;
-        readonly Label _hintLabel;
-        readonly CheckBox _chkShortcut;
-        readonly CheckBox _chkLaunch;
+        readonly BenchTactileButton _browseBtn;
+        readonly BenchHintBanner _hintBanner;
+        readonly BenchCheckBox _chkShortcut;
+        readonly BenchCheckBox _chkLaunch;
 
-        readonly Label _progressTargetLabel;
-        readonly ProgressBar _progressBar;
-        readonly Label _progressStatusLabel;
+        readonly BenchProgressGauge _progressGauge;
+        readonly BenchStageList _stageList;
 
-        readonly Label _doneTitleLabel;
-        readonly Label _doneDetailLabel;
+        readonly Label _doneDetailPath;
+        readonly Label _doneDetailShortcut;
+        readonly Label _doneDetailStatus;
 
         readonly Label _footerNoteLabel;
-        readonly Button _openDirBtn;
-        readonly Button _launchNowBtn;
-        readonly Button _cancelBtn;
-        readonly Button _primaryBtn;
+        readonly BenchTactileButton _openDirBtn;
+        readonly BenchTactileButton _launchNowBtn;
+        readonly BenchTactileButton _cancelBtn;
+        readonly BenchTactileButton _primaryBtn;
 
         bool _installing;
         bool _completed;
         bool _launched;
         bool _pathValid;
+        string _lastValidationMsg = "";
         InstallResult _result;
 
         public int ExitCode { get; private set; }
 
         int S(int px) { return (int)Math.Round(px * _scale); }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.Style |= 0x00020000;     // WS_MINIMIZEBOX
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+                return cp;
+            }
+        }
+
         public SetupForm(Options options)
         {
             _options = options;
+            _theme = BenchTheme.ForCurrentSeason();
             ExitCode = 1602;
             using (Graphics g = CreateGraphics())
             {
@@ -1869,111 +3147,228 @@ namespace AgentBenchInstaller
                 _scale = ratio < 1.0f ? 1.0f : (ratio > 3.0f ? 3.0f : ratio);
             }
 
-            _chipFontRegular = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular);
-            _chipFontBold = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Bold);
+            _chipFontRegular = BenchGfx.MakeUiFont(8.8f, FontStyle.Regular);
+            _chipFontBold = BenchGfx.MakeUiFont(8.8f, FontStyle.Bold);
+            _logoImage = BenchGfx.LoadEmbeddedImage("AgentBenchLogo.png");
+            _taskbarIcon = BenchGfx.LoadEmbeddedIcon("AgentBenchTaskbar.ico");
+            if (_taskbarIcon == null)
+            {
+                try
+                {
+                    string exePath = Assembly.GetExecutingAssembly().Location;
+                    if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                        _taskbarIcon = Icon.ExtractAssociatedIcon(exePath);
+                }
+                catch { }
+            }
 
             string version = Program.ReadBundledVersion();
             bool bundledPython = Program.PayloadHasBundledPython();
             _drives = Program.GetAvailableDrives();
-            int drivePanelH = _drives.Count > 2 ? S(84) : S(42);
-            int totalHeight = _drives.Count > 2 ? S(518) : S(476);
+            int extraDriveH = _drives.Count > 2 ? S(42) : 0;
+            int winW = S(680);
+            int winH = S(472) + extraDriveH;
+            int sidebarW = S(192);
+            int titlebarH = S(38);
+            int footerH = S(58);
+            int mainW = winW - sidebarW;
+            int bodyH = winH - titlebarH - footerH;
 
             AutoScaleMode = AutoScaleMode.None;
+            DoubleBuffered = true;
             Text = "Agent Bench 安装向导";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            MaximizeBox = false;
-            MinimizeBox = true;
-            ClientSize = new Size(S(580), totalHeight);
-            BackColor = BodyBg;
-            ForeColor = InkPrimary;
-            Font = new Font("Microsoft YaHei UI", 9.5F);
+            ClientSize = new Size(winW, winH);
+            BackColor = _theme.Canvas;
+            ForeColor = _theme.InkPrimary;
+            Font = BenchGfx.MakeUiFont(9.5f, FontStyle.Regular);
+            if (_taskbarIcon != null) Icon = _taskbarIcon;
 
-            Icon appIcon = null;
-            try
-            {
-                string exePath = Assembly.GetExecutingAssembly().Location;
-                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
-                    appIcon = Icon.ExtractAssociatedIcon(exePath);
-            }
-            catch { }
-            if (appIcon != null) Icon = appIcon;
-
-            // Header
-            int headerH = S(86);
-            int footerH = S(64);
-            var header = new Panel
+            // --- Left Sidebar (Bench Shell) ---
+            var sidebar = new Panel
             {
                 Location = new Point(0, 0),
-                Size = new Size(ClientSize.Width, headerH),
-                BackColor = HeaderBg,
+                Size = new Size(sidebarW, winH),
+                BackColor = _theme.Sidebar,
             };
-            if (appIcon != null)
+            sidebar.Paint += delegate(object sender, PaintEventArgs pe)
             {
-                var pic = new PictureBox
-                {
-                    Location = new Point(S(24), S(20)),
-                    Size = new Size(S(46), S(46)),
-                    SizeMode = PictureBoxSizeMode.Zoom,
-                    BackColor = Color.Transparent,
-                    Image = appIcon.ToBitmap(),
-                };
-                header.Controls.Add(pic);
-            }
-            int titleLeft = appIcon != null ? S(82) : S(24);
-            var titleLabel = new Label
-            {
-                Location = new Point(titleLeft, S(18)),
-                Size = new Size(ClientSize.Width - titleLeft - S(20), S(28)),
-                Text = string.IsNullOrEmpty(version) ? "Agent Bench 安装向导" : "Agent Bench v" + version + " 安装向导",
-                ForeColor = Color.FromArgb(244, 249, 246),
-                Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold),
+                using (var pen = new Pen(_theme.Border, 1.0f))
+                    pe.Graphics.DrawLine(pen, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
             };
-            var subLabel = new Label
-            {
-                Location = new Point(titleLeft, S(49)),
-                Size = new Size(ClientSize.Width - titleLeft - S(20), S(22)),
-                Text = bundledPython
-                    ? "内置独立 Python 3.14 运行环境 · 支持自定义安装磁盘与目录"
-                    : "选择安装磁盘与目标目录 · 自动配置本地运行环境与桌面快捷方式",
-                ForeColor = Color.FromArgb(186, 214, 198),
-                Font = new Font("Microsoft YaHei UI", 8.8F),
-            };
-            header.Controls.Add(titleLabel);
-            header.Controls.Add(subLabel);
-            Controls.Add(header);
 
-            // Body container bounds
-            int bodyTop = headerH;
-            int bodyH = ClientSize.Height - headerH - footerH;
+            var brandArea = new Panel
+            {
+                Location = new Point(S(14), S(16)),
+                Size = new Size(sidebarW - S(28), S(44)),
+                BackColor = _theme.Sidebar,
+            };
+            brandArea.MouseDown += delegate(object s, MouseEventArgs me) { if (me.Button == MouseButtons.Left) BenchGfx.DragWindow(this); };
+
+            if (_logoImage != null)
+            {
+                var logoBox = new Panel
+                {
+                    Location = new Point(S(2), S(4)),
+                    Size = new Size(S(34), S(34)),
+                    BackColor = _theme.Sidebar,
+                };
+                logoBox.Paint += delegate(object s, PaintEventArgs pe)
+                {
+                    pe.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    pe.Graphics.DrawImage(_logoImage, new Rectangle(0, 0, logoBox.Width, logoBox.Height));
+                };
+                logoBox.MouseDown += delegate(object s, MouseEventArgs me) { if (me.Button == MouseButtons.Left) BenchGfx.DragWindow(this); };
+                brandArea.Controls.Add(logoBox);
+            }
+            int brandTextX = _logoImage != null ? S(44) : S(4);
+            var brandTitle = new Label
+            {
+                Location = new Point(brandTextX, S(3)),
+                Size = new Size(brandArea.Width - brandTextX, S(21)),
+                Text = "Agent Bench",
+                Font = BenchGfx.MakeUiFont(10.5f, FontStyle.Bold),
+                ForeColor = _theme.InkPrimary,
+                BackColor = _theme.Sidebar,
+            };
+            brandTitle.MouseDown += delegate(object s, MouseEventArgs me) { if (me.Button == MouseButtons.Left) BenchGfx.DragWindow(this); };
+            var brandVer = new Label
+            {
+                Location = new Point(brandTextX, S(24)),
+                Size = new Size(brandArea.Width - brandTextX, S(18)),
+                Text = string.IsNullOrEmpty(version) ? "安装向导" : "v" + version + " 安装向导",
+                Font = BenchGfx.MakeUiFont(8.0f, FontStyle.Regular),
+                ForeColor = _theme.InkFaint,
+                BackColor = _theme.Sidebar,
+            };
+            brandVer.MouseDown += delegate(object s, MouseEventArgs me) { if (me.Button == MouseButtons.Left) BenchGfx.DragWindow(this); };
+            brandArea.Controls.Add(brandTitle);
+            brandArea.Controls.Add(brandVer);
+            sidebar.Controls.Add(brandArea);
+
+            _sidebarNav = new BenchSidebarNav(_theme, _scale)
+            {
+                Location = new Point(S(12), S(74)),
+                Size = new Size(sidebarW - S(24), S(136)),
+            };
+            sidebar.Controls.Add(_sidebarNav);
+
+            var sideDivider = new Panel
+            {
+                Location = new Point(S(16), winH - S(74)),
+                Size = new Size(sidebarW - S(32), 1),
+                BackColor = _theme.Border,
+            };
+            sidebar.Controls.Add(sideDivider);
+
+            var sideMeta = new Label
+            {
+                Location = new Point(S(16), winH - S(64)),
+                Size = new Size(sidebarW - S(32), S(50)),
+                Text = bundledPython ? "独立 Python 3.14\r\n免配置部署 · 约 180 MB" : "本地运行环境配置\r\n自动创建桌面快捷方式",
+                Font = BenchGfx.MakeUiFont(8.0f, FontStyle.Regular),
+                ForeColor = _theme.InkFaint,
+                BackColor = _theme.Sidebar,
+            };
+            sidebar.Controls.Add(sideMeta);
+            Controls.Add(sidebar);
+
+            // --- Top Minimal Titlebar (Right Column) ---
+            var titlebar = new Panel
+            {
+                Location = new Point(sidebarW, 0),
+                Size = new Size(mainW, titlebarH),
+                BackColor = _theme.Canvas,
+            };
+            titlebar.MouseDown += delegate(object s, MouseEventArgs me) { if (me.Button == MouseButtons.Left) BenchGfx.DragWindow(this); };
+
+            _titlebarStepLabel = new Label
+            {
+                Location = new Point(S(22), S(10)),
+                Size = new Size(mainW - S(104), S(20)),
+                Text = "步骤 1 / 3 · 配置安装位置",
+                Font = BenchGfx.MakeUiFont(8.5f, FontStyle.Bold),
+                ForeColor = _theme.InkFaint,
+                BackColor = _theme.Canvas,
+            };
+            _titlebarStepLabel.MouseDown += delegate(object s, MouseEventArgs me) { if (me.Button == MouseButtons.Left) BenchGfx.DragWindow(this); };
+            titlebar.Controls.Add(_titlebarStepLabel);
+
+            _winCloseBtn = new BenchTactileButton(_theme, BenchButtonKind.WinClose, _scale)
+            {
+                Location = new Point(mainW - S(40), S(7)),
+                Size = new Size(S(30), S(24)),
+            };
+            _winCloseBtn.Click += delegate { if (!_installing) Close(); };
+            _winMinBtn = new BenchTactileButton(_theme, BenchButtonKind.WinMin, _scale)
+            {
+                Location = new Point(mainW - S(74), S(7)),
+                Size = new Size(S(30), S(24)),
+            };
+            _winMinBtn.Click += delegate { WindowState = FormWindowState.Minimized; };
+            titlebar.Controls.Add(_winMinBtn);
+            titlebar.Controls.Add(_winCloseBtn);
+            Controls.Add(titlebar);
+
+            int marginX = S(22);
+            int contentW = mainW - marginX * 2;
 
             // --- Page 1: Configuration ---
             _configPanel = new Panel
             {
-                Location = new Point(0, bodyTop),
-                Size = new Size(ClientSize.Width, bodyH),
-                BackColor = BodyBg,
+                Location = new Point(sidebarW, titlebarH),
+                Size = new Size(mainW, bodyH),
+                BackColor = _theme.Canvas,
             };
-            int marginX = S(24);
-            int contentW = ClientSize.Width - marginX * 2;
-            int y = S(18);
+            var cfgHead = new Label
+            {
+                Location = new Point(marginX, S(2)),
+                Size = new Size(contentW, S(26)),
+                Text = "选择安装位置",
+                Font = BenchGfx.MakeUiFont(13.0f, FontStyle.Bold),
+                ForeColor = _theme.InkPrimary,
+            };
+            var cfgSub = new Label
+            {
+                Location = new Point(marginX, S(29)),
+                Size = new Size(contentW, S(20)),
+                Text = "支持任意磁盘快速部署，自动配置本地环境与桌面快捷方式",
+                Font = BenchGfx.MakeUiFont(8.6f, FontStyle.Regular),
+                ForeColor = _theme.InkFaint,
+            };
+            _configPanel.Controls.Add(cfgHead);
+            _configPanel.Controls.Add(cfgSub);
+
+            int driveAreaH = _drives.Count > 2 ? S(82) : S(40);
+            int card1H = S(178) + extraDriveH;
+            var card1 = new BenchCardPanel(_theme, _scale)
+            {
+                Location = new Point(marginX, S(58)),
+                Size = new Size(contentW, card1H),
+            };
+            int cPad = S(16);
+            int cInnerW = contentW - cPad * 2;
+            int cy = S(14);
 
             var driveTitle = new Label
             {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, S(22)),
-                Text = "选择安装磁盘（一键切换盘符）",
-                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-                ForeColor = InkPrimary,
+                Location = new Point(cPad, cy),
+                Size = new Size(cInnerW, S(20)),
+                Text = "目标磁盘",
+                Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Bold),
+                ForeColor = _theme.InkPrimary,
+                BackColor = _theme.Surface,
             };
-            _configPanel.Controls.Add(driveTitle);
-            y += S(26);
+            card1.Controls.Add(driveTitle);
+            cy += S(24);
 
             var driveFlow = new FlowLayoutPanel
             {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, drivePanelH),
-                BackColor = BodyBg,
+                Location = new Point(cPad, cy),
+                Size = new Size(cInnerW, driveAreaH),
+                BackColor = _theme.Surface,
                 FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = true,
                 AutoScroll = _drives.Count > 4,
@@ -1985,24 +3380,16 @@ namespace AgentBenchInstaller
                 DriveChoice captured = drive;
                 string letter = drive.Root.Substring(0, 2).ToUpperInvariant();
                 string tag = drive.IsSystem ? "系统盘" : (drive.IsFixed ? "非系统盘" : "移动盘");
-                string text = string.Format("{0} ({1} · 余 {2})", letter, tag, Program.FormatBytes(drive.FreeBytes));
-                var btn = new Button
+                string text = string.Format("{0} {1} · 余 {2}", letter, tag, Program.FormatBytes(drive.FreeBytes));
+                int chipW = Math.Max(S(168), Math.Min(cInnerW / 2 - S(6), S(200)));
+                var btn = new BenchTactileButton(_theme, BenchButtonKind.DriveChip, _scale)
                 {
-                    AutoSize = true,
-                    MinimumSize = new Size(S(156), S(34)),
-                    Height = S(34),
-                    Padding = new Padding(S(8), 0, S(8), 0),
+                    Size = new Size(chipW, S(34)),
                     Margin = new Padding(0, 0, S(8), S(6)),
-                    FlatStyle = FlatStyle.Flat,
-                    BackColor = Color.White,
-                    ForeColor = InkPrimary,
                     Font = _chipFontRegular,
                     Text = text,
                     Tag = captured.Root,
-                    Cursor = Cursors.Hand,
                 };
-                btn.FlatAppearance.BorderColor = CardBorder;
-                btn.FlatAppearance.BorderSize = 1;
                 btn.Click += delegate
                 {
                     _pathBox.Text = Program.DefaultInstallDirForDrive(captured.Root);
@@ -2010,287 +3397,284 @@ namespace AgentBenchInstaller
                 _driveButtons.Add(btn);
                 driveFlow.Controls.Add(btn);
             }
-            _configPanel.Controls.Add(driveFlow);
-            y += drivePanelH + S(10);
+            card1.Controls.Add(driveFlow);
+            cy += driveAreaH + S(8);
 
             var dirTitle = new Label
             {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, S(22)),
+                Location = new Point(cPad, cy),
+                Size = new Size(cInnerW, S(20)),
                 Text = "安装目录",
-                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-                ForeColor = InkPrimary,
+                Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Bold),
+                ForeColor = _theme.InkPrimary,
+                BackColor = _theme.Surface,
             };
-            _configPanel.Controls.Add(dirTitle);
-            y += S(26);
+            card1.Controls.Add(dirTitle);
+            cy += S(24);
 
-            int browseW = S(92);
+            int browseW = S(82);
             int gap = S(8);
-            _pathBox = new TextBox
+            var pathInput = new BenchPathInput(_theme, _scale)
             {
-                Location = new Point(marginX, y + S(1)),
-                Size = new Size(contentW - browseW - gap, S(28)),
-                Font = new Font("Microsoft YaHei UI", 9.5F),
-                BorderStyle = BorderStyle.FixedSingle,
-                BackColor = Color.White,
-                ForeColor = InkPrimary,
+                Location = new Point(cPad, cy),
+                Size = new Size(cInnerW - browseW - gap, S(34)),
             };
-            _browseBtn = new Button
+            _pathBox = pathInput.InnerBox;
+            _browseBtn = new BenchTactileButton(_theme, BenchButtonKind.Outline, _scale)
             {
-                Location = new Point(marginX + contentW - browseW, y),
-                Size = new Size(browseW, S(29)),
+                Location = new Point(cPad + cInnerW - browseW, cy),
+                Size = new Size(browseW, S(34)),
                 Text = "浏览…",
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.White,
-                ForeColor = InkPrimary,
-                Font = new Font("Microsoft YaHei UI", 9F),
-                Cursor = Cursors.Hand,
+                Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Bold),
             };
-            _browseBtn.FlatAppearance.BorderColor = CardBorder;
             _browseBtn.Click += OnBrowseClicked;
-            _configPanel.Controls.Add(_pathBox);
-            _configPanel.Controls.Add(_browseBtn);
-            y += S(35);
+            card1.Controls.Add(pathInput);
+            card1.Controls.Add(_browseBtn);
+            cy += S(42);
 
-            _hintLabel = new Label
+            _hintBanner = new BenchHintBanner(_theme, _scale)
             {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, S(36)),
-                Font = new Font("Microsoft YaHei UI", 8.5F),
-                ForeColor = InkMuted,
+                Location = new Point(cPad, cy),
+                Size = new Size(cInnerW, S(34)),
+                Font = BenchGfx.MakeUiFont(8.4f, FontStyle.Regular),
             };
-            _configPanel.Controls.Add(_hintLabel);
-            y += S(42);
+            card1.Controls.Add(_hintBanner);
+            _configPanel.Controls.Add(card1);
 
-            var divider = new Panel
+            var card2 = new BenchCardPanel(_theme, _scale)
             {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, 1),
-                BackColor = CardBorder,
+                Location = new Point(marginX, S(58) + card1H + S(12)),
+                Size = new Size(contentW, S(78)),
             };
-            _configPanel.Controls.Add(divider);
-            y += S(14);
-
-            var optTitle = new Label
+            _chkShortcut = new BenchCheckBox(_theme, _scale)
             {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, S(22)),
-                Text = "安装选项",
-                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-                ForeColor = InkPrimary,
-            };
-            _configPanel.Controls.Add(optTitle);
-            y += S(26);
-
-            _chkShortcut = new CheckBox
-            {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, S(26)),
-                Text = "安装时自动创建桌面快捷方式（Agent Bench）",
+                Location = new Point(S(10), S(9)),
+                Size = new Size(contentW - S(20), S(28)),
+                Text = "自动创建桌面快捷方式（Agent Bench）",
                 Checked = !_options.NoShortcut,
-                Font = new Font("Microsoft YaHei UI", 9.2F),
-                ForeColor = InkPrimary,
-                Cursor = Cursors.Hand,
+                Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Regular),
             };
             _chkShortcut.CheckedChanged += delegate { RefreshPathValidation(); };
-            _configPanel.Controls.Add(_chkShortcut);
-            y += S(28);
-
-            _chkLaunch = new CheckBox
+            _chkLaunch = new BenchCheckBox(_theme, _scale)
             {
-                Location = new Point(marginX, y),
-                Size = new Size(contentW, S(26)),
+                Location = new Point(S(10), S(41)),
+                Size = new Size(contentW - S(20), S(28)),
                 Text = "安装完成后立即启动 Agent Bench",
                 Checked = !_options.NoLaunch,
-                Font = new Font("Microsoft YaHei UI", 9.2F),
-                ForeColor = InkPrimary,
-                Cursor = Cursors.Hand,
+                Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Regular),
             };
-            _configPanel.Controls.Add(_chkLaunch);
+            card2.Controls.Add(_chkShortcut);
+            card2.Controls.Add(_chkLaunch);
+            _configPanel.Controls.Add(card2);
             Controls.Add(_configPanel);
 
             // --- Page 2: Installing Progress ---
             _progressPanel = new Panel
             {
-                Location = new Point(0, bodyTop),
-                Size = new Size(ClientSize.Width, bodyH),
-                BackColor = BodyBg,
+                Location = new Point(sidebarW, titlebarH),
+                Size = new Size(mainW, bodyH),
+                BackColor = _theme.Canvas,
                 Visible = false,
             };
-            var progTitle = new Label
+            var progHead = new Label
             {
-                Location = new Point(marginX, S(48)),
-                Size = new Size(contentW, S(28)),
-                Text = "正在安装 Agent Bench，请稍候…",
-                Font = new Font("Microsoft YaHei UI", 11.5F, FontStyle.Bold),
-                ForeColor = InkPrimary,
+                Location = new Point(marginX, S(2)),
+                Size = new Size(contentW, S(26)),
+                Text = "正在安装 Agent Bench",
+                Font = BenchGfx.MakeUiFont(13.0f, FontStyle.Bold),
+                ForeColor = _theme.InkPrimary,
             };
-            _progressTargetLabel = new Label
+            var progSub = new Label
             {
-                Location = new Point(marginX, S(84)),
-                Size = new Size(contentW, S(40)),
-                Font = new Font("Microsoft YaHei UI", 9F),
-                ForeColor = InkMuted,
+                Location = new Point(marginX, S(29)),
+                Size = new Size(contentW, S(20)),
+                Text = "正在写入程序文件并校验本地运行环境，请稍候…",
+                Font = BenchGfx.MakeUiFont(8.6f, FontStyle.Regular),
+                ForeColor = _theme.InkFaint,
             };
-            _progressBar = new ProgressBar
+            _progressPanel.Controls.Add(progHead);
+            _progressPanel.Controls.Add(progSub);
+
+            var progHeroCard = new BenchCardPanel(_theme, _scale)
             {
-                Location = new Point(marginX, S(142)),
-                Size = new Size(contentW, S(22)),
-                Minimum = 0,
-                Maximum = 100,
-                Value = 5,
-                Style = ProgressBarStyle.Continuous,
+                Location = new Point(marginX, S(60)),
+                Size = new Size(contentW, S(116)),
             };
-            _progressStatusLabel = new Label
+            _progressGauge = new BenchProgressGauge(_theme, _scale)
             {
-                Location = new Point(marginX, S(176)),
-                Size = new Size(contentW, S(44)),
-                Font = new Font("Microsoft YaHei UI", 9.2F),
-                ForeColor = InkPrimary,
-                Text = "正在准备安装…",
+                Location = new Point(S(16), S(14)),
+                Size = new Size(contentW - S(32), S(88)),
             };
-            _progressPanel.Controls.Add(progTitle);
-            _progressPanel.Controls.Add(_progressTargetLabel);
-            _progressPanel.Controls.Add(_progressBar);
-            _progressPanel.Controls.Add(_progressStatusLabel);
+            progHeroCard.Controls.Add(_progressGauge);
+            _progressPanel.Controls.Add(progHeroCard);
+
+            var stageCard = new BenchCardPanel(_theme, _scale)
+            {
+                Location = new Point(marginX, S(190)),
+                Size = new Size(contentW, S(118)),
+            };
+            _stageList = new BenchStageList(_theme, _scale, bundledPython)
+            {
+                Location = new Point(S(16), S(12)),
+                Size = new Size(contentW - S(32), S(94)),
+            };
+            stageCard.Controls.Add(_stageList);
+            _progressPanel.Controls.Add(stageCard);
             Controls.Add(_progressPanel);
 
             // --- Page 3: Done ---
             _donePanel = new Panel
             {
-                Location = new Point(0, bodyTop),
-                Size = new Size(ClientSize.Width, bodyH),
-                BackColor = BodyBg,
+                Location = new Point(sidebarW, titlebarH),
+                Size = new Size(mainW, bodyH),
+                BackColor = _theme.Canvas,
                 Visible = false,
             };
-            _doneTitleLabel = new Label
+            var doneBadge = new Panel
             {
-                Location = new Point(marginX, S(30)),
-                Size = new Size(contentW, S(32)),
+                Location = new Point(marginX, S(4)),
+                Size = new Size(S(38), S(38)),
+                BackColor = _theme.Canvas,
+            };
+            doneBadge.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                Graphics g = pe.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var p = BenchGfx.RoundedRect(new RectangleF(0.5f, 0.5f, doneBadge.Width - 1.5f, doneBadge.Height - 1.5f), 11f * _scale))
+                using (var b = new SolidBrush(_theme.OkWash))
+                    g.FillPath(b, p);
+                using (var pen = new Pen(_theme.OkGreen, 2.4f * _scale))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    pen.LineJoin = LineJoin.Round;
+                    g.DrawLines(pen, new PointF[]
+                    {
+                        new PointF(doneBadge.Width * 0.28f, doneBadge.Height * 0.52f),
+                        new PointF(doneBadge.Width * 0.45f, doneBadge.Height * 0.69f),
+                        new PointF(doneBadge.Width * 0.74f, doneBadge.Height * 0.33f)
+                    });
+                }
+            };
+            var doneHead = new Label
+            {
+                Location = new Point(marginX + S(50), S(2)),
+                Size = new Size(contentW - S(50), S(24)),
                 Text = "安装完成",
-                Font = new Font("Microsoft YaHei UI", 13F, FontStyle.Bold),
-                ForeColor = OkGreen,
+                Font = BenchGfx.MakeUiFont(13.0f, FontStyle.Bold),
+                ForeColor = _theme.InkPrimary,
             };
-            var doneCard = new Panel
+            var doneSub = new Label
             {
-                Location = new Point(marginX, S(74)),
-                Size = new Size(contentW, S(196)),
-                BackColor = Color.White,
-                BorderStyle = BorderStyle.FixedSingle,
+                Location = new Point(marginX + S(50), S(26)),
+                Size = new Size(contentW - S(50), S(20)),
+                Text = "Agent Bench 已准备就绪，可以立即开始使用",
+                Font = BenchGfx.MakeUiFont(8.6f, FontStyle.Regular),
+                ForeColor = _theme.InkFaint,
             };
-            _doneDetailLabel = new Label
+            _donePanel.Controls.Add(doneBadge);
+            _donePanel.Controls.Add(doneHead);
+            _donePanel.Controls.Add(doneSub);
+
+            var doneCard = new BenchCardPanel(_theme, _scale)
             {
-                Location = new Point(S(16), S(16)),
-                Size = new Size(contentW - S(34), S(164)),
-                Font = new Font("Microsoft YaHei UI", 9.2F),
-                ForeColor = InkPrimary,
+                Location = new Point(marginX, S(60)),
+                Size = new Size(contentW, S(218)),
             };
-            doneCard.Controls.Add(_doneDetailLabel);
-            _donePanel.Controls.Add(_doneTitleLabel);
+            int dy = S(16);
+            var k1 = new Label { Location = new Point(S(16), dy), Size = new Size(contentW - S(32), S(18)), Text = "安装位置", Font = BenchGfx.MakeUiFont(8.2f, FontStyle.Bold), ForeColor = _theme.InkFaint, BackColor = _theme.Surface };
+            dy += S(20);
+            _doneDetailPath = new Label { Location = new Point(S(16), dy), Size = new Size(contentW - S(32), S(40)), Font = BenchGfx.MakeMonoFont(8.8f), ForeColor = _theme.InkPrimary, BackColor = _theme.Surface };
+            dy += S(46);
+            var k2 = new Label { Location = new Point(S(16), dy), Size = new Size(contentW - S(32), S(18)), Text = "桌面快捷方式", Font = BenchGfx.MakeUiFont(8.2f, FontStyle.Bold), ForeColor = _theme.InkFaint, BackColor = _theme.Surface };
+            dy += S(20);
+            _doneDetailShortcut = new Label { Location = new Point(S(16), dy), Size = new Size(contentW - S(32), S(36)), Font = BenchGfx.MakeMonoFont(8.8f), ForeColor = _theme.InkPrimary, BackColor = _theme.Surface };
+            dy += S(44);
+            var k3 = new Label { Location = new Point(S(16), dy), Size = new Size(contentW - S(32), S(18)), Text = "运行状态", Font = BenchGfx.MakeUiFont(8.2f, FontStyle.Bold), ForeColor = _theme.InkFaint, BackColor = _theme.Surface };
+            dy += S(20);
+            _doneDetailStatus = new Label { Location = new Point(S(16), dy), Size = new Size(contentW - S(32), S(28)), Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Bold), ForeColor = _theme.OkGreen, BackColor = _theme.Surface };
+            doneCard.Controls.Add(k1);
+            doneCard.Controls.Add(_doneDetailPath);
+            doneCard.Controls.Add(k2);
+            doneCard.Controls.Add(_doneDetailShortcut);
+            doneCard.Controls.Add(k3);
+            doneCard.Controls.Add(_doneDetailStatus);
             _donePanel.Controls.Add(doneCard);
             Controls.Add(_donePanel);
 
-            // --- Footer ---
+            // --- Footer (Right Column) ---
             var footer = new Panel
             {
-                Location = new Point(0, ClientSize.Height - footerH),
-                Size = new Size(ClientSize.Width, footerH),
-                BackColor = FooterBg,
+                Location = new Point(sidebarW, winH - footerH),
+                Size = new Size(mainW, footerH),
+                BackColor = _theme.Sidebar,
             };
-            var footerLine = new Panel
+            footer.Paint += delegate(object s, PaintEventArgs pe)
             {
-                Location = new Point(0, 0),
-                Size = new Size(ClientSize.Width, 1),
-                BackColor = CardBorder,
+                using (var pen = new Pen(_theme.Border, 1.0f))
+                    pe.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
             };
-            footer.Controls.Add(footerLine);
 
             _footerNoteLabel = new Label
             {
-                Location = new Point(marginX, S(21)),
-                Size = new Size(S(260), S(22)),
-                Text = bundledPython ? "免配置独立安装 · 约需 180 MB 空间" : "将按所选路径完成安装",
-                Font = new Font("Microsoft YaHei UI", 8.5F),
-                ForeColor = InkMuted,
+                Location = new Point(marginX, S(20)),
+                Size = new Size(S(210), S(20)),
+                Text = bundledPython ? "按所选路径完成独立部署" : "将按所选路径完成安装",
+                Font = BenchGfx.MakeUiFont(8.4f, FontStyle.Regular),
+                ForeColor = _theme.InkFaint,
+                BackColor = _theme.Sidebar,
             };
             footer.Controls.Add(_footerNoteLabel);
 
-            _openDirBtn = new Button
+            int btnY = S(12);
+            _openDirBtn = new BenchTactileButton(_theme, BenchButtonKind.Outline, _scale)
             {
-                Location = new Point(marginX, S(15)),
-                Size = new Size(S(116), S(34)),
+                Location = new Point(marginX, btnY),
+                Size = new Size(S(112), S(34)),
                 Text = "打开安装目录",
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.White,
-                ForeColor = InkPrimary,
-                Font = new Font("Microsoft YaHei UI", 9F),
-                Cursor = Cursors.Hand,
+                Font = BenchGfx.MakeUiFont(8.8f, FontStyle.Bold),
                 Visible = false,
             };
-            _openDirBtn.FlatAppearance.BorderColor = CardBorder;
             _openDirBtn.Click += OnOpenDirClicked;
             footer.Controls.Add(_openDirBtn);
 
-            int primaryW = S(116);
-            int cancelW = S(92);
-            int btnY = S(15);
-            int primaryX = ClientSize.Width - marginX - primaryW;
+            int primaryW = S(112);
+            int cancelW = S(84);
+            int primaryX = mainW - marginX - primaryW;
             int cancelX = primaryX - S(10) - cancelW;
 
-            _primaryBtn = new Button
+            _primaryBtn = new BenchTactileButton(_theme, BenchButtonKind.Primary, _scale)
             {
                 Location = new Point(primaryX, btnY),
                 Size = new Size(primaryW, S(34)),
                 Text = "立即安装",
-                FlatStyle = FlatStyle.Flat,
-                BackColor = AccentGreen,
-                ForeColor = Color.White,
-                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
-                Cursor = Cursors.Hand,
+                Font = BenchGfx.MakeUiFont(9.2f, FontStyle.Bold),
             };
-            _primaryBtn.FlatAppearance.BorderSize = 0;
-            _primaryBtn.FlatAppearance.MouseOverBackColor = AccentGreenHover;
             _primaryBtn.Click += OnPrimaryClicked;
 
-            _cancelBtn = new Button
+            _cancelBtn = new BenchTactileButton(_theme, BenchButtonKind.Outline, _scale)
             {
                 Location = new Point(cancelX, btnY),
                 Size = new Size(cancelW, S(34)),
                 Text = "取消",
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.White,
-                ForeColor = InkPrimary,
-                Font = new Font("Microsoft YaHei UI", 9.2F),
-                Cursor = Cursors.Hand,
+                Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Bold),
             };
-            _cancelBtn.FlatAppearance.BorderColor = CardBorder;
-            _cancelBtn.Click += delegate
-            {
-                if (!_installing) Close();
-            };
+            _cancelBtn.Click += delegate { if (!_installing) Close(); };
 
-            _launchNowBtn = new Button
+            _launchNowBtn = new BenchTactileButton(_theme, BenchButtonKind.Outline, _scale)
             {
-                Location = new Point(cancelX - S(20), btnY),
-                Size = new Size(S(112), S(34)),
+                Location = new Point(primaryX - S(10) - S(104), btnY),
+                Size = new Size(S(104), S(34)),
                 Text = "立即启动",
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.White,
-                ForeColor = AccentGreen,
-                Font = new Font("Microsoft YaHei UI", 9.2F, FontStyle.Bold),
-                Cursor = Cursors.Hand,
+                Font = BenchGfx.MakeUiFont(9.0f, FontStyle.Bold),
                 Visible = false,
             };
-            _launchNowBtn.FlatAppearance.BorderColor = AccentGreen;
             _launchNowBtn.Click += OnLaunchNowClicked;
 
             footer.Controls.Add(_launchNowBtn);
             footer.Controls.Add(_cancelBtn);
             footer.Controls.Add(_primaryBtn);
             Controls.Add(footer);
-
-            AcceptButton = _primaryBtn;
-            CancelButton = _cancelBtn;
 
             // Initial install path
             string initialDir = string.IsNullOrEmpty(_options.InstallDir)
@@ -2299,6 +3683,46 @@ namespace AgentBenchInstaller
             _pathBox.TextChanged += delegate { RefreshPathValidation(); };
             _pathBox.Text = initialDir;
             RefreshPathValidation();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            BenchGfx.ApplyWin11RoundedCorners(Handle);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (var pen = new Pen(_theme.Border, 1.0f))
+                e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_chipFontRegular != null) _chipFontRegular.Dispose();
+                if (_chipFontBold != null) _chipFontBold.Dispose();
+                if (_logoImage != null) _logoImage.Dispose();
+                if (_taskbarIcon != null) _taskbarIcon.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape && !_installing)
+            {
+                Close();
+                return true;
+            }
+            if (keyData == Keys.Enter && !_installing && _primaryBtn.Enabled)
+            {
+                OnPrimaryClicked(this, EventArgs.Empty);
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -2343,12 +3767,11 @@ namespace AgentBenchInstaller
             bool isError, isWarning;
             string msg = Program.PreviewTargetValidation(raw, previewOptions, out isError, out isWarning);
             _pathValid = !isError;
-            _hintLabel.Text = msg;
-            _hintLabel.ForeColor = isError ? ErrorRed : (isWarning ? WarnAmber : OkGreen);
+            _lastValidationMsg = msg;
+            _hintBanner.SetState(msg, isError, isWarning);
             if (!_installing && !_completed)
             {
                 _primaryBtn.Enabled = _pathValid;
-                _primaryBtn.BackColor = _pathValid ? AccentGreen : Color.FromArgb(156, 174, 165);
             }
             UpdateDriveHighlights(raw);
         }
@@ -2362,16 +3785,13 @@ namespace AgentBenchInstaller
                     activeRoot = rawPath.Trim().Substring(0, 2).ToUpperInvariant() + "\\";
             }
             catch { }
-            foreach (Button btn in _driveButtons)
+            foreach (BenchTactileButton btn in _driveButtons)
             {
                 string root = btn.Tag as string;
                 bool selected = !string.IsNullOrEmpty(activeRoot) &&
                     string.Equals(root, activeRoot, StringComparison.OrdinalIgnoreCase);
-                btn.BackColor = selected ? ChipSelectedBg : Color.White;
-                btn.ForeColor = selected ? AccentGreen : InkPrimary;
+                btn.Selected = selected;
                 btn.Font = selected ? _chipFontBold : _chipFontRegular;
-                btn.FlatAppearance.BorderColor = selected ? AccentGreen : CardBorder;
-                btn.FlatAppearance.BorderSize = selected ? 2 : 1;
             }
         }
 
@@ -2386,7 +3806,7 @@ namespace AgentBenchInstaller
             RefreshPathValidation();
             if (!_pathValid)
             {
-                MessageBox.Show(_hintLabel.Text, "Agent Bench 安装程序",
+                MessageBox.Show(_lastValidationMsg, "Agent Bench 安装程序",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 _pathBox.Focus();
                 return;
@@ -2404,15 +3824,16 @@ namespace AgentBenchInstaller
             _configPanel.Visible = false;
             _donePanel.Visible = false;
             _progressPanel.Visible = true;
-            _progressBar.Value = 5;
-            _progressTargetLabel.Text = "目标目录：" + _options.InstallDir;
-            _progressStatusLabel.Text = "正在校验目标磁盘与安装目录…";
+            _sidebarNav.SetStep(1);
+            _titlebarStepLabel.Text = "步骤 2 / 3 · 正在执行部署";
+            _footerNoteLabel.Text = "安装期间请勿关闭窗口";
+            _progressGauge.SetProgress(5, "正在校验目标磁盘与安装目录…", _options.InstallDir);
+            _stageList.SetPercent(5);
 
             _primaryBtn.Enabled = false;
-            _primaryBtn.BackColor = Color.FromArgb(156, 174, 165);
             _primaryBtn.Text = "安装中…";
             _cancelBtn.Enabled = false;
-            ControlBox = false;
+            _winCloseBtn.Enabled = false;
 
             var worker = new Thread(RunInstallWorker);
             worker.IsBackground = true;
@@ -2433,8 +3854,8 @@ namespace AgentBenchInstaller
                         {
                             if (IsDisposed) return;
                             int clamped = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
-                            _progressBar.Value = clamped;
-                            _progressStatusLabel.Text = status;
+                            _progressGauge.SetProgress(clamped, status, _options.InstallDir);
+                            _stageList.SetPercent(clamped);
                         });
                     }
                     catch { }
@@ -2460,7 +3881,7 @@ namespace AgentBenchInstaller
             _completed = true;
             _result = result;
             ExitCode = 0;
-            ControlBox = true;
+            _winCloseBtn.Enabled = true;
 
             string launchNote = "就绪，可通过桌面快捷方式随时启动。";
             if (!_options.NoLaunch && !string.IsNullOrEmpty(result.LaunchExe))
@@ -2477,17 +3898,26 @@ namespace AgentBenchInstaller
                 }
             }
 
-            var sb = new StringBuilder();
-            sb.Append("安装位置：\r\n").Append(result.InstallDir);
             if (result.Isolated)
-                sb.Append("\r\n（原目录非空，已安全隔离到此目录）");
-            sb.Append("\r\n\r\n桌面快捷方式：\r\n");
-            sb.Append(string.IsNullOrEmpty(result.ShortcutPath) ? "未创建（已取消勾选）" : result.ShortcutPath);
-            sb.Append("\r\n\r\n状态：").Append(launchNote);
-            _doneDetailLabel.Text = sb.ToString();
+            {
+                string verNote = !string.IsNullOrEmpty(result.PreviousVersion)
+                    ? "（已保留原目录 " + result.PreviousVersion + "，新版本 " + result.NewVersion + " 已安全隔离安装到此目录）"
+                    : "（原目录非空，已安全隔离到此目录）";
+                _doneDetailPath.Text = result.InstallDir + "\r\n" + verNote;
+            }
+            else
+            {
+                _doneDetailPath.Text = result.InstallDir;
+            }
+            _doneDetailShortcut.Text = string.IsNullOrEmpty(result.ShortcutPath)
+                ? "未创建（已取消勾选）"
+                : result.ShortcutPath + (result.Isolated ? "（新版独立快捷方式，请使用此快捷方式启动新版本）" : "");
+            _doneDetailStatus.Text = launchNote;
 
             _progressPanel.Visible = false;
             _donePanel.Visible = true;
+            _sidebarNav.SetStep(2);
+            _titlebarStepLabel.Text = "步骤 3 / 3 · 部署已完成";
             _footerNoteLabel.Visible = false;
             _openDirBtn.Visible = true;
             _cancelBtn.Visible = false;
@@ -2495,16 +3925,18 @@ namespace AgentBenchInstaller
 
             _primaryBtn.Text = "完成";
             _primaryBtn.Enabled = true;
-            _primaryBtn.BackColor = AccentGreen;
             _primaryBtn.Focus();
         }
 
         void OnInstallFailed(Exception ex)
         {
             _installing = false;
-            ControlBox = true;
+            _winCloseBtn.Enabled = true;
             _progressPanel.Visible = false;
             _configPanel.Visible = true;
+            _sidebarNav.SetStep(0);
+            _titlebarStepLabel.Text = "步骤 1 / 3 · 配置安装位置";
+            _footerNoteLabel.Text = "按所选路径完成独立部署";
             _cancelBtn.Enabled = true;
             _primaryBtn.Text = "立即安装";
             RefreshPathValidation();

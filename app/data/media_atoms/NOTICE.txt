@@ -1,0 +1,4 @@
+Agent Bench Micro-Media Atoms (self-authored, CC0 / MIT).
+All geometric visual frames (160x160 H.264 Baseline) and synthesized harmonic audio atoms
+(16 kHz mono AAC-LC) were generated procedurally by tools/build_media_atoms.py with no
+third-party copyrighted media assets.

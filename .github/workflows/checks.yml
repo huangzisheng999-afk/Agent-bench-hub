@@ -155,7 +155,7 @@ jobs:
           if ($smoke.ExitCode -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "Smoke failed: $out $err" }
           Write-Host "CLEAN_USER_E2E_SMOKE: $out"
 
-          # Verify full HTTP bootstrap and clean --installed API isolation
+          # Normal installed startup discovers local agents; smoke alone does not.
           $port = 54321
           $srvPsi = New-Object System.Diagnostics.ProcessStartInfo
           $srvPsi.FileName = $bundledPy
@@ -184,7 +184,8 @@ jobs:
             if ($html -match 'AGENTHUB|Superagent') { throw 'Private UI leaked into HTML' }
             $boot = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/bootstrap" -TimeoutSec 5
             if (-not $boot.installed) { throw 'Expected installed=true' }
-            if ($null -ne $boot.monitor.view) { throw 'Expected empty monitor view in installed mode' }
+            if ($boot.useLiveHost -ne $true) { throw 'Expected local agent discovery on installed startup' }
+            if ($null -ne $boot.monitor.view) { throw 'Unexpected monitor data in the empty test profile' }
             if ($boot.PSObject.Properties.Name -contains 'hub') { throw 'Private hub payload leaked into bootstrap' }
             Write-Host 'CLEAN_USER_E2E_HTTP_OK'
           } finally {

@@ -261,41 +261,11 @@ def run_row(run, summary, now):
 
 def session_row(session, now):
     view = LM.build_view(session, now) or {}
+    derived = LM.derive_session_state(session, now=now)
     tools = view.get('tools') or {}
-    health = view.get('health') or {}
-    loop = health.get('loop_state')
-    status = str(session.get('status') or '').strip().lower()
-    is_error_status = status in ('error', 'failed', 'timeout', 'stalled')
-    is_interrupted = status in ('cancelled', 'interrupted')
-    is_abnormal = is_error_status or bool(health.get('stalled')) or loop == 'high'
-    if loop in ('suspected', 'high'):
-        health_text, tone = HEALTH_NOTE[loop], ('warning' if loop == 'suspected'
-                                                else 'error')
-    elif health.get('stalled'):
-        health_text, tone = '停滞', 'error'
-    elif is_error_status:
-        health_text, tone = '异常', 'error'
-    elif is_interrupted:
-        health_text, tone = '中断', 'warning'
-    elif view.get('running'):
-        health_text, tone = ('工具执行', 'normal') if health.get('pending') else ('正常', 'normal')
-    elif health.get('errors'):
-        health_text, tone = f"{int(health['errors'])} 次异常", 'warning'
-    elif status in ('ended', 'offline') or not view.get('running'):
-        health_text, tone = '已结束', 'normal'
-    else:
-        health_text, tone = '—', 'unknown'
     speed = view.get('speed') or {}
     tps = speed.get('latest_tps')
     updated = session.get('last_event_at')
-    if is_abnormal:
-        group = 'failed'
-    elif is_interrupted:
-        group = 'interrupted'
-    elif view.get('running') and status not in ('ended', 'offline'):
-        group = 'running'
-    else:
-        group = 'completed'
     return {
         'key': 'session:' + str(view.get('agent_id') or session.get('id')),
         'kind': 'session',
@@ -303,19 +273,24 @@ def session_row(session, now):
         'agent': view.get('agent'),
         'agent_label': view.get('agent_name') or view.get('agent') or '—',
         'title': view.get('title') or '未命名会话',
-        'status': session.get('status'),
-        'status_text': view.get('status_text') or session.get('status_text') or '—',
-        'status_group': group,
+        'status': derived['status'],
+        'status_text': derived['status_text'],
+        'status_group': derived['status_group'],
+        'process_status': derived['process_status'],
+        'task_status': derived['task_status'],
+        'task_error': derived['task_error'],
+        'task_error_code': derived['task_error_code'],
+        'task_error_kind': derived['task_error_kind'],
         'first_seconds': None,
         'tps': float(tps) if RM.is_number(tps) else None,
         'tool_success_rate': tools.get('success_rate'),
-        'health_text': health_text,
-        'health_tone': tone,
+        'health_text': derived['health_text'],
+        'health_tone': derived['health_tone'],
         'updated': updated,
         'updated_text': (time.strftime('%m月%d日 %H:%M',
                                        time.localtime(float(updated)))
                          if RM.is_number(updated) else '—'),
-        'live': bool(view.get('running')),
+        'live': bool(view.get('running')) and derived['status_group'] == 'running',
         'elapsed_seconds': view.get('elapsed_seconds'),
     }
 

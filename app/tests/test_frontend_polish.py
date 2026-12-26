@@ -1,4 +1,5 @@
 """Frontend polish regressions: dynamic theming, shell clarity, KPI dedup, Personalize controls & a11y."""
+import gc
 import tkinter as tk
 
 import pytest
@@ -16,6 +17,14 @@ from ui_weather_palette import WEATHER_META, WEATHER_ORDER
 
 def _tk_root():
     root = getattr(tk, '_default_root', None)
+    if root is not None:
+        try:
+            if not root.winfo_exists():
+                tk._default_root = None
+                root = None
+        except tk.TclError:
+            tk._default_root = None
+            root = None
     if root is None:
         root = tk.Tk()
         root.withdraw()
@@ -195,6 +204,11 @@ def test_personalize_preview_controls_keyboard_and_responsive_reflow():
     finally:
         for child in list(root.winfo_children()):
             child.destroy()
+        try:
+            stub.footer_text = None
+        except Exception:
+            pass
+        gc.collect()
 
 
 def test_collaboration_empty_state_has_navigation_ctas():

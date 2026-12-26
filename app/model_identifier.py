@@ -727,6 +727,7 @@ class ModelIdentifier:
         self.runs_store_path = Path(runs_store_path)
         self.snapshots_store_path = Path(snapshots_store_path) if snapshots_store_path else self.runs_store_path.with_name('ident-snapshots.json')
         self.groups_store_path = self.runs_store_path.with_name('fingerprint-groups.json')
+        self.specific_runs_store_path = self.runs_store_path.with_name('specific-runs.json')
         self.bank_updates_dir = Path(bank_updates_dir) if bank_updates_dir else self.runs_store_path.with_name('bank-updates')
         self._bundled_tokenizer_path = Path(tokenizer_path)
         self._lock = threading.RLock()
@@ -744,6 +745,7 @@ class ModelIdentifier:
 
         self.custom_models: dict[str, dict[str, Any]] = {}
         self.ident_runs: list[dict[str, Any]] = []
+        self.specific_runs: list[dict[str, Any]] = []
         self.ident_snapshots: dict[str, dict[str, Any]] = {}
         self.groups: list[dict[str, Any]] = []
         self.bank_update_state: dict[str, Any] = {'active': None, 'previous': None}
@@ -764,6 +766,13 @@ class ModelIdentifier:
                     self.ident_runs = raw['runs'][:20]
             except (OSError, ValueError):
                 self.ident_runs = []
+        if self.specific_runs_store_path.is_file():
+            try:
+                raw = json.loads(self.specific_runs_store_path.read_text(encoding='utf-8'))
+                if isinstance(raw, dict) and isinstance(raw.get('runs'), list):
+                    self.specific_runs = raw['runs'][:20]
+            except (OSError, ValueError):
+                self.specific_runs = []
         if self.snapshots_store_path.is_file():
             try:
                 raw = json.loads(self.snapshots_store_path.read_text(encoding='utf-8'))
@@ -857,6 +866,138 @@ class ModelIdentifier:
             tmp.replace(self.groups_store_path)
         except OSError:
             pass
+
+    def _save_specific_runs(self) -> None:
+        try:
+            self.specific_runs_store_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                'schemaVersion': 1,
+                'updatedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'runs': self.specific_runs[:20],
+            }
+            tmp = self.specific_runs_store_path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+            tmp.replace(self.specific_runs_store_path)
+        except OSError:
+            pass
+
+    def record_specific_run(self, run: dict[str, Any]) -> None:
+        with self._lock:
+            self.specific_runs.insert(0, run)
+            del self.specific_runs[20:]
+            self._save_specific_runs()
+
+    def save_group_specific_snapshot(
+        self,
+        group_id: str,
+        model_id: str,
+        run_id: str,
+        *,
+        channel: str = '',
+    ) -> dict[str, Any]:
+        """Pin a completed specific verification run's capability matrix & purity baseline under (group, model)."""
+        gid = str(group_id or '').strip()
+        mid = str(model_id or '').strip()
+        with self._lock:
+            run = next((r for r in self.specific_runs if r.get('id') == run_id), None)
+            if not run:
+                raise ValueError('未找到对应的专项核验记录')
+            grp = next((g for g in self.groups if g.get('id') == gid), None)
+            mdl = next((m for m in ((grp or {}).get('models') or []) if m.get('id') == mid), None)
+            if not grp or not mdl:
+                raise ValueError('找不到目标分组或模型，请先新建或选择分组下的模型')
+            grp_ch = self.normalize_channel(grp.get('channel'))
+            if str(channel or '').strip() and grp_ch != self.normalize_channel(channel):
+                raise ValueError('目标分组不属于当前渠道，请重新选择或创建分组')
+            pol = run.get('pollution') or {}
+            snap = {
+                'runId': run['id'],
+                'savedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'timestamp': run.get('timestamp') or '',
+                'claimedModel': run.get('claimedModel') or '',
+                'protocol': run.get('protocol') or '',
+                'profileId': (run.get('profile') or {}).get('id') or '',
+                'verdict': run.get('verdict') or '',
+                'verdictLabel': run.get('verdictLabel') or '',
+                'capabilityMatrix': dict(run.get('capabilityMatrix') or {}),
+                'pollutionVerdict': pol.get('verdict') or '',
+                'cleanBaselineTokens': pol.get('cleanBaselineTokens'),
+                'estimatedInjectedTokens': pol.get('estimatedInjectedTokens'),
+                'evidenceDigest': run.get('evidenceDigest') or '',
+            }
+            mdl['specificSnapshot'] = snap
+            run['groupId'] = grp['id']
+            run['groupName'] = grp['name']
+            run['groupModelId'] = mdl['id']
+            run['groupModelName'] = mdl['name']
+            run['groupChannel'] = grp_ch
+            self._save_groups()
+            self._save_specific_runs()
+            return json.loads(json.dumps(snap, ensure_ascii=False))
+
+    def build_specific_snapshot_compare(
+        self,
+        group_id: str,
+        model_id: str,
+        specific_run: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Compare a specific run against the pinned group/model specificSnapshot (detect modality strip or new injection)."""
+        grp, mdl = self.get_group_model(group_id, model_id)
+        if not grp or not mdl:
+            return None
+        snap = mdl.get('specificSnapshot')
+        if not isinstance(snap, dict) or snap.get('runId') == specific_run.get('id'):
+            return None
+
+        old_mat = snap.get('capabilityMatrix') or {}
+        cur_mat = specific_run.get('capabilityMatrix') or {}
+        regressions: list[str] = []
+        improvements: list[str] = []
+        for k in sorted(set(old_mat) | set(cur_mat)):
+            o, c = old_mat.get(k), cur_mat.get(k)
+            if o == 'native_pass' and c in ('capability_fail', 'pipeline_suspect'):
+                regressions.append(f'{k} 从原生通过退化为 {c}')
+            elif o in ('boundary_consistent', 'capability_fail') and c == 'unexpected_pass':
+                regressions.append(f'{k} 突然出现越界能力')
+            elif o in ('capability_fail', 'pipeline_suspect') and c == 'native_pass':
+                improvements.append(f'{k} 恢复为原生通过')
+
+        pol = specific_run.get('pollution') or {}
+        old_pol = str(snap.get('pollutionVerdict') or '')
+        cur_pol = str(pol.get('verdict') or '')
+        old_base = snap.get('cleanBaselineTokens')
+        cur_base = pol.get('cleanBaselineTokens')
+        base_delta = (cur_base - old_base) if (isinstance(cur_base, int) and isinstance(old_base, int)) else None
+
+        if old_pol == 'clean' and cur_pol == 'context_polluted':
+            regressions.append('上下文从纯净变为检测到污染（疑似新增隐形注入或会话串台）')
+        elif base_delta is not None and base_delta >= 120:
+            regressions.append(f'空载输入基线暴涨 +{base_delta} tok（{old_base} → {cur_base}）')
+
+        if regressions:
+            status, label = 'alert', '较专项快照发生退化/新增污染'
+            summary = f'对比「{grp["name"]} / {mdl["name"]}」专项快照（{snap.get("savedAt", "")}）：' + '；'.join(regressions) + '。'
+        elif improvements:
+            status, label = 'ok', '较专项快照能力恢复'
+            summary = f'对比「{grp["name"]} / {mdl["name"]}」专项快照：' + '；'.join(improvements) + '。'
+        else:
+            status, label = 'ok', '与专项快照基线一致'
+            delta_str = f'（空载基线 {base_delta:+d} tok）' if base_delta is not None else ''
+            summary = f'对比「{grp["name"]} / {mdl["name"]}」专项快照（{snap.get("savedAt", "")}）：多模态能力矩阵与上下文纯净度未见退化{delta_str}。'
+
+        return {
+            'groupId': grp['id'],
+            'groupName': grp['name'],
+            'modelId': mdl['id'],
+            'modelName': mdl['name'],
+            'snapshotRunId': snap.get('runId') or '',
+            'snapshotSavedAt': snap.get('savedAt') or '',
+            'status': status,
+            'statusLabel': label,
+            'regressions': regressions,
+            'baselineDelta': base_delta,
+            'summary': summary,
+        }
 
     @staticmethod
     def _clean_label(raw: Any, label: str, max_len: int) -> str:
@@ -1171,7 +1312,7 @@ class ModelIdentifier:
             info = self.dubias.summary()
             return {
                 'source': 'updated' if active else 'bundled',
-                'sourceLabel': f'官方更新 ({active.get("commit", "")[:8]})' if active else '内置官方库 (2026-12-14)',
+                'sourceLabel': f'官方更新 ({active.get("commit", "")[:8]})' if active else '内置官方库 (2026-12-22)',
                 'sha256': sha256,
                 'shortSha': sha256[:10] if sha256 else '—',
                 'builtAt': str(info.get('builtAt') or '')[:10],
@@ -1180,7 +1321,7 @@ class ModelIdentifier:
                 'updatedAt': (active or {}).get('updatedAt', ''),
                 'canRollback': bool(active),
                 'previousLabel': (
-                    f'上一版 ({prev.get("commit", "")[:8]})' if prev else '内置基准 (2026-12-14)'
+                    f'上一版 ({prev.get("commit", "")[:8]})' if prev else '内置基准 (2026-12-22)'
                 ) if active else '',
             }
 
@@ -1258,7 +1399,8 @@ class ModelIdentifier:
                 req_headers.update(extra_headers)
             req = urllib.request.Request(url, headers=req_headers, method='GET')
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                import tls_http as _TLS
+                with _TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
                     data = resp.read(max_bytes + 1)
                     if len(data) > max_bytes:
                         raise RuntimeError('上游文件超过安全体积上限，已中止更新')
@@ -1270,8 +1412,13 @@ class ModelIdentifier:
                 err = RuntimeError(_format_http_error(exc))
                 err.http_code = exc.code  # type: ignore[attr-defined]
                 raise err from None
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-                raise RuntimeError(f'无法直连官方源 github.com：{exc}') from None
+            except Exception as exc:
+                import tls_http as _TLS
+                if _TLS.is_tls_cert_error(exc):
+                    raise RuntimeError(_TLS.format_tls_error(exc)) from None
+                if isinstance(exc, (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)):
+                    raise RuntimeError(f'无法直连官方源 github.com：{exc}') from None
+                raise
 
         with self._lock:
             saved_etag = str(self.bank_update_state.get('commitEtag') or '').strip()
@@ -2373,7 +2520,7 @@ class ModelIdentifier:
         else:
             verdict, label, tone = 'IDENTIFIED_BLIND', f'闭集首选 · {top1["displayName"]}', 'warn'
             summary = (
-                f'Dubias 2026-12（83 最新旗舰库）盲测 Top-1：{top1["displayName"]} '
+                f'Dubias 2026-12（{len(self.dubias.model_ids)} 最新旗舰库）盲测 Top-1：{top1["displayName"]} '
                 f'（闭集权重 {top1["probabilityPct"]}% · Score {top1["score"]:.2f}）。'
             )
 
@@ -2401,7 +2548,7 @@ class ModelIdentifier:
             'ts': time.time(),
             'mode': mode,
             'profile': 'dubias-3',
-            'profileLabel': 'Dubias 2026-12 · 83 旗舰 3 题秒测',
+            'profileLabel': f'Dubias 2026-12 · {len(self.dubias.model_ids)} 旗舰 3 题秒测',
             'target': target,
             'claimedModel': claimed_model,
             'responseModels': sorted(set(m for m in response_models if m)),
@@ -2446,12 +2593,12 @@ class ModelIdentifier:
         note: str = '',
         record: bool = True,
     ) -> dict[str, Any]:
-        """Score 1–3 Dubias integer-choice replies (Desktop Harvest / Paste / MCP) against 83 Dec-2026 models."""
+        """Score 1–3 Dubias integer-choice replies (Desktop Harvest / Paste / MCP) against Dec-2026 flagship models."""
         t0 = time.perf_counter()
         analysis = self.dubias.analyze_outputs(outputs, allow_partial=True)
         tok_report = {
             'supported': False,
-            'reason': note or '桌面端 / MCP 模式通过 Dubias 2026-12 数值序列引擎（83 最新旗舰，含 ds1214 / 6.3-astra）直接评分。',
+            'reason': note or f'桌面端 / MCP 模式通过 Dubias 2026-12 数值序列引擎（{len(self.dubias.model_ids)} 最新旗舰，含 ds1214 / 6.3-astra）直接评分。',
             'baselineDrift': False,
             'baselines': [],
         }
@@ -2516,7 +2663,7 @@ class ModelIdentifier:
             else:
                 tok_report = {
                     'supported': False,
-                    'reason': 'CLI 通道跳过分词器增量探针，采用 Dubias 2026-12（83 旗舰）数值序列指纹归因。',
+                    'reason': f'CLI 通道跳过分词器增量探针，采用 Dubias 2026-12（{len(self.dubias.model_ids)} 旗舰）数值序列指纹归因。',
                     'baselineDrift': False,
                     'baselines': [],
                 }
@@ -2665,7 +2812,7 @@ class ModelIdentifier:
                 'supported': False,
                 'reason': (
                     '已关闭分词器探针。' if mode == 'http'
-                    else 'CLI 通道跳过分词器增量探针，采用 Dubias 2026-12（83 旗舰）数值序列归因。'
+                    else f'CLI 通道跳过分词器增量探针，采用 Dubias 2026-12（{len(self.dubias.model_ids)} 旗舰）数值序列指纹归因。'
                 ),
                 'baselineDrift': False,
                 'baselines': [],
@@ -3191,6 +3338,8 @@ class ModelIdentifier:
             'taskSeed': audit.get('seed'),
             'taskVersion': audit.get('taskVersion'),
             'taskItems': task_items,
+            'capabilityMatrix': dict((run.get('specificAudit') or {}).get('capabilityMatrix') or {}),
+            'pollutionVerdict': ((run.get('specificAudit') or {}).get('pollution') or {}).get('verdict') or '',
             'elapsedMs': float(run.get('elapsedMs') or 0.0),
         }
 
@@ -3515,6 +3664,22 @@ class ModelIdentifier:
             SC.finish(self,r_swap)
             self.ident_runs = [r_ds1214, r_ds_stale, r_swap]
             self._save_runs()
+            if not self.specific_runs:
+                import specific_probes as SP
+                s_clean = SP.run_specific_suite({
+                    'mode': 'http',
+                    'model': 'gpt-6.3-astra',
+                    'protocol': 'responses',
+                    'simScenario': 'astra63_native_clean',
+                }, allow_network=False)
+                s_poll = SP.run_specific_suite({
+                    'mode': 'http',
+                    'model': 'claude-opus-5.5',
+                    'protocol': 'anthropic',
+                    'simScenario': 'reverse_proxy_polluted',
+                }, allow_network=False)
+                self.specific_runs = [s_clean, s_poll]
+                self._save_specific_runs()
 
     def build_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -3528,4 +3693,5 @@ class ModelIdentifier:
                     for k, v in IDENT_PROFILES.items()
                 ],
                 'runs': list(self.ident_runs[:12]),
+                'specificRuns': list(self.specific_runs[:12]),
             }

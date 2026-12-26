@@ -24,8 +24,20 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($file, (Join-Path $PSScriptRoot $file.Name), $true)
     }
 } finally { $zip.Dispose() }
+$repoRoot = Split-Path $PSScriptRoot
+$iconArgs = @()
+foreach ($candidate in @(
+    (Join-Path $repoRoot 'app\agent-bench.ico'),
+    (Join-Path $repoRoot 'AgentBench.ico'),
+    (Join-Path $repoRoot 'installer\AgentBench.ico')
+)) {
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $iconArgs = @("/win32icon:$candidate")
+        break
+    }
+}
 Push-Location $PSScriptRoot
 try {
-    & $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /out:BenchWebViewHost.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:Microsoft.Web.WebView2.WinForms.dll /r:Microsoft.Web.WebView2.Core.dll BenchWebViewHost.cs
+    & $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ @iconArgs /out:BenchWebViewHost.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:Microsoft.Web.WebView2.WinForms.dll /r:Microsoft.Web.WebView2.Core.dll BenchWebViewHost.cs
     if ($LASTEXITCODE -ne 0) { throw 'Host compilation failed.' }
 } finally { Pop-Location }

@@ -119,23 +119,52 @@ def locations(core):
 
 
 def detect(core):
+    try:
+        import agent_registry as _ar
+        unified = _ar.get_unified_result()
+        if unified is not None and getattr(unified, 'installations', None):
+            out = {}
+            for key, inst in unified.installations.items():
+                if key in CATALOG and (inst.has_desktop or inst.has_cli):
+                    out[key] = (bool(inst.has_desktop), bool(inst.has_cli))
+            return out
+    except Exception:
+        pass
     desks, commands = locations(core)
-    return scan(desks, commands, shutil.which, packaged)
+    try:
+        import agent_registry as _ar
+        search_path = _ar.effective_search_path()
+        manuals = _ar.load_manual_cli_paths()
+        running_exes = _ar.running_process_executables()
+        which_fn = lambda cmd, _p=search_path: shutil.which(cmd, path=_p)
+        return scan(desks, commands, which_fn, packaged, manual_paths=manuals, running_exes=running_exes)
+    except Exception:
+        return scan(desks, commands, shutil.which, packaged)
 
 
-def scan(desks, commands, which, package):
+def scan(desks, commands, which, package, *, manual_paths=None, running_exes=None):
     """Installation-only file checks. Never run a client or inspect its data."""
     result = {}
+    manuals = manual_paths or {}
+    running = running_exes or {}
     for key, meta in CATALOG.items():
         roots = desks.get(key, ())
         installed = any(p.is_file() for p in roots)
         if not installed and key in PACKAGES:
             installed = package(PACKAGES[key])
         candidates = list(commands.get(key, ()))
+        manual_raw = manuals.get(key)
+        if manual_raw:
+            candidates.insert(0, Path(os.path.expandvars(manual_raw)))
         for name in meta['commands']:
             found = which(name)
             if found:
                 candidates.append(Path(found))
+            if running:
+                low = name.lower()
+                for proc_name in (low, low + '.exe' if not low.endswith('.exe') else low):
+                    if proc_name in running:
+                        candidates.append(running[proc_name])
         cli = any(p.is_file() and p not in roots for p in candidates)
         if installed:  # Recognize the CLI actually bundled with an installed client.
             for exe in roots:

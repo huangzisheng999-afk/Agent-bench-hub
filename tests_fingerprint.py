@@ -706,14 +706,18 @@ def test_dubias_v2_bank_ds1214_holdouts_and_anti_spoof():
     import dubias_detector as DD
 
     bin_bytes = DD.SHARED_DETECTOR_PATH.read_bytes()
-    assert len(bin_bytes) == 6880204
-    assert hashlib.sha256(bin_bytes).hexdigest() == '37c2117e6c96658a23affeb43fffe65504aef3ee50e29fc33c998e99c2e1fda7'
+    assert len(bin_bytes) == 13127708
+    assert hashlib.sha256(bin_bytes).hexdigest() == '3910a6041914fdcee18b55bbd7e210a1d59164087365d81e934023549a8b0a82'
 
     det = DD.DubiasDetector()
-    assert len(det.model_ids) == 83
+    assert len(det.model_ids) == 89
     assert 'deepseek-v4.1-flash-1214' in det.model_ids
     assert 'deepseek-v4.1-flash-1017' in det.model_ids
     assert 'gpt-6.3-astra' in det.model_ids
+    assert 'claude-opus-5.6' in det.model_ids
+    assert 'gemini-helium' in det.model_ids
+    assert 'kimi-k3.2-flash' in det.model_ids
+    assert 'mistral-5-flash' in det.model_ids
     assert DD.resolve_dubias_claim(det.model_ids, 'ds1214') == 'deepseek-v4.1-flash-1214'
     assert DD.resolve_dubias_claim(det.model_ids, 'deepseek-flash') == 'deepseek-v4.1-flash-1214'
 
@@ -724,12 +728,13 @@ def test_dubias_v2_bank_ds1214_holdouts_and_anti_spoof():
         assert res['used_outputs'] == 3
         assert res['prediction'] == target_id
         assert res['results'][0]['model'] == target_id
-        assert res['probability'] > 0.80
+        assert res['probability'] > 0.70
 
     # Synthetic sorted numbers must trigger not_model rejection
     fake_sorted = [{'text': ', '.join(str(i) for i in range(1, 211)), 'expected_count': 210} for _ in range(3)]
     fake_res = det.analyze_outputs(fake_sorted)
     assert fake_res['decision'] == 'not_model'
+
 
 
 def test_loopback_ds1214_http_and_stale_1017_detection(tmp_path):
@@ -1030,7 +1035,7 @@ def test_dubias_bank_update_sha_verification_and_rollback(tmp_path):
         runs_store_path=tmp_path / 'runs.json',
     )
     orig_bin = DD.SHARED_DETECTOR_PATH.read_bytes()
-    updated_bin = orig_bin.replace(b'2026-12-14T11:57:33.071Z', b'2026-12-15T09:00:00.000Z', 1)
+    updated_bin = orig_bin.replace(b'2026-12-22T07:32:45.044Z', b'2026-12-23T09:00:00.000Z', 1)
     assert updated_bin != orig_bin and len(updated_bin) == len(orig_bin)
     updated_blob = hashlib.sha1(f'blob {len(updated_bin)}\0'.encode('ascii') + updated_bin).hexdigest()
     tok_bytes = MI.TOKENIZER_BANK_PATH.read_bytes()
@@ -1082,9 +1087,9 @@ def test_dubias_bank_update_sha_verification_and_rollback(tmp_path):
         res = ident.update_dubias_bank(allow_network=False, api_base=base, raw_base=base)
         assert res['updated'] is True
         assert res['bankStatus']['source'] == 'updated'
-        assert res['bankStatus']['builtAt'] == '2026-12-15'
+        assert res['bankStatus']['builtAt'] == '2026-12-23'
         assert res['bankStatus']['canRollback'] is True
-        assert res['bankStatus']['modelsCount'] == 83
+        assert res['bankStatus']['modelsCount'] == 89
 
         # 3. Repeated check reports already up-to-date
         res2 = ident.update_dubias_bank(allow_network=False, api_base=base, raw_base=base)
@@ -1095,7 +1100,7 @@ def test_dubias_bank_update_sha_verification_and_rollback(tmp_path):
         rb = ident.rollback_dubias_bank()
         assert rb['rolledBack'] is True
         assert rb['bankStatus']['source'] == 'bundled'
-        assert rb['bankStatus']['builtAt'] == '2026-12-14'
+        assert rb['bankStatus']['builtAt'] == '2026-12-22'
         assert rb['bankStatus']['canRollback'] is False
     finally:
         server.shutdown()

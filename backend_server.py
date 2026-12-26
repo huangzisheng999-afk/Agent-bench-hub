@@ -85,9 +85,11 @@ class BenchBackendState:
         import live_monitor as LM
         import model_fingerprint as MF
         import model_identifier as MI
+        import model_profiles as MP
         import presentation as PR
         import probe_runner as PB
         import runtime_monitor as RM
+        import specific_probes as SP
         from ui_weather_palette import SEASON_META, SEASON_ORDER, WEATHER_META, WEATHER_ORDER
 
         self.installed = bool(installed) and not bool(is_capture)
@@ -105,9 +107,11 @@ class BenchBackendState:
         self.LM = LM
         self.MF = MF
         self.MI = MI
+        self.MP = MP
         self.PB = PB
         self.PR = PR
         self.RM = RM
+        self.SP = SP
         self.fx = fx
         self.SEASON_META = SEASON_META
         self.SEASON_ORDER = SEASON_ORDER
@@ -169,6 +173,7 @@ class BenchBackendState:
                 self.models = fx.models_fixture()
 
         self._icon_lock = threading.Lock()
+        self.icons = agent_icons.InstalledIcons({})
         self.refresh_agent_icons()
 
         # Refresh coordination state (Qoder single-flight + 500ms spin beat)
@@ -185,6 +190,7 @@ class BenchBackendState:
         self.preference = None
         self.cloud_variant = 'c'
         self.rain_intensity = 'moderate'
+        self.snow_christmas = True
         self.geo_service = GW.GeoWeatherService(on_snapshot=self._on_geo_snapshot)
         if self.allow_geo_sync and self.auto_weather:
             self.geo_syncing = True
@@ -193,8 +199,10 @@ class BenchBackendState:
         self._ctx_history_by_session: dict[str, list[tuple[float,float]]] = {}
         self._probe_inflight = False
         self._ident_inflight = False
+        self._specific_inflight = False
         self._probe_cancel = threading.Event()
         self._ident_cancel = threading.Event()
+        self._specific_cancel = threading.Event()
         self._fp_progress: dict[str, Any] = {'active': False}
         self.fingerprint_engine = MF.PassiveFingerprintEngine(
             store_path=self.store.data / 'fingerprint-state.json',
@@ -204,7 +212,10 @@ class BenchBackendState:
             custom_bank_path=self.store.data / 'custom-fingerprint-bank.json',
             runs_store_path=self.store.data / 'ident-runs.json',
         )
-        self.desktop_harvest = DP.DesktopHarvestManager(self.model_identifier)
+        self.desktop_harvest = DP.DesktopHarvestManager(
+            self.model_identifier,
+            on_pack_change=self._on_desktop_pack_change,
+        )
         if not self.use_live_host and not self.installed:
             demo_runs, demo_base_id = PB.build_demo_probe_runs()
             self.fingerprint_engine.seed_demo_data(demo_runs, demo_base_id)
@@ -220,6 +231,11 @@ class BenchBackendState:
     def stop(self):
         self._probe_cancel.set()
         self._ident_cancel.set()
+        self._specific_cancel.set()
+        try:
+            self.desktop_harvest.stop()
+        except Exception:
+            pass
         try:
             self.geo_service.stop()
         except Exception:
@@ -267,9 +283,12 @@ class BenchBackendState:
 
     def remember_theme(self):
         if self.preference:
-            self.preference.write_text(json.dumps(dict(season=self.season,weather=self.weather,
-                                                        auto=self.auto_weather,cloudVariant=self.cloud_variant,
-                                                        rainIntensity=self.rain_intensity)),encoding='utf8')
+            data = dict(season=self.season, weather=self.weather,
+                        auto=self.auto_weather, cloudVariant=self.cloud_variant,
+                        rainIntensity=self.rain_intensity)
+            if not self.snow_christmas:
+                data['snowChristmas'] = False
+            self.preference.write_text(json.dumps(data), encoding='utf8')
 
     def _on_geo_snapshot(self, snap: dict[str, Any]):
         with self._lock:
@@ -593,6 +612,8 @@ class BenchBackendState:
             for s in (live.get('sources') or [])
             if isinstance(s, dict) and s.get('key')
         }
+        unified = self.AR.get_unified_result() if (self.use_live_host and hasattr(self.AR, 'get_unified_result')) else None
+        unified_map = (unified.installations if unified is not None else {}) or {}
         for agent in self._active_agent_keys():
             base = self.models.get(agent) or {'agent': agent}
             merged = self.BC.resolve_agent_model_state(base, live, None)
@@ -603,10 +624,16 @@ class BenchBackendState:
             has_snap = bool(self.models.get(agent))
             is_loading = self._models_pending or agent in self._loading_agents
             spec = discovered.get(agent)
+            inst = unified_map.get(agent)
             icon_entry = icons.entries.get(agent, {})
-            has_desktop = bool(icon_entry.get('desktop', spec.has_desktop if spec else False))
-            has_cli = bool(icon_entry.get('cli', spec.has_cli if spec else False))
-            is_installed = (agent in icons.entries) or bool(spec and spec.installed)
+            if inst is not None:
+                has_desktop = bool(inst.has_desktop)
+                has_cli = bool(inst.has_cli)
+                is_installed = bool(inst.installed)
+            else:
+                has_desktop = bool(icon_entry.get('desktop', spec.has_desktop if spec else False))
+                has_cli = bool(icon_entry.get('cli', spec.has_cli if spec else False))
+                is_installed = (agent in icons.entries) or bool(spec and spec.installed)
             rt_active = bool(merged.get('runtime_active'))
             rt_state = merged.get('runtime_state') or ('running' if rt_active else 'stopped')
             live_src = live_sources.get(agent) or {}
@@ -626,8 +653,8 @@ class BenchBackendState:
             elif has_cli and not has_desktop:
                 desk_active, cli_active = False, True
             else:
-                src_desk = bool(live_src.get('desktop_running'))
-                src_cli = bool(live_src.get('cli_running'))
+                src_desk = bool(live_src.get('desktop_running')) or bool(inst and inst.running_desktop)
+                src_cli = bool(live_src.get('cli_running')) or bool(inst and inst.running_cli)
                 if src_desk or src_cli:
                     desk_active = has_desktop and src_desk
                     cli_active = has_cli and src_cli
@@ -636,24 +663,55 @@ class BenchBackendState:
                     cli_active = has_cli
             desk_state = rt_state if desk_active else 'stopped'
             cli_state = rt_state if cli_active else 'stopped'
-            desk_ver = merged.get('desktop_version')
+            desk_ver = merged.get('desktop_version') or (inst.desktop_version if inst else None)
             if desk_ver is None and not self.use_live_host:
                 desk_ver = merged.get('cli_version')
+            cli_ver = merged.get('cli_version') or (inst.cli_version if inst else None)
+            display_name = (inst.display_name if inst and inst.display_name else self.PR.agent_name(agent))
+            inst_dict = inst.to_dict() if inst is not None else {}
             cards.append({
                 'agent': agent,
-                'name': self.PR.agent_name(agent),
-                'desktopName': self.PR.agent_channel_name(agent, 'desktop'),
+                'name': display_name,
+                'desktopName': display_name if (inst and inst.display_name != self.PR.agent_name(agent)) else self.PR.agent_channel_name(agent, 'desktop'),
                 'cliName': self.PR.agent_channel_name(agent, 'cli'),
-                'kind': merged.get('kind') or self.BC.agent_kind(agent),
+                'kind': merged.get('kind') or (inst.kind if inst else self.BC.agent_kind(agent)),
                 'installed': is_installed,
                 'hasDesktop': has_desktop,
                 'hasCli': has_cli,
-                'discoverySource': spec.source if spec else 'builtin',
+                'hasConfig': bool(merged.get('has_config')),
+                'hasHistory': bool(merged.get('historical_model')) or bool(live_src.get('sessions')),
+                'desktopExe': inst.desktop_exe if inst else '',
+                'cliExe': (inst.cli_exe if inst else str(icon_entry.get('cli_exe') or (spec.cli_exe if spec and spec.cli_exe else '') or '')),
+                'desktopSource': inst.desktop_source if inst else '',
+                'desktopSourceLabel': inst_dict.get('desktopSourceLabel', ''),
+                'cliSource': inst.cli_source if inst else str(icon_entry.get('cli_source') or ('known_path' if (spec and spec.cli_exe) else '')),
+                'cliSourceLabel': inst_dict.get('cliSourceLabel', ''),
+                'executableSource': (inst.cli_source if inst else str(icon_entry.get('cli_source') or ('known_path' if (spec and spec.cli_exe) else ''))),
+                'discoverySource': inst.source_kind if inst else (spec.source if spec else 'builtin'),
+                'installationRoot': inst.installation_root if inst else '',
+                'packageIdentity': inst.package_identity if inst else '',
+                'validationStatus': inst.validation_status if inst else ('verified' if is_installed else 'not_found'),
+                'desktopStatus': inst.desktop_status if inst else ('verified' if has_desktop else 'not_found'),
+                'cliStatus': inst.cli_status if inst else ('verified' if has_cli else 'not_found'),
+                'channelStatusLabel': inst.channel_status_label if inst else ('双端已安装' if (has_desktop and has_cli) else '仅桌面端' if has_desktop else '仅 CLI' if has_cli else '未发现'),
+                'confidence': inst.confidence if inst else 'high',
+                'lastVerified': inst.last_verified if inst else 0.0,
+                'manualOverride': inst_dict.get('manualOverride', {'desktop': False, 'cli': False}),
+                'manualInvalid': inst_dict.get('manualInvalid', {'desktop': False, 'cli': False}),
+                'portableInstallation': bool(inst.portable_installation) if inst else False,
+                'cliRuntimeRequired': inst.cli_runtime_required if inst else '',
+                'cliRuntimeAvailable': inst.cli_runtime_available if inst else True,
+                'desktopCandidates': inst_dict.get('desktopCandidates', []),
+                'cliCandidates': inst_dict.get('cliCandidates', []),
+                'discoveryIssues': inst_dict.get('discoveryIssues', []),
                 'desktopVersion': desk_ver or '未获取',
-                'cliVersion': merged.get('cli_version') or '未获取',
+                'cliVersion': cli_ver or '未获取',
                 'activeModel': self.PR.model_name(merged.get('active_model') or merged.get('request_model')) if (merged.get('active_model') or merged.get('request_model')) else '未配置',
                 'defaultModel': self.PR.model_name(merged.get('default_model')) if merged.get('default_model') else '',
-                'modelSource': merged.get('model_source') or 'default',
+                'configuredModel': self.PR.model_name(merged.get('configured_model')) if merged.get('configured_model') else '',
+                'observedModel': self.PR.model_name(merged.get('observed_model')) if merged.get('observed_model') else '',
+                'historicalModel': self.PR.model_name(merged.get('historical_model')) if merged.get('historical_model') else '',
+                'modelSource': merged.get('model_source') or ('default' if merged.get('default_model') else 'none'),
                 'runtimeActive': rt_active,
                 'runtimeState': rt_state,
                 'desktopRuntimeActive': desk_active,
@@ -661,7 +719,7 @@ class BenchBackendState:
                 'cliRuntimeActive': cli_active,
                 'cliRuntimeState': cli_state,
                 'runtimeChannel': rt_channel,
-                'runtimeStatusText': merged.get('runtime_status_text') or '未运行 · 默认模型',
+                'runtimeStatusText': merged.get('runtime_status_text') or ('未运行 · 默认模型' if merged.get('default_model') else '未运行 · 未配置'),
                 'provider': merged.get('provider') or '未配置',
                 'protocol': merged.get('protocol') or '未配置',
                 'contextWindow': merged.get('context_window'),
@@ -682,29 +740,65 @@ class BenchBackendState:
             })
         desktop_cards = [c for c in cards if c['installed'] and c['hasDesktop']]
         cli_cards = [c for c in cards if c['installed'] and c['hasCli']]
+        dual_cards = [c for c in cards if c['installed'] and c['hasDesktop'] and c['hasCli']]
+        desktop_only_cards = [c for c in cards if c['installed'] and c['hasDesktop'] and not c['hasCli']]
+        cli_only_cards = [c for c in cards if c['installed'] and c['hasCli'] and not c['hasDesktop']]
+        installed_unique = len(dual_cards) + len(desktop_only_cards) + len(cli_only_cards)
         installed_entries_total = len(desktop_cards) + len(cli_cards)
         installed_running = (
             sum(1 for c in desktop_cards if c['desktopRuntimeActive'])
             + sum(1 for c in cli_cards if c['cliRuntimeActive'])
+        )
+        running_unique = sum(
+            1 for c in cards
+            if c['installed'] and (c['desktopRuntimeActive'] or c['cliRuntimeActive'])
         )
         known_keys = {
             str(item.get('key') or '')
             for item in self.AR._known_specs(self.AR.USER_HOME, self.AR.USER_HOME)
             if isinstance(item, dict) and item.get('key')
         }
-        supported_total = len(set(self.BC.AGENTS) | known_keys | {c['agent'] for c in cards})
+        supported_total = len(set(self.BC.AGENTS) | known_keys | set(unified_map) | {c['agent'] for c in cards})
+        invalid_manual_count = sum(
+            1 for c in cards
+            if (c.get('manualInvalid') or {}).get('desktop') or (c.get('manualInvalid') or {}).get('cli')
+        )
+        pending_cand_count = sum(
+            1 for c in cards
+            if not c['installed'] and any(
+                cand.get('confidence') == 'low'
+                for cand in (c.get('desktopCandidates') or []) + (c.get('cliCandidates') or [])
+            )
+        )
         return {
             'cards': cards,
             'agentIcons': icons.entries,
             'counts': {
+                # Backward-compatible keys (all = installed channels)
                 'all': installed_entries_total,
                 'running': installed_running,
                 'stopped': installed_entries_total - installed_running,
                 'cli': len(cli_cards),
                 'desktop': len(desktop_cards),
                 'supported': supported_total,
+                # Explicit mathematically consistent canonical counters (v1.1.5)
+                'supported_agents': supported_total,
+                'returned_agents': len(cards),
+                'installed_agents': installed_unique,
+                'installed_desktop': len(desktop_cards),
+                'installed_cli': len(cli_cards),
+                'dual_channel_agents': len(dual_cards),
+                'desktop_only': len(desktop_only_cards),
+                'cli_only': len(cli_only_cards),
+                'installed_channels': installed_entries_total,
+                'running_agents': running_unique,
+                'running_channels': installed_running,
+                'unavailable_agents': max(0, supported_total - installed_unique),
+                'invalid_manual_paths': invalid_manual_count,
+                'pending_candidates': pending_cand_count,
             },
-            'summary': f'已安装 {len(desktop_cards)} 个桌面端 · {len(cli_cards)} 个 CLI · {installed_running} 运行中（后台支持 {supported_total} 个 Agent）',
+            'pathDriftWarning': unified.path_drift_warning if unified is not None else '',
+            'summary': f'已安装 {installed_unique} 个 Agent（{len(desktop_cards)} 桌面端 · {len(cli_cards)} CLI · {len(dual_cards)} 双端 · {installed_running} 运行中，后台支持 {supported_total} 个）',
             'inflight': self._models_pending or self._models_refresh_inflight,
         }
 
@@ -721,7 +815,15 @@ class BenchBackendState:
                 'key': key,
                 'label': card.get('name') or self.PR.agent_name(key),
                 'installed': bool(card.get('hasCli')),
+                'hasConfig': bool(card.get('hasConfig')),
+                'hasHistory': bool(card.get('hasHistory')),
+                'runtimeActive': bool(card.get('cliRuntimeActive') or card.get('runtimeActive')),
+                'cliExe': card.get('cliExe') or '',
+                'executableSource': card.get('executableSource') or '',
                 'activeModel': card.get('activeModel') if card.get('activeModel') not in (None, '未配置') else '',
+                'configuredModel': card.get('configuredModel') or '',
+                'observedModel': card.get('observedModel') or '',
+                'historicalModel': card.get('historicalModel') or '',
             })
         overview['cliOptions'] = cli_options
         overview['useLiveHost'] = self.use_live_host
@@ -729,6 +831,9 @@ class BenchBackendState:
         overview['installed'] = self.installed
         overview['probeInflight'] = self._probe_inflight
         overview['identInflight'] = self._ident_inflight
+        overview['specificInflight'] = self._specific_inflight
+        overview['modelProfiles'] = self.MP.list_profiles()
+        overview['specificScenarios'] = list(self.SP.SIM_SCENARIOS)
         with self._lock:
             overview['progress'] = dict(self._fp_progress)
         ident_payload = self.model_identifier.build_payload()
@@ -739,7 +844,7 @@ class BenchBackendState:
         ident_runs = ident_payload.get('runs') or []
         summary = overview.get('summary') or {}
         summary['bankBehavioral'] = bank_info.get('totalBehavioralModels', 200)
-        summary['bankDubias'] = bank_info.get('dubiasModels', 83)
+        summary['bankDubias'] = bank_info.get('dubiasModels', 89)
         summary['bankPamela'] = bank_info.get('pamelaModels', 161)
         summary['bankTokenizerCandidates'] = bank_info.get('tokenizerCandidates', 280)
         summary['customEnrolled'] = bank_info.get('customModels', 0)
@@ -808,13 +913,137 @@ class BenchBackendState:
     def cancel_active_fingerprint(self) -> dict[str, Any]:
         self._probe_cancel.set()
         self._ident_cancel.set()
-        return {'ok': True, 'probeInflight': self._probe_inflight, 'identInflight': self._ident_inflight}
+        self._specific_cancel.set()
+        return {
+            'ok': True,
+            'probeInflight': self._probe_inflight,
+            'identInflight': self._ident_inflight,
+            'specificInflight': self._specific_inflight,
+        }
+
+    def run_specific_verification(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed and not self.use_live_host:
+            raise ValueError('安装版离线模式不执行专项核验演示；请显式使用 --live 或 --demo')
+        with self._lock:
+            if self._probe_inflight or self._ident_inflight or self._specific_inflight:
+                raise ValueError('当前已有探针或专项核验正在执行，请稍候')
+            self._specific_inflight = True
+            self._specific_cancel.clear()
+        try:
+            p = payload or {}
+            mode = str(p.get('mode') or 'http').strip().lower()
+            eta_info = self.SP.estimate_specific_eta(p)
+            started_mono = self._begin_fp_progress('specific', mode, eta_info)
+            channel = self.model_identifier.resolve_payload_channel(p)
+            group_id = str(p.get('groupId') or '').strip()
+            group_model_id = str(p.get('groupModelId') or '').strip()
+            grp, mdl = self.model_identifier.get_group_model(group_id, group_model_id, channel=channel) if (group_id and group_model_id) else (None, None)
+
+            result = self.SP.run_specific_suite(
+                p,
+                allow_network=self.use_live_host,
+                on_progress=lambda d, t, s: self._step_fp_progress(started_mono, eta_info['typicalSec'], d, t, s),
+                cancel_event=self._specific_cancel,
+            )
+            result['channel'] = channel
+            if grp and mdl:
+                result['groupId'] = grp['id']
+                result['groupName'] = grp['name']
+                result['groupChannel'] = grp.get('channel') or channel
+                result['groupModelId'] = mdl['id']
+                result['groupModelName'] = mdl['name']
+                result['snapshotCompare'] = self.model_identifier.build_specific_snapshot_compare(grp['id'], mdl['id'], result)
+            self.model_identifier.record_specific_run(result)
+        finally:
+            with self._lock:
+                self._specific_inflight = False
+            self._end_fp_progress()
+        overview = self.build_fingerprint_payload()
+        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return {'run': result, 'overview': overview}
+
+    def save_specific_snapshot(
+        self,
+        run_id: str,
+        *,
+        group_id: str = '',
+        group_model_id: str = '',
+        channel: str = '',
+    ) -> dict[str, Any]:
+        snap = self.model_identifier.save_group_specific_snapshot(
+            group_id,
+            group_model_id,
+            run_id,
+            channel=channel,
+        )
+        overview = self.build_fingerprint_payload()
+        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return {'snapshot': snap, 'overview': overview}
+
+    def _on_desktop_pack_change(self, reason: str) -> None:
+        overview = self.build_fingerprint_payload()
+        toast = '已检测到桌面黑洞测试包被删除，会话已自动销毁' if reason == 'deleted_from_desktop' else ''
+        msg: dict[str, Any] = {'type': 'fingerprint', 'fingerprint': overview}
+        if toast:
+            msg['toast'] = toast
+        self.broadcast(msg)
+
+    def _specific_pack_output_dir(self) -> Path | None:
+        # In automated pytest or capture mode, stay isolated inside store.data;
+        # in normal interactive app usage, return None -> exports directly to the user's Desktop!
+        if self.is_capture or os.environ.get('PYTEST_CURRENT_TEST'):
+            return self.store.data / 'desktop-media-packs'
+        return None
+
+    def export_desktop_specific_pack(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed and not self.use_live_host:
+            raise ValueError('安装版离线模式不生成桌面微媒体测试包；请显式使用 --live 或 --demo')
+        p = payload or {}
+        mods_raw = p.get('modalities')
+        mods = tuple(str(x) for x in mods_raw) if isinstance(mods_raw, list) and mods_raw else ('image', 'audio', 'video_av_sync', 'pdf')
+        pack = self.desktop_harvest.create_specific_pack(
+            claimed_model=str(p.get('model') or ''),
+            output_dir=self._specific_pack_output_dir(),
+            include_modalities=mods,
+        )
+        overview = self.build_fingerprint_payload()
+        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return {'pack': pack, 'overview': overview}
+
+    def destroy_desktop_specific_pack(self) -> dict[str, Any]:
+        res = self.desktop_harvest.destroy_specific_pack(reason='manual_destroy')
+        overview = self.build_fingerprint_payload()
+        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return {**res, 'overview': overview}
+
+    def open_desktop_specific_pack(self) -> dict[str, Any]:
+        snap = self.desktop_harvest.snapshot()
+        pack = snap.get('specificPack') or {}
+        pack_dir = str(pack.get('packDir') or '')
+        if not pack_dir or pack.get('destroyed') or not Path(pack_dir).is_dir():
+            raise ValueError('当前黑洞测试包不存在或已销毁')
+        if os.name == 'nt':
+            os.startfile(pack_dir)
+        return {'ok': True, 'opened': pack_dir}
+
+    def grade_desktop_specific_reply(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.installed and not self.use_live_host:
+            raise ValueError('安装版离线模式不执行桌面回采判卷；请显式使用 --live 或 --demo')
+        p = payload or {}
+        res = self.desktop_harvest.grade_specific_reply(
+            kind=str(p.get('kind') or ''),
+            text=str(p.get('text') or ''),
+            claimed_model=str(p.get('model') or ''),
+        )
+        overview = self.build_fingerprint_payload()
+        self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
+        return {**res, 'overview': overview}
 
     def run_active_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行演示探针；请显式使用 --live 或 --demo')
         with self._lock:
-            if self._probe_inflight or self._ident_inflight:
+            if self._probe_inflight or self._ident_inflight or self._specific_inflight:
                 raise ValueError('当前已有探针正在执行，请稍候')
             self._probe_inflight = True
             self._probe_cancel.clear()
@@ -911,7 +1140,7 @@ class BenchBackendState:
         if self.installed and not self.use_live_host:
             raise ValueError('安装版离线模式不执行演示盲测；请显式使用 --live 或 --demo')
         with self._lock:
-            if self._ident_inflight or self._probe_inflight:
+            if self._ident_inflight or self._probe_inflight or self._specific_inflight:
                 raise ValueError('当前已有模型盲测识别正在执行，请稍候')
             self._ident_inflight = True
             self._ident_cancel.clear()
@@ -1067,6 +1296,7 @@ class BenchBackendState:
             'instruments': instrument_design.bootstrap(),
             'cloudVariant': self.cloud_variant,
             'rainIntensity': self.rain_intensity,
+            'snowChristmas': self.snow_christmas,
             'logoAgents': [a for a in self._active_agent_keys() if self.get_agent_logo_png(a) is not None],
             'agentIcons': self.icons.entries,
             'monitor': self.build_monitor_payload(),
@@ -1121,7 +1351,13 @@ class BenchBackendState:
         threading.Thread(target=_work, daemon=True, name='webview-manual-refresh').start()
         return {'coalesced': False, 'gen': gen}
 
-    def trigger_models_refresh(self, *, agent: str | None = None, initial: bool = False) -> dict[str, Any]:
+    def trigger_models_refresh(
+        self,
+        *,
+        agent: str | None = None,
+        initial: bool = False,
+        refresh_discovery: bool = True,
+    ) -> dict[str, Any]:
         if self.installed and not self.use_live_host:
             # Offline installed mode never fabricates model snapshots.
             return {'coalesced': True, 'installed': True}
@@ -1141,7 +1377,7 @@ class BenchBackendState:
 
         def _work():
             failures = []
-            if self.use_live_host and not initial:
+            if self.use_live_host and not initial and refresh_discovery:
                 self.refresh_agent_icons()
             for idx, a in enumerate(targets, 1):
                 try:
@@ -1196,10 +1432,34 @@ class BenchBackendState:
         })
         return {'ok': True, 'running': now_run}
 
-    def refresh_agent_icons(self):
+    def refresh_agent_icons(self, *, use_cache: bool = True, agent_id: str | None = None, scan_result_out: list[Any] | None = None):
         with self._icon_lock:
             if self.use_live_host:
-                discovered = self.AR.refresh_registry(scan_host=True)
+                unified = None
+                refresh_overridden = getattr(self.AR.refresh_registry, '__module__', '') != getattr(self.AR, '__name__', '')
+                if hasattr(self.AR, 'refresh_registry_with_result') and not refresh_overridden:
+                    if use_cache and agent_id is None:
+                        discovered, unified = self.AR.refresh_registry_with_result(scan_host=True)
+                    else:
+                        try:
+                            discovered, unified = self.AR.refresh_registry_with_result(scan_host=True, use_cache=use_cache, agent_id=agent_id)
+                        except TypeError:
+                            discovered, unified = self.AR.refresh_registry_with_result(scan_host=True)
+                else:
+                    if use_cache and agent_id is None:
+                        discovered = self.AR.refresh_registry(scan_host=True)
+                    else:
+                        try:
+                            discovered = self.AR.refresh_registry(scan_host=True, use_cache=use_cache, agent_id=agent_id)
+                        except TypeError:
+                            discovered = self.AR.refresh_registry(scan_host=True)
+                    if refresh_overridden and isinstance(discovered, dict) and hasattr(self.AR, 'set_discovered_for_test'):
+                        self.AR.set_discovered_for_test(discovered)
+                if scan_result_out is not None:
+                    scan_result_out.append(unified)
+                if unified is not None and not getattr(unified, 'committed', True):
+                    # Uncommitted/superseded/failed scan must not overwrite live icons or business cards
+                    return self.icons.entries
                 if hasattr(self.live_service, 'sync_adapters'):
                     self.live_service.sync_adapters(self.LA.merged_adapters(discovered))
                 detected = agent_icons.detect(self.BC)
@@ -1208,6 +1468,80 @@ class BenchBackendState:
                 detected = agent_icons.synthetic(self.models)
                 self.icons = agent_icons.InstalledIcons(detected)
             return self.icons.entries
+
+    def build_discovery_payload(self, *, auto_scan: bool = False) -> dict[str, Any]:
+        if not self.use_live_host:
+            return {
+                'liveHost': False,
+                'scanning': False,
+                'resultGeneration': 0,
+                'configRevision': 0,
+                'cacheEpoch': 0,
+                'resultRevision': 0,
+                'snapshotStale': False,
+                'config': {'configRevision': 0, 'sources': {}, 'scanDirs': [], 'manualDesktopPaths': {}, 'manualCliPaths': {}, 'preferredInstances': {}},
+                'stats': {},
+                'pathDriftWarning': '',
+                'scanDirResults': [],
+                'agents': [],
+            }
+        from agent_discovery.models import ConfigReadError, DiscoveryConfig, load_scan_dir_stats_state, load_shared_state
+        svc = self.AR.get_discovery_service()
+        home = getattr(svc, 'home', None)
+        config_error = ''
+        config_error_message = ''
+        try:
+            cfg = svc.get_config(strict=True)
+        except ConfigReadError as exc:
+            cfg = DiscoveryConfig(sources={k: False for k in DiscoveryConfig().sources})
+            config_error = exc.error_code or 'CONFIG_READ_ERROR'
+            config_error_message = str(exc)
+        shared = load_shared_state(home)
+        stats_state = load_scan_dir_stats_state(home)
+        has_enabled_dirs = any(d.enabled for d in cfg.scan_dirs)
+        stats_available = not (has_enabled_dirs and stats_state.expected_rev > 0 and not stats_state.available)
+        stats_error = '' if stats_available else (stats_state.reason or 'STATS_UNAVAILABLE')
+        res = self.AR.get_unified_result(auto_scan=auto_scan)
+        agents = [inst.to_dict() for _, inst in sorted(res.installations.items())] if res else []
+        cur_rev = max(int(getattr(cfg, 'config_revision', 0)), int(shared.get('configRevision', 0)))
+        cur_epoch = int(shared.get('cacheEpoch', 0))
+        shared_res_rev = int(shared.get('resultRevision', 0))
+        res_rev = int(getattr(res, 'result_revision', 0)) if res else shared_res_rev
+        snapshot_stale = bool(
+            config_error
+            or (not stats_available)
+            or (
+                res is not None and (
+                    getattr(res, 'stale', False)
+                    or int(getattr(res, 'config_revision', cur_rev)) != cur_rev
+                    or int(getattr(res, 'cache_epoch', cur_epoch)) != cur_epoch
+                    or (shared_res_rev > 0 and int(getattr(res, 'result_revision', 0)) != shared_res_rev)
+                )
+            )
+        )
+        scan_dir_results = [] if config_error else [d.to_dict() for d in cfg.scan_dirs]
+        return {
+            'liveHost': True,
+            'scanning': bool(getattr(svc, '_scanning', False)),
+            'resultGeneration': int(getattr(res, 'generation', 0)) if res else 0,
+            'configRevision': cur_rev,
+            'cacheEpoch': cur_epoch,
+            'resultRevision': res_rev,
+            'statsResultRevision': int(stats_state.loaded_rev if stats_state.available else 0),
+            'statsAvailable': stats_available,
+            'statsError': stats_error,
+            'snapshotStale': snapshot_stale,
+            'configError': config_error,
+            'configErrorMessage': config_error_message,
+            'config': cfg.to_dict(),
+            'stats': dict(res.stats) if res else {},
+            'scannedAt': res.scanned_at if res else 0.0,
+            'durationMs': round(res.duration_ms, 2) if res else 0.0,
+            'cacheHits': res.cache_hits if res else 0,
+            'pathDriftWarning': res.path_drift_warning if res else '',
+            'scanDirResults': scan_dir_results,
+            'agents': agents,
+        }
 
     def get_agent_logo_png(self, agent: str, channel: str = 'auto') -> bytes | None:
         return self.icons.read(agent, channel)
@@ -1306,11 +1640,610 @@ def create_app(state: BenchBackendState) -> FastAPI:
     async def post_discovered_agents():
         if state.use_live_host:
             state.refresh_agent_icons()
-            state.trigger_models_refresh()
+            state.trigger_models_refresh(refresh_discovery=False)
         return JSONResponse({
             'agents': state.AR.export_summary() if state.use_live_host else [],
             'activeKeys': state._active_agent_keys(),
+            'models': state.build_models_payload(),
+            'cliOptions': state.build_fingerprint_payload().get('cliOptions') or [],
         })
+
+    @api.post('/api/agents/redetect')
+    async def post_redetect_agents():
+        if state.use_live_host:
+            state.refresh_agent_icons()
+            state.trigger_models_refresh(refresh_discovery=False)
+        return JSONResponse({
+            'ok': True,
+            'agents': state.AR.export_summary() if state.use_live_host else [],
+            'activeKeys': state._active_agent_keys(),
+            'models': state.build_models_payload(),
+            'cliOptions': state.build_fingerprint_payload().get('cliOptions') or [],
+        })
+
+    @api.get('/api/agents/cli-path')
+    async def get_cli_paths():
+        return JSONResponse({
+            'paths': state.AR.load_manual_cli_paths() if state.use_live_host else {},
+        })
+
+    @api.post('/api/agents/cli-path')
+    async def post_cli_path(request: Request, payload: dict[str, Any]):
+        if request.headers.get('x-bench-fingerprint') != '1':
+            raise HTTPException(status_code=403, detail='Missing X-Bench-Fingerprint header')
+        agent_key = str(payload.get('agent') or '').strip()
+        exe_path = str(payload.get('path') or '').strip()
+        confirm_raw = payload.get('confirm', False)
+        if not isinstance(confirm_raw, bool):
+            raise HTTPException(status_code=422, detail='confirm 必须是布尔值')
+        confirm = confirm_raw
+        conf_fp = str(payload.get('confirmationFingerprint') or payload.get('expectedFingerprint') or '').strip()
+        if not agent_key:
+            raise HTTPException(status_code=422, detail='agent 不能为空')
+        from agent_discovery.models import ConfigReadError, ConfigStatePersistError
+        legacy_warnings: list[str] = []
+        try:
+            saved = state.AR.save_manual_cli_path(
+                agent_key,
+                exe_path,
+                confirm=confirm,
+                confirmation_fingerprint=conf_fp,
+                warning_out=legacy_warnings,
+            )
+        except ConfigReadError as exc:
+            err_code = exc.error_code or 'CONFIG_READ_ERROR'
+            err_msg = (
+                str(exc)
+                if err_code == 'CONFIG_ROLLBACK_CONFLICT'
+                else f'主配置读取失败，已中止本次修改以保护现有配置：{exc}。请先修复或恢复 discovery_config.json 后重试。'
+            )
+            return JSONResponse({
+                'ok': False,
+                'configSaved': False,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'errorCode': err_code,
+                'errorMessage': err_msg,
+                'detail': str(exc),
+            }, status_code=409)
+        except ValueError as exc:
+            if hasattr(exc, 'to_payload'):
+                return JSONResponse(exc.to_payload(), status_code=422)
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except ConfigStatePersistError as exc:
+            models_payload, cli_options = _safe_models_and_cli()
+            return JSONResponse({
+                'ok': False,
+                'configSaved': True,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'errorCode': exc.error_code,
+                'errorMessage': f'配置已保存，但共享状态更新失败：{exc}',
+                'legacySyncWarning': str(getattr(exc.config, 'legacy_sync_warning', '') or ''),
+                'paths': state.AR.load_manual_cli_paths() if state.use_live_host else {},
+                'models': models_payload,
+                'cliOptions': cli_options,
+            })
+        except TimeoutError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'LOCK_TIMEOUT', 'errorMessage': f'等待配置锁超时：{exc}', 'detail': str(exc)}, status_code=500)
+        except OSError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'CONFIG_PERSIST_FAILED', 'errorMessage': f'保存配置失败：{exc}', 'detail': str(exc)}, status_code=500)
+        scan_completed = False
+        scan_succeeded = True
+        error_code = ''
+        error_message = ''
+        if state.use_live_host:
+            scan_completed, scan_succeeded, error_code, error_message = await _run_discovery_rescan(use_cache=True, agent_id=agent_key, config_saved=True)
+        models_payload, cli_options = _safe_models_and_cli()
+        return JSONResponse({
+            'ok': scan_succeeded,
+            'configSaved': True,
+            'scanStarted': bool(state.use_live_host),
+            'scanCompleted': scan_completed,
+            'scanSucceeded': scan_succeeded,
+            'errorCode': error_code,
+            'errorMessage': error_message,
+            'legacySyncWarning': legacy_warnings[0] if legacy_warnings else '',
+            'paths': saved,
+            'models': models_payload,
+            'cliOptions': cli_options,
+        })
+
+    async def _ensure_unified_result():
+        res = state.AR.get_unified_result(auto_scan=False)
+        if res is None:
+            res = await asyncio.to_thread(state.AR.get_unified_result, auto_scan=True)
+        return res
+
+    def _safe_models_and_cli() -> tuple[Any, list[Any]]:
+        if not hasattr(state, '_lock') or not hasattr(state, 'models'):
+            return [], []
+        return state.build_models_payload(), (state.build_fingerprint_payload().get('cliOptions') or [])
+
+    async def _run_discovery_rescan(*, use_cache: bool = True, agent_id: str | None = None, config_saved: bool = False) -> tuple[bool, bool, str, str]:
+        """Run rescan off the event loop; returns (scan_completed, scan_succeeded, error_code, error_message).
+
+        Strictly evaluates THIS request's own scan return object rather than shared svc._last_scan_result.
+        """
+        scan_result_out: list[Any] = []
+        try:
+            if hasattr(state, '_lock') and hasattr(state, 'BC'):
+                await asyncio.to_thread(state.refresh_agent_icons, use_cache=use_cache, agent_id=agent_id, scan_result_out=scan_result_out)
+            elif hasattr(state.AR, 'refresh_registry_with_result'):
+                _, unified = await asyncio.to_thread(state.AR.refresh_registry_with_result, scan_host=True, use_cache=use_cache, agent_id=agent_id)
+                scan_result_out.append(unified)
+            else:
+                await asyncio.to_thread(state.AR.refresh_registry, scan_host=True, use_cache=use_cache, agent_id=agent_id)
+            own_res = scan_result_out[0] if scan_result_out else None
+            if own_res is not None and not getattr(own_res, 'committed', True):
+                err_code = str(getattr(own_res, 'error_code', '') or 'SCAN_SUPERSEDED')
+                prefix = '设置已保存，但' if config_saved else ''
+                if err_code == 'CONFIG_ROLLBACK_CONFLICT':
+                    return True, False, 'CONFIG_ROLLBACK_CONFLICT', f'{prefix}主配置版本落后于持久提交记录，已中止扫描，请恢复最新有效的 discovery_config.json 副本后重试'
+                if err_code == 'CONFIG_READ_ERROR':
+                    return True, False, 'CONFIG_READ_ERROR', f'{prefix}主配置不可读或已损坏，已中止发现扫描，请修复 discovery_config.json 后重试'
+                if err_code == 'SCAN_SUPERSEDED':
+                    return True, False, 'SCAN_SUPERSEDED', f'{prefix}扫描期间配置、缓存或共享版本已变更，过期扫描结果未提交，请重新扫描'
+                return True, False, err_code, f'{prefix}发现状态持久化失败（{err_code}），未发布新版本，请检查目录权限或锁状态后重试'
+            if hasattr(state, '_lock') and hasattr(state, 'BC') and hasattr(state, 'trigger_models_refresh'):
+                target = agent_id if (agent_id and hasattr(state, '_active_agent_keys') and agent_id in state._active_agent_keys()) else None
+                state.trigger_models_refresh(agent=target, refresh_discovery=False)
+            return True, True, '', ''
+        except TimeoutError as exc:
+            prefix = '设置已保存，但' if config_saved else ''
+            return True, False, 'LOCK_TIMEOUT', f'{prefix}等待配置锁超时：{exc}'
+        except Exception as exc:
+            prefix = '设置已保存，但' if config_saved else ''
+            return True, False, 'RESCAN_FAILED', f'{prefix}重新扫描失败：{exc}'
+
+    @api.get('/api/discovery/state')
+    async def get_discovery_state():
+        if state.use_live_host:
+            await _ensure_unified_result()
+        return JSONResponse(state.build_discovery_payload(auto_scan=False))
+
+    @api.post('/api/discovery/config')
+    async def post_discovery_config(payload: dict[str, Any]):
+        if not state.use_live_host:
+            return JSONResponse({'ok': True, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': True, 'resultGeneration': 0, 'errorCode': '', 'errorMessage': '', 'discovery': state.build_discovery_payload(auto_scan=False)})
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail='请求体必须是 JSON 对象')
+        if 'rescan' in payload and not isinstance(payload['rescan'], bool):
+            raise HTTPException(status_code=422, detail='rescan 必须是布尔值')
+        rescan = payload.get('rescan', True)
+        if 'sources' in payload:
+            if not isinstance(payload['sources'], dict):
+                raise HTTPException(status_code=422, detail='sources 必须是对象')
+            sources = payload['sources']
+        else:
+            sources = None
+        if 'scanDirs' in payload:
+            if not isinstance(payload['scanDirs'], list):
+                raise HTTPException(status_code=422, detail='scanDirs 必须是列表')
+            scan_dirs = payload['scanDirs']
+        else:
+            scan_dirs = None
+        if 'excludedDirNames' in payload:
+            if not isinstance(payload['excludedDirNames'], list):
+                raise HTTPException(status_code=422, detail='excludedDirNames 必须是列表')
+            excluded = payload['excludedDirNames']
+        else:
+            excluded = None
+        from agent_discovery.models import ConfigReadError, ConfigStatePersistError
+        svc = state.AR.get_discovery_service()
+        try:
+            saved_cfg = svc.update_config(sources=sources, scan_dirs=scan_dirs, excluded_dir_names=excluded)
+        except ConfigReadError as exc:
+            err_code = exc.error_code or 'CONFIG_READ_ERROR'
+            err_msg = (
+                str(exc)
+                if err_code == 'CONFIG_ROLLBACK_CONFLICT'
+                else f'主配置读取失败，已中止本次修改以保护现有配置：{exc}。请先修复或恢复 discovery_config.json 后重试。'
+            )
+            return JSONResponse({
+                'ok': False,
+                'configSaved': False,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'errorCode': err_code,
+                'errorMessage': err_msg,
+                'detail': str(exc),
+            }, status_code=409)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except ConfigStatePersistError as exc:
+            disc = state.build_discovery_payload(auto_scan=False)
+            models_payload, cli_options = _safe_models_and_cli()
+            return JSONResponse({
+                'ok': False,
+                'configSaved': True,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'resultGeneration': disc.get('resultGeneration', 0),
+                'configRevision': disc.get('configRevision', 0),
+                'errorCode': exc.error_code,
+                'errorMessage': f'配置已保存，但共享状态更新失败：{exc}',
+                'legacySyncWarning': str(getattr(exc.config, 'legacy_sync_warning', '') or ''),
+                'discovery': disc,
+                'models': models_payload,
+                'cliOptions': cli_options,
+            })
+        except TimeoutError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'LOCK_TIMEOUT', 'errorMessage': f'等待配置锁超时：{exc}', 'detail': str(exc)}, status_code=500)
+        except OSError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'CONFIG_PERSIST_FAILED', 'errorMessage': f'保存配置失败：{exc}', 'detail': str(exc)}, status_code=500)
+        scan_started = rescan
+        scan_completed = False
+        scan_succeeded = True
+        error_code = ''
+        error_message = ''
+        if rescan:
+            scan_completed, scan_succeeded, error_code, error_message = await _run_discovery_rescan(use_cache=True, config_saved=True)
+        else:
+            await _ensure_unified_result()
+        disc = state.build_discovery_payload(auto_scan=False)
+        models_payload, cli_options = _safe_models_and_cli()
+        return JSONResponse({
+            'ok': scan_succeeded,
+            'configSaved': True,
+            'scanStarted': scan_started,
+            'scanCompleted': scan_completed,
+            'scanSucceeded': scan_succeeded,
+            'resultGeneration': disc.get('resultGeneration', 0),
+            'errorCode': error_code,
+            'errorMessage': error_message,
+            'legacySyncWarning': str(getattr(saved_cfg, 'legacy_sync_warning', '') or ''),
+            'discovery': disc,
+            'models': models_payload,
+            'cliOptions': cli_options,
+        })
+
+    @api.post('/api/discovery/scan-dirs')
+    async def post_discovery_scan_dirs(payload: dict[str, Any]):
+        if not state.use_live_host:
+            return JSONResponse({'ok': True, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': True, 'resultGeneration': 0, 'errorCode': '', 'errorMessage': '', 'discovery': state.build_discovery_payload(auto_scan=False)})
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail='请求体必须是 JSON 对象')
+        svc = state.AR.get_discovery_service()
+        action = str(payload.get('action') or 'add').strip().lower()
+        if action not in ('add', 'remove'):
+            raise HTTPException(status_code=422, detail='action 必须为 add 或 remove')
+        path = str(payload.get('path') or '').strip()
+        if not path:
+            raise HTTPException(status_code=422, detail='扫描目录路径不能为空')
+        if 'rescan' in payload and not isinstance(payload['rescan'], bool):
+            raise HTTPException(status_code=422, detail='rescan 必须是布尔值')
+        rescan = payload.get('rescan', True)
+        if action == 'add':
+            if 'enabled' in payload and not isinstance(payload['enabled'], bool):
+                raise HTTPException(status_code=422, detail='enabled 必须是布尔值')
+            enabled_arg = payload.get('enabled', True)
+            has_depth = ('maxDepth' in payload) or ('max_depth' in payload)
+            if has_depth:
+                depth_raw = payload['maxDepth'] if 'maxDepth' in payload else payload['max_depth']
+                if isinstance(depth_raw, bool) or not isinstance(depth_raw, int) or not (1 <= depth_raw <= 8):
+                    raise HTTPException(status_code=422, detail='maxDepth 必须是 1 到 8 之间的整数')
+                max_depth_arg = depth_raw
+            else:
+                max_depth_arg = 3
+        else:
+            enabled_arg = True
+            max_depth_arg = 3
+        duplicate = False
+        from agent_discovery.models import ConfigReadError, ConfigStatePersistError
+        try:
+            if action == 'remove':
+                saved_cfg = svc.remove_scan_dir(path)
+            else:
+                before_norm = {os.path.normcase(os.path.normpath(d.path)) for d in svc.get_config(strict=True).scan_dirs}
+                duplicate = os.path.normcase(os.path.normpath(path)) in before_norm
+                saved_cfg = svc.add_scan_dir(path, max_depth=max_depth_arg, enabled=enabled_arg)
+        except ConfigReadError as exc:
+            err_code = exc.error_code or 'CONFIG_READ_ERROR'
+            err_msg = (
+                str(exc)
+                if err_code == 'CONFIG_ROLLBACK_CONFLICT'
+                else f'主配置读取失败，已中止本次修改以保护现有配置：{exc}。请先修复或恢复 discovery_config.json 后重试。'
+            )
+            return JSONResponse({
+                'ok': False,
+                'configSaved': False,
+                'duplicate': duplicate,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'errorCode': err_code,
+                'errorMessage': err_msg,
+                'detail': str(exc),
+            }, status_code=409)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except ConfigStatePersistError as exc:
+            disc = state.build_discovery_payload(auto_scan=False)
+            models_payload, cli_options = _safe_models_and_cli()
+            return JSONResponse({
+                'ok': False,
+                'configSaved': True,
+                'duplicate': duplicate,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'resultGeneration': disc.get('resultGeneration', 0),
+                'configRevision': disc.get('configRevision', 0),
+                'errorCode': exc.error_code,
+                'errorMessage': f'配置已保存，但共享状态更新失败：{exc}',
+                'legacySyncWarning': str(getattr(exc.config, 'legacy_sync_warning', '') or ''),
+                'discovery': disc,
+                'models': models_payload,
+                'cliOptions': cli_options,
+            })
+        except TimeoutError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'LOCK_TIMEOUT', 'errorMessage': f'等待配置锁超时：{exc}', 'detail': str(exc)}, status_code=500)
+        except OSError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'CONFIG_PERSIST_FAILED', 'errorMessage': f'保存配置失败：{exc}', 'detail': str(exc)}, status_code=500)
+        scan_started = rescan
+        scan_completed = False
+        scan_succeeded = True
+        error_code = ''
+        error_message = ''
+        if rescan:
+            scan_completed, scan_succeeded, error_code, error_message = await _run_discovery_rescan(use_cache=True, config_saved=True)
+        else:
+            await _ensure_unified_result()
+        disc = state.build_discovery_payload(auto_scan=False)
+        models_payload, cli_options = _safe_models_and_cli()
+        return JSONResponse({
+            'ok': scan_succeeded,
+            'configSaved': True,
+            'duplicate': duplicate,
+            'scanStarted': scan_started,
+            'scanCompleted': scan_completed,
+            'scanSucceeded': scan_succeeded,
+            'resultGeneration': disc.get('resultGeneration', 0),
+            'errorCode': error_code,
+            'errorMessage': error_message,
+            'legacySyncWarning': str(getattr(saved_cfg, 'legacy_sync_warning', '') or ''),
+            'discovery': disc,
+            'models': models_payload,
+            'cliOptions': cli_options,
+        })
+
+    @api.post('/api/discovery/manual-path')
+    async def post_discovery_manual_path(payload: dict[str, Any]):
+        if not state.use_live_host:
+            return JSONResponse({'ok': True, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': True, 'resultGeneration': 0, 'configRevision': 0, 'errorCode': '', 'errorMessage': '', 'discovery': state.build_discovery_payload(auto_scan=False)})
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=422, detail='请求体必须是 JSON 对象')
+        agent_id = str(payload.get('agentId') or payload.get('agent') or '').strip().lower()
+        channel = str(payload.get('channel') or '').strip().lower()
+        exe_path = str(payload.get('path') or '').strip()
+        confirm_raw = payload.get('confirm', False)
+        if not isinstance(confirm_raw, bool):
+            raise HTTPException(status_code=422, detail='confirm 必须是布尔值')
+        confirm = confirm_raw
+        conf_fp = str(payload.get('confirmationFingerprint') or payload.get('expectedFingerprint') or '').strip()
+        if not agent_id or channel not in ('desktop', 'cli'):
+            raise HTTPException(status_code=422, detail='agentId 与 channel (desktop/cli) 必填')
+        from agent_discovery.models import ConfigReadError, ConfigStatePersistError
+        svc = state.AR.get_discovery_service()
+        try:
+            saved_cfg = svc.set_manual_path(agent_id, channel, exe_path, confirm=confirm, confirmation_fingerprint=conf_fp)
+        except ConfigReadError as exc:
+            err_code = exc.error_code or 'CONFIG_READ_ERROR'
+            err_msg = (
+                str(exc)
+                if err_code == 'CONFIG_ROLLBACK_CONFLICT'
+                else f'主配置读取失败，已中止本次修改以保护现有配置：{exc}。请先修复或恢复 discovery_config.json 后重试。'
+            )
+            return JSONResponse({
+                'ok': False,
+                'configSaved': False,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'errorCode': err_code,
+                'errorMessage': err_msg,
+                'detail': str(exc),
+            }, status_code=409)
+        except ValueError as exc:
+            if hasattr(exc, 'to_payload'):
+                return JSONResponse(exc.to_payload(), status_code=422)
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except ConfigStatePersistError as exc:
+            disc = state.build_discovery_payload(auto_scan=False)
+            models_payload, cli_options = _safe_models_and_cli()
+            return JSONResponse({
+                'ok': False,
+                'configSaved': True,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'resultGeneration': disc.get('resultGeneration', 0),
+                'configRevision': disc.get('configRevision', 0),
+                'errorCode': exc.error_code,
+                'errorMessage': f'配置已保存，但共享状态更新失败：{exc}',
+                'legacySyncWarning': str(getattr(exc.config, 'legacy_sync_warning', '') or ''),
+                'discovery': disc,
+                'models': models_payload,
+                'cliOptions': cli_options,
+            })
+        except TimeoutError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'LOCK_TIMEOUT', 'errorMessage': f'等待配置锁超时：{exc}', 'detail': str(exc)}, status_code=500)
+        except OSError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'CONFIG_PERSIST_FAILED', 'errorMessage': f'保存配置失败：{exc}', 'detail': str(exc)}, status_code=500)
+        scan_completed, scan_succeeded, error_code, error_message = await _run_discovery_rescan(use_cache=True, agent_id=agent_id, config_saved=True)
+        disc = state.build_discovery_payload(auto_scan=False)
+        models_payload, cli_options = _safe_models_and_cli()
+        return JSONResponse({
+            'ok': scan_succeeded,
+            'configSaved': True,
+            'scanStarted': True,
+            'scanCompleted': scan_completed,
+            'scanSucceeded': scan_succeeded,
+            'resultGeneration': disc.get('resultGeneration', 0),
+            'configRevision': disc.get('configRevision', 0),
+            'errorCode': error_code,
+            'errorMessage': error_message,
+            'legacySyncWarning': str(getattr(saved_cfg, 'legacy_sync_warning', '') or ''),
+            'discovery': disc,
+            'models': models_payload,
+            'cliOptions': cli_options,
+        })
+
+    @api.post('/api/discovery/preferred-instance')
+    async def post_discovery_preferred_instance(payload: dict[str, Any]):
+        if not state.use_live_host:
+            return JSONResponse({'ok': True, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': True, 'resultGeneration': 0, 'errorCode': '', 'errorMessage': '', 'discovery': state.build_discovery_payload(auto_scan=False)})
+        agent_id = str(payload.get('agentId') or payload.get('agent') or '').strip().lower()
+        channel = str(payload.get('channel') or '').strip().lower()
+        exe_path = str(payload.get('path') or '').strip()
+        if not agent_id or channel not in ('desktop', 'cli'):
+            raise HTTPException(status_code=422, detail='agentId 与 channel (desktop/cli) 必填')
+        from agent_discovery.models import ConfigReadError, ConfigStatePersistError
+        svc = state.AR.get_discovery_service()
+        try:
+            saved_cfg = svc.set_preferred_instance(agent_id, channel, exe_path)
+        except ConfigReadError as exc:
+            err_code = exc.error_code or 'CONFIG_READ_ERROR'
+            err_msg = (
+                str(exc)
+                if err_code == 'CONFIG_ROLLBACK_CONFLICT'
+                else f'主配置读取失败，已中止本次修改以保护现有配置：{exc}。请先修复或恢复 discovery_config.json 后重试。'
+            )
+            return JSONResponse({
+                'ok': False,
+                'configSaved': False,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'errorCode': err_code,
+                'errorMessage': err_msg,
+                'detail': str(exc),
+            }, status_code=409)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except ConfigStatePersistError as exc:
+            disc = state.build_discovery_payload(auto_scan=False)
+            models_payload, cli_options = _safe_models_and_cli()
+            return JSONResponse({
+                'ok': False,
+                'configSaved': True,
+                'scanStarted': False,
+                'scanCompleted': False,
+                'scanSucceeded': False,
+                'resultGeneration': disc.get('resultGeneration', 0),
+                'configRevision': disc.get('configRevision', 0),
+                'errorCode': exc.error_code,
+                'errorMessage': f'配置已保存，但共享状态更新失败：{exc}',
+                'legacySyncWarning': str(getattr(exc.config, 'legacy_sync_warning', '') or ''),
+                'discovery': disc,
+                'models': models_payload,
+                'cliOptions': cli_options,
+            })
+        except TimeoutError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'LOCK_TIMEOUT', 'errorMessage': f'等待配置锁超时：{exc}', 'detail': str(exc)}, status_code=500)
+        except OSError as exc:
+            return JSONResponse({'ok': False, 'configSaved': False, 'scanStarted': False, 'scanCompleted': False, 'scanSucceeded': False, 'errorCode': 'CONFIG_PERSIST_FAILED', 'errorMessage': f'保存配置失败：{exc}', 'detail': str(exc)}, status_code=500)
+        scan_completed, scan_succeeded, error_code, error_message = await _run_discovery_rescan(use_cache=True, agent_id=agent_id, config_saved=True)
+        disc = state.build_discovery_payload(auto_scan=False)
+        models_payload, cli_options = _safe_models_and_cli()
+        return JSONResponse({
+            'ok': scan_succeeded,
+            'configSaved': True,
+            'scanStarted': True,
+            'scanCompleted': scan_completed,
+            'scanSucceeded': scan_succeeded,
+            'resultGeneration': disc.get('resultGeneration', 0),
+            'errorCode': error_code,
+            'errorMessage': error_message,
+            'legacySyncWarning': str(getattr(saved_cfg, 'legacy_sync_warning', '') or ''),
+            'discovery': disc,
+            'models': models_payload,
+            'cliOptions': cli_options,
+        })
+
+    @api.post('/api/discovery/scan')
+    async def post_discovery_scan(payload: dict[str, Any] | None = None):
+        body = payload or {}
+        mode = str(body.get('mode') or 'quick').strip().lower()
+        if mode not in ('quick', 'full'):
+            raise HTTPException(status_code=422, detail='mode 必须为 quick 或 full')
+        agent_id = str(body.get('agentId') or body.get('agent') or '').strip().lower() or None
+        use_cache = mode != 'full'
+        scan_completed = False
+        scan_succeeded = True
+        error_code = ''
+        error_message = ''
+        if state.use_live_host:
+            scan_completed, scan_succeeded, error_code, error_message = await _run_discovery_rescan(use_cache=use_cache, agent_id=agent_id)
+        disc = state.build_discovery_payload(auto_scan=False)
+        models_payload, cli_options = _safe_models_and_cli()
+        return JSONResponse({
+            'ok': scan_succeeded,
+            'mode': mode,
+            'configSaved': False,
+            'scanStarted': bool(state.use_live_host),
+            'scanCompleted': scan_completed,
+            'scanSucceeded': scan_succeeded,
+            'resultGeneration': disc.get('resultGeneration', 0),
+            'errorCode': error_code,
+            'errorMessage': error_message,
+            'discovery': disc,
+            'models': models_payload,
+            'cliOptions': cli_options,
+        })
+
+    @api.post('/api/discovery/cancel')
+    async def post_discovery_cancel():
+        if state.use_live_host:
+            state.AR.get_discovery_service().cancel_scan()
+        return JSONResponse({'ok': True})
+
+    @api.post('/api/discovery/cache/clear')
+    async def post_discovery_cache_clear():
+        cleared = False
+        if state.use_live_host:
+            if hasattr(state.AR, 'clear_unified_cache'):
+                cleared = state.AR.clear_unified_cache()
+            else:
+                cleared = state.AR.get_discovery_service().clear_cache()
+        return JSONResponse({'ok': True, 'cleared': cleared})
+
+    @api.get('/api/discovery/diagnostics')
+    async def get_discovery_diagnostics(raw: int = 0):
+        from agent_discovery.diagnostics import build_diagnostics_report
+        if not state.use_live_host:
+            return JSONResponse({'ok': True, 'liveHost': False, 'report': {}})
+        svc = state.AR.get_discovery_service()
+        res = await _ensure_unified_result()
+        report = build_diagnostics_report(res, svc.get_config(), include_raw_paths=bool(raw), home=svc.home)
+        return JSONResponse({'ok': True, 'report': report})
+
+    @api.post('/api/discovery/open-folder')
+    async def post_discovery_open_folder(payload: dict[str, Any]):
+        raw_path = str(payload.get('path') or '').strip()
+        if not raw_path:
+            raise HTTPException(status_code=422, detail='路径不能为空')
+        target = Path(os.path.expandvars(raw_path)).expanduser()
+        if target.is_file():
+            folder = target.parent
+        elif target.is_dir():
+            folder = target
+        else:
+            raise HTTPException(status_code=404, detail='目标路径不存在')
+        if os.name == 'nt':
+            try:
+                if target.is_file():
+                    subprocess.Popen(['explorer.exe', f'/select,{target}'], creationflags=0x08000000)
+                else:
+                    os.startfile(str(folder))
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f'无法打开目录：{exc}') from None
+        return JSONResponse({'ok': True, 'opened': str(folder)})
 
     @api.post('/api/theme')
     async def post_theme(payload: dict[str, Any]):
@@ -1324,6 +2257,14 @@ def create_app(state: BenchBackendState) -> FastAPI:
                 state.rain_intensity = level
                 state.remember_theme()
             return JSONResponse({'rainIntensity': level, 'autoWeather': state.auto_weather})
+        if 'snowChristmas' in payload:
+            enabled = payload['snowChristmas']
+            if not isinstance(enabled, bool) or len(payload) != 1:
+                raise HTTPException(status_code=422, detail='Invalid snow Christmas setting')
+            with state._lock:
+                state.snow_christmas = enabled
+                state.remember_theme()
+            return JSONResponse({'snowChristmas': enabled, 'autoWeather': state.auto_weather})
         # Choosing an arrangement is not a request to disable automatic weather.
         if 'cloudVariant' in payload:
             variant = payload['cloudVariant']
@@ -1661,6 +2602,98 @@ def create_app(state: BenchBackendState) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return JSONResponse(res, headers={'Cache-Control': 'no-store'})
 
+    @api.get('/api/fingerprint/profiles')
+    async def get_fingerprint_profiles(model: str = '', protocol: str = 'openai', mode: str = 'http'):
+        data = state.MP.list_profiles()
+        if model.strip():
+            data['recommendation'] = state.MP.recommend_suite(
+                model.strip(),
+                protocol=protocol or 'openai',
+                mode=mode or 'http',
+            )
+        return JSONResponse(data, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/profiles/override')
+    async def post_fingerprint_profile_override(request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        p = payload or {}
+        pid = str(p.get('profileId') or '').strip()
+        try:
+            saved = state.MP.save_user_override(
+                pid,
+                p,
+                overrides_path=state.store.data / 'model-profile-overrides.json',
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        overview = state.build_fingerprint_payload()
+        return JSONResponse({'override': saved, 'overview': overview}, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/specific')
+    async def post_fingerprint_specific(request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        try:
+            resolved = provider_presets.resolve(payload, live=state.use_live_host and not state.is_capture)
+            res = await asyncio.to_thread(state.run_specific_verification, resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/specific/snapshot')
+    async def post_fingerprint_specific_snapshot(request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        p = payload or {}
+        run_id = str(p.get('runId') or '').strip()
+        if not run_id:
+            raise HTTPException(status_code=422, detail='runId required')
+        try:
+            res = state.save_specific_snapshot(
+                run_id,
+                group_id=str(p.get('groupId') or '').strip(),
+                group_model_id=str(p.get('groupModelId') or '').strip(),
+                channel=str(p.get('channel') or p.get('provider') or '').strip(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/specific/pack')
+    async def post_fingerprint_specific_pack(request: Request, payload: dict[str, Any] | None = None):
+        guard_fingerprint(request)
+        try:
+            res = await asyncio.to_thread(state.export_desktop_specific_pack, payload or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/specific/pack/grade')
+    async def post_fingerprint_specific_pack_grade(request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        try:
+            res = state.grade_desktop_specific_reply(payload or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/specific/pack/destroy')
+    async def post_fingerprint_specific_pack_destroy(request: Request):
+        guard_fingerprint(request)
+        res = await asyncio.to_thread(state.destroy_desktop_specific_pack)
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/specific/pack/open')
+    async def post_fingerprint_specific_pack_open(request: Request):
+        guard_fingerprint(request)
+        try:
+            res = state.open_desktop_specific_pack()
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f'无法打开目录：{exc}') from None
+        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+
     @api.get('/api/installer')
     async def get_installer():
         return JSONResponse(installer_support.installer_info(state.install_root))
@@ -1683,17 +2716,58 @@ def create_app(state: BenchBackendState) -> FastAPI:
             return JSONResponse({'ok': False, 'error': str(exc)}, status_code=500)
         return JSONResponse(result)
 
+    @api.get('/api/installer/uninstall-info')
+    async def get_installer_uninstall_info():
+        result = await asyncio.to_thread(
+            installer_support.uninstall_info, state.install_root, state.store.data)
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/installer/uninstall')
+    async def post_installer_uninstall(payload: dict[str, Any] | None = None):
+        remove_data = bool((payload or {}).get('removeData')) if isinstance(payload, dict) else False
+        try:
+            result = await asyncio.to_thread(
+                installer_support.trigger_uninstall,
+                state.install_root,
+                state.store.data,
+                remove_data,
+            )
+        except ValueError as exc:
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=400)
+        except RuntimeError as exc:
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=501)
+        except OSError as exc:
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=500)
+        threading.Timer(0.45, os._exit, args=(0,)).start()
+        return JSONResponse(result)
+
+    @api.get('/api/update/check')
+    async def get_update_check(force: bool = False):
+        result = await asyncio.to_thread(installer_support.check_for_updates, force=force)
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
     @api.post('/api/action/open-installer-release')
-    async def post_open_installer_release():
-        url = installer_support.release_page_url()
+    async def post_open_installer_release(payload: dict[str, Any] | None = None):
+        requested_url = (payload or {}).get('url') if isinstance(payload, dict) else None
+        if requested_url is not None:
+            if not installer_support.is_allowed_release_url(str(requested_url)):
+                return JSONResponse({
+                    'ok': False,
+                    'error': '仅允许打开当前项目 GitHub Releases 下载地址。',
+                }, status_code=400)
+            url = str(requested_url).strip()
+        else:
+            url = installer_support.release_page_url()
         try:
             await asyncio.to_thread(installer_support.open_release_page, url)
+        except ValueError as exc:
+            return JSONResponse({'ok': False, 'error': str(exc)}, status_code=400)
         except Exception as exc:
             return JSONResponse({
                 'ok': False,
                 'error': f'无法自动打开浏览器：{exc}',
                 'url': url,
-                'downloadUrl': '/api/installer/download',
+                'downloadUrl': url if requested_url else '/api/installer/download',
             }, status_code=502)
         return JSONResponse({'ok': True, 'url': url})
 

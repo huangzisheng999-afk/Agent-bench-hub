@@ -26,6 +26,7 @@ from typing import Any
 
 import dubias_detector as DD
 import model_identifier as MI
+import specific_probes as SP
 
 DESKTOP_CLIENTS: tuple[dict[str, str], ...] = (
     {'key': 'antigravity', 'label': 'Antigravity (Desktop)', 'supportsLogHarvest': '1'},
@@ -379,11 +380,19 @@ def harvest_from_local_journals(
 class DesktopHarvestManager:
     """Manages active desktop sampling sessions (log auto-harvest + paste accumulation)."""
 
-    def __init__(self, identifier: MI.ModelIdentifier):
+    def __init__(self, identifier: MI.ModelIdentifier, *, on_pack_change=None):
         self.identifier = identifier
+        self._on_pack_change = on_pack_change
         self._lock = threading.RLock()
         self._session: dict[str, Any] = self._new_session('antigravity', 'quick', '')
         self._seen_hashes: set[str] = set()
+        self._specific_pack: dict[str, Any] | None = None
+        self._specific_grades: dict[str, dict[str, Any]] = {}
+        self._specific_destroyed: bool = False
+        self._specific_destroyed_reason: str = ''
+        self._specific_destroyed_at: str = ''
+        self._pack_watch_stop = threading.Event()
+        self._pack_watch_thread: threading.Thread | None = None
 
     def _new_session(self, client: str, profile: str, claimed_model: str) -> dict[str, Any]:
         pack = build_desktop_prompt_pack(profile=profile)
@@ -402,9 +411,72 @@ class DesktopHarvestManager:
             'createdAt': time.strftime('%H:%M:%S'),
         }
 
+    def _sync_pack_presence_locked(self) -> bool:
+        """Detect if user directly deleted the Desktop Black Hole folder; wipe session if gone."""
+        if not self._specific_pack or self._specific_destroyed:
+            return False
+        pack_dir = self._specific_pack.get('packDir')
+        if pack_dir and not Path(str(pack_dir)).exists():
+            self._specific_destroyed = True
+            self._specific_destroyed_reason = 'deleted_from_desktop'
+            self._specific_destroyed_at = time.strftime('%H:%M:%S')
+            self._specific_pack['answerKey'] = {}
+            self._pack_watch_stop.set()
+            return True
+        return False
+
+    def _start_pack_watcher_locked(self) -> None:
+        self._pack_watch_stop.set()
+        self._pack_watch_stop = threading.Event()
+        stop_ev = self._pack_watch_stop
+
+        def _watch():
+            while not stop_ev.wait(1.2):
+                changed = False
+                with self._lock:
+                    if not self._specific_pack or self._specific_destroyed:
+                        return
+                    changed = self._sync_pack_presence_locked()
+                if changed:
+                    if callable(self._on_pack_change):
+                        try:
+                            self._on_pack_change('deleted_from_desktop')
+                        except Exception:
+                            pass
+                    return
+
+        th = threading.Thread(target=_watch, daemon=True, name='desktop-pack-blackhole-watch')
+        self._pack_watch_thread = th
+        th.start()
+
+    def _public_specific_pack_locked(self) -> dict[str, Any] | None:
+        if not self._specific_pack:
+            return None
+        files = list(self._specific_pack.get('files') or [])
+        req_ids = [f['id'] for f in files if f.get('id')]
+        graded_req = sum(1 for fid in req_ids if fid in self._specific_grades)
+        pack_pub = {
+            k: self._specific_pack[k]
+            for k in (
+                'sessionCode', 'seed', 'claimedModel', 'profileId', 'profileName',
+                'packDir', 'folderName', 'onDesktop', 'promptSheetPath',
+                'files', 'prompts', 'batchPrompt', 'canaryPrompts',
+            )
+            if k in self._specific_pack
+        }
+        pack_pub['grades'] = dict(self._specific_grades)
+        pack_pub['requiredCount'] = len(req_ids)
+        pack_pub['gradedCount'] = graded_req
+        pack_pub['destroyed'] = bool(self._specific_destroyed)
+        pack_pub['destroyedReason'] = self._specific_destroyed_reason
+        pack_pub['destroyedAt'] = self._specific_destroyed_at
+        return pack_pub
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            self._sync_pack_presence_locked()
             s = self._session
+            pack_pub = self._public_specific_pack_locked()
             return {
                 'clients': desktop_clients(),
                 'sessionCode': s['sessionCode'],
@@ -418,6 +490,7 @@ class DesktopHarvestManager:
                 'totalSamples': s['totalSamples'],
                 'sources': list(s['sources'][-6:]),
                 'lastResult': s['lastResult'],
+                'specificPack': pack_pub,
                 'createdAt': s['createdAt'],
             }
 
@@ -476,7 +549,7 @@ class DesktopHarvestManager:
                     source_mode='desktop',
                     target=f'desktop:{self._session["client"]}',
                     simulated=False,
-                    note=f'桌面端 Dubias 2026-12 数值序列回采（已收集 {len(d_list)}/3 条回答，覆盖 ds1214 / 6.3-astra 等 83 最新旗舰）。',
+                    note=f'桌面端 Dubias 2026-12 数值序列回采（已收集 {len(d_list)}/3 条回答，覆盖 ds1214 / 6.3-astra 等 {len(self.identifier.dubias.model_ids)} 最新旗舰）。',
                     record=True,
                 )
                 self._session['lastResult'] = run
@@ -623,6 +696,138 @@ class DesktopHarvestManager:
                 self._session['claimedModel'] = claimed_model.strip()
             run = self._score_locked(simulated=False)
             return {'run': run, 'desktop': self.snapshot()}
+
+    def create_specific_pack(
+        self,
+        *,
+        claimed_model: str = '',
+        output_dir: Path | None = None,
+        include_modalities: tuple[str, ...] = ('image', 'audio', 'video_av_sync', 'pdf'),
+    ) -> dict[str, Any]:
+        with self._lock:
+            # Cleanly destroy any previously active Desktop Black Hole pack before creating a new one
+            if self._specific_pack and not self._specific_destroyed:
+                SP.destroy_desktop_specific_pack(
+                    self._specific_pack.get('packDir') or '',
+                    expected_code=str(self._specific_pack.get('sessionCode') or ''),
+                )
+            code = uuid.uuid4().hex[:6]
+            target_dir = (output_dir / f'{SP.PACK_FOLDER_PREFIX}{code}') if output_dir else None
+            pack = SP.build_desktop_specific_pack(
+                claimed_model=claimed_model or self._session.get('claimedModel') or '',
+                output_dir=target_dir,
+                session_code=code,
+                include_modalities=include_modalities,
+            )
+            self._specific_pack = pack
+            self._specific_grades = {}
+            self._specific_destroyed = False
+            self._specific_destroyed_reason = ''
+            self._specific_destroyed_at = ''
+            self._start_pack_watcher_locked()
+            return self._public_specific_pack_locked() or {}
+
+    def destroy_specific_pack(self, *, reason: str = 'manual_destroy') -> dict[str, Any]:
+        with self._lock:
+            self._pack_watch_stop.set()
+            if not self._specific_pack:
+                return {'destroyed': False, 'desktop': self.snapshot()}
+            if not self._specific_destroyed:
+                SP.destroy_desktop_specific_pack(
+                    self._specific_pack.get('packDir') or '',
+                    expected_code=str(self._specific_pack.get('sessionCode') or ''),
+                )
+                self._specific_pack['answerKey'] = {}
+                self._specific_destroyed = True
+                self._specific_destroyed_reason = reason
+                self._specific_destroyed_at = time.strftime('%H:%M:%S')
+            return {'destroyed': True, 'reason': self._specific_destroyed_reason, 'desktop': self.snapshot()}
+
+    def stop(self) -> None:
+        """Stop folder watcher and cleanly self-destruct any leftover Desktop Black Hole pack on exit."""
+        with self._lock:
+            self._pack_watch_stop.set()
+            if self._specific_pack and not self._specific_destroyed:
+                try:
+                    SP.destroy_desktop_specific_pack(
+                        self._specific_pack.get('packDir') or '',
+                        expected_code=str(self._specific_pack.get('sessionCode') or ''),
+                    )
+                except Exception:
+                    pass
+                self._specific_pack['answerKey'] = {}
+                self._specific_destroyed = True
+                self._specific_destroyed_reason = 'app_shutdown'
+                self._specific_destroyed_at = time.strftime('%H:%M:%S')
+
+    def grade_specific_reply(
+        self,
+        *,
+        kind: str,
+        text: str,
+        claimed_model: str = '',
+    ) -> dict[str, Any]:
+        with self._lock:
+            if not self._specific_pack:
+                raise ValueError('请先生成微媒体测试包后再提交判卷')
+            self._sync_pack_presence_locked()
+            if self._specific_destroyed:
+                raise ValueError('当前黑洞测试包已销毁或已从桌面删除，请重新生成测试包')
+            ans_map = self._specific_pack.get('answerKey') or {}
+            canary_code = str((ans_map.get('c5_canary') or {}).get('canary') or '')
+            eff_model = claimed_model or self._specific_pack.get('claimedModel') or ''
+            submissions = SP.parse_desktop_specific_submission(
+                kind=kind,
+                reply_text=text,
+                available_kinds=set(ans_map.keys()),
+                canary_code=canary_code,
+                claimed_model=eff_model,
+            )
+            graded_items: list[dict[str, Any]] = []
+            for mk, norm_text, explicit_unsupported in submissions:
+                ans_key = ans_map.get(mk)
+                if ans_key is None:
+                    raise ValueError(f'测试包中不包含探针项：{mk}')
+                g = SP.grade_desktop_specific_reply(
+                    kind=mk,
+                    reply_text=norm_text,
+                    expected=ans_key,
+                    claimed_model=eff_model,
+                    explicit_unsupported=explicit_unsupported,
+                )
+                self._specific_grades[mk] = g
+                graded_items.append(g)
+
+            # Auto-destroy Desktop Black Hole pack once all generated media probes are graded
+            # AND at least one probe produced an effective model evaluation (not 100% client-unsupported).
+            req_ids = {f['id'] for f in (self._specific_pack.get('files') or []) if f.get('id')}
+            all_req_graded = bool(req_ids and req_ids <= set(self._specific_grades.keys()))
+            has_effective_model_grade = any(
+                (self._specific_grades.get(fid) or {}).get('status') != 'unsupported_by_client'
+                for fid in req_ids
+            )
+            all_client_unsupported = all_req_graded and not has_effective_model_grade
+            auto_destroyed = False
+            if all_req_graded and has_effective_model_grade:
+                self._pack_watch_stop.set()
+                SP.destroy_desktop_specific_pack(
+                    self._specific_pack.get('packDir') or '',
+                    expected_code=str(self._specific_pack.get('sessionCode') or ''),
+                )
+                self._specific_pack['answerKey'] = {}
+                self._specific_destroyed = True
+                self._specific_destroyed_reason = 'graded_complete'
+                self._specific_destroyed_at = time.strftime('%H:%M:%S')
+                auto_destroyed = True
+            return {
+                'grade': graded_items[-1],
+                'gradedItems': graded_items,
+                'gradedBatchCount': len(graded_items),
+                'grades': dict(self._specific_grades),
+                'autoDestroyed': auto_destroyed,
+                'allClientUnsupported': all_client_unsupported,
+                'desktop': self.snapshot(),
+            }
 
     def _score_locked(self, *, simulated: bool) -> dict[str, Any]:
         s = self._session

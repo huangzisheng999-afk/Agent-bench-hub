@@ -30,7 +30,25 @@
     <!-- Persistent Moss & Stone Sidebar (extends seamlessly to window top edge) -->
     <aside class="sidebar" aria-label="主导航">
       <div class="brand-header" data-window-drag="true">
-        <div class="brand-badge"><img class="brand-badge-img" src="/static/agent-bench-icon.png" alt="Agent Bench" /></div>
+        <div class="brand-badge">
+          <img class="brand-badge-img" src="/static/agent-bench-icon.png" alt="Agent Bench" />
+          <svg class="xmas-gift-badge" viewBox="0 0 26 26" fill="none" aria-hidden="true">
+            <g transform="rotate(8 13 13)">
+              <rect x="4.5" y="11" width="17" height="11.2" rx="2.2" fill="#c43c3a" stroke="#8b201f" stroke-width="1.35" stroke-linejoin="round"/>
+              <path d="M16.2 11.7h3.2a1.4 1.4 0 0 1 1.4 1.4v7.7a1.4 1.4 0 0 1-1.4 1.4h-3.2V11.7Z" fill="#9e2625"/>
+              <rect x="11.1" y="11.2" width="3.8" height="10.8" fill="#f6cf6b"/>
+              <rect x="4.9" y="15.2" width="16.2" height="2.8" fill="#e6ae3c" fill-opacity="0.82"/>
+              <rect x="11.1" y="11.2" width="3.8" height="10.8" fill="#fff0b8" fill-opacity="0.45"/>
+              <rect x="3.2" y="7.8" width="19.6" height="4.4" rx="1.6" fill="#d84d4a" stroke="#8b201f" stroke-width="1.35" stroke-linejoin="round"/>
+              <rect x="11.1" y="8.2" width="3.8" height="3.6" fill="#f6cf6b"/>
+              <path d="M5.2 9.2h4.2" stroke="#f7a8a5" stroke-width="1.05" stroke-linecap="round"/>
+              <path d="M12.6 7.8C10.2 7.5 6.8 6.4 7.1 4.1C7.4 2.2 10.6 3.1 12.6 6.4Z" fill="#f6cf6b" stroke="#9e6914" stroke-width="1.2" stroke-linejoin="round"/>
+              <path d="M13.4 7.8C15.8 7.5 19.2 6.4 18.9 4.1C18.6 2.2 15.4 3.1 13.4 6.4Z" fill="#e6ae3c" stroke="#9e6914" stroke-width="1.2" stroke-linejoin="round"/>
+              <circle cx="13" cy="7.2" r="1.85" fill="#fff4cc" stroke="#9e6914" stroke-width="1.15"/>
+              <circle cx="7.4" cy="13.4" r="0.9" fill="#ffffff" fill-opacity="0.9"/>
+            </g>
+          </svg>
+        </div>
         <div class="brand-copy">
           <div class="brand-title">Agent Bench</div>
           
@@ -41,24 +59,24 @@
         <div id="sidebar-pill" class="sidebar-sliding-pill" aria-hidden="true"></div>
         <div class="nav-group-label">观测与评测</div>
         <button class="nav-item" role="tab" data-page="monitor" aria-selected="true">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 13l4-4"/><path d="M5.6 18.4A9 9 0 1 1 18.4 18.4"/><circle cx="12" cy="13" r="1.5"/></svg>
+          <svg class="nav-icon icon-monitor" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path class="gauge-track" d="M6 19.5A8.5 8.5 0 1 1 18 19.5"/><path class="gauge-progress" pathLength="100" d="M6 19.5A8.5 8.5 0 1 1 18 19.5" stroke-width="2.3"/><path class="gauge-needle" d="M12 13.5V7.3" stroke-width="2.1"/><circle class="gauge-hub" cx="12" cy="13.5" r="1.9" stroke="none"/></svg>
           <span>实时监控</span>
         </button>
         <button class="nav-item" role="tab" data-page="agent" aria-selected="false">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>
+          <svg class="nav-icon icon-agent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect class="screen-bg" x="3.8" y="4.8" width="16.4" height="10.4" rx="1.2" stroke="none"/><rect x="3" y="4" width="18" height="12" rx="2"/><path class="screen-wave" d="M6.4 10.5h2.1l1.2-2.4 1.6 4 1.3-2.1h2.2" stroke-width="1.7"/><circle class="screen-dot" cx="17.4" cy="7.1" r="1.15" stroke="none"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>
           <span>Agent 监控</span>
         </button>
         <button class="nav-item" role="tab" data-page="models" aria-selected="false">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
+          <svg class="nav-icon icon-models" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><rect class="chip-core" x="9.5" y="9.5" width="5" height="5" rx="1" stroke="none"/><path class="chip-pins-v" d="M9 2v4M15 2v4M9 18v4M15 18v4"/><path class="chip-pins-h" d="M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
           <span>模型与 Agent</span>
         </button>
         <button class="nav-item" role="tab" data-page="fingerprint" aria-selected="false">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path d="M2 12a10 10 0 0 1 18-6"/><path d="M2 16h.01"/><path d="M21.8 16c.2-2 .131-5.354 0-6"/><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path d="M8.65 22c.21-.66.45-1.32.57-2"/><path d="M9 6.8a6 6 0 0 1 9 5.2v2"/></svg>
+          <svg class="nav-icon icon-fingerprint" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path class="fp-contour" d="M2.2 17.5V12A9.8 9.8 0 0 1 21.8 12V17.5"/><path class="fp-ridge fp-r1" pathLength="100" d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"/><path class="fp-ridge fp-r1" pathLength="100" d="M14 13.12c0 2.38 0 6.38-1 8.88"/><path class="fp-ridge fp-r2" pathLength="100" d="M17.29 21.02c.12-.6.43-2.3.5-3.02"/><path class="fp-ridge fp-r2" pathLength="100" d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"/><path class="fp-ridge fp-r2" pathLength="100" d="M8.65 22c.21-.66.45-1.32.57-2"/><path class="fp-ridge fp-r3" pathLength="100" d="M9 6.8a6 6 0 0 1 9 5.2v2"/><line class="fp-scan-beam" x1="3.5" y1="12" x2="20.5" y2="12" stroke-width="1.6"/></svg>
           <span>模型指纹</span>
         </button>
         <div class="nav-group-label">外观</div>
         <button class="nav-item" role="tab" data-page="personalize" aria-selected="false">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 2.5 2.5 0 0 0 2.5-2.5c0-.7-.3-1.3-.7-1.8-.4-.5-.6-1-.6-1.7A2 2 0 0 1 15.2 13H17a4 4 0 0 0 4-4c0-3.3-4-6-9-6Z"/><circle cx="8" cy="10" r="1" fill="currentColor"/><circle cx="11.5" cy="7.5" r="1" fill="currentColor"/><circle cx="15.5" cy="8.5" r="1" fill="currentColor"/></svg>
+          <svg class="nav-icon icon-personalize" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 2.5 2.5 0 0 0 2.5-2.5c0-.7-.3-1.3-.7-1.8-.4-.5-.6-1-.6-1.7A2 2 0 0 1 15.2 13H17a4 4 0 0 0 4-4c0-3.3-4-6-9-6Z"/><circle class="pal-dot pal-dot-1" cx="8.2" cy="10.4" r="1.45" fill="currentColor" stroke="none"/><circle class="pal-dot pal-dot-2" cx="11.5" cy="7.6" r="1.45" fill="currentColor" stroke="none"/><circle class="pal-dot pal-dot-3" cx="15.4" cy="8.8" r="1.45" fill="currentColor" stroke="none"/></svg>
           <span>个性化</span>
         </button>
       </nav>
@@ -70,9 +88,26 @@
         <div class="sidebar-status">
           <span id="sidebar-status-dot" class="status-dot success"></span>
           <span id="sidebar-status-text">准备就绪</span>
+          <button id="btn-uninstall-app" class="mini-round-btn sidebar-uninstall-btn" type="button" title="卸载 Agent Bench" aria-label="卸载 Agent Bench">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.75 5.5h12.5"/>
+              <path d="M7.75 5.5V4.1a1.1 1.1 0 0 1 1.1-1.1h2.3a1.1 1.1 0 0 1 1.1 1.1v1.4"/>
+              <path d="M5.5 5.5l.75 10.1a1.5 1.5 0 0 0 1.5 1.4h4.5a1.5 1.5 0 0 0 1.5-1.4L14.5 5.5"/>
+              <path d="M8.5 9v4.75M11.5 9v4.75"/>
+            </svg>
+          </button>
         </div>
         <div class="sidebar-footer-actions">
-          <button id="btn-installer" class="sidebar-btn subtle" type="button">下载安装包</button>
+          <div class="sidebar-update-row">
+            <button id="btn-installer" class="sidebar-btn subtle" type="button">检查更新</button>
+            <button id="btn-update-download" class="sidebar-btn sidebar-update-download hidden" type="button" title="下载新版本安装包" aria-label="下载新版本安装包">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 3.25v9.25"/>
+                <path d="M6.25 9.25 10 13l3.75-3.75"/>
+                <path d="M4 15.75h12"/>
+              </svg>
+            </button>
+          </div>
           <a id="installer-fallback-link" class="sidebar-btn subtle installer-fallback-link hidden" href="#" target="_blank" rel="noopener">打开安装包下载页</a>
           <button id="btn-desktop-shortcut" class="sidebar-btn subtle" type="button">创建桌面快捷方式</button>
           <button id="btn-open-data" class="sidebar-btn subtle" type="button">打开数据目录</button>
@@ -297,7 +332,7 @@
               <div aria-label="时间范围" id="agent-range-rail" class="sliding-rail joined-rail" role="tablist"></div>
               <div class="agent-toolbar-right">
                 <div class="search-pill">
-                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                  <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
                   <input id="agent-search-input" type="text" placeholder="搜索标题、Agent 或 ID" aria-label="搜索标题、Agent 或 ID" autocomplete="off" />
                   <button id="agent-search-clear" aria-label="清空搜索" class="search-clear hidden" type="button">×</button>
                 </div>
@@ -409,13 +444,14 @@
           <div class="models-header-row">
             <span id="models-summary-note" class="muted-label"></span>
             <div class="models-header-actions">
+              <button id="btn-discovery-settings" class="soft-btn" type="button">发现与路径设置</button>
               <button id="btn-models-refresh" class="soft-btn" type="button">重新检查 Agent</button>
               <button id="btn-models-catalog" class="soft-btn" type="button">同步实时会话与模型</button>
             </div>
           </div>
           <div class="model-filters">
             <div aria-label="模型筛选" id="models-filter-rail" class="sliding-rail" role="tablist"></div>
-            <label class="search-pill"><input type="search" id="model-search" aria-label="查找模型或 Agent" placeholder="搜索 Agent、模型或上游" autocomplete="off"></label>
+            <label class="search-pill"><svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg><input type="search" id="model-search" aria-label="查找模型或 Agent" placeholder="搜索 Agent、模型或上游" autocomplete="off"></label>
           </div>
           <div class="empty-state hidden" id="model-empty"><span id="model-empty-text">未找到匹配项。</span><button id="model-reset" class="soft-btn">清除筛选</button></div>
           <div id="models-card-grid" class="models-sections"></div>
@@ -488,6 +524,7 @@
                   <div class="fp-seg-bar" role="tablist" aria-label="L1 工作台模式">
                     <button type="button" id="fp-tab-identify" aria-controls="fp-pane-identify" class="fp-seg-btn" role="tab" aria-selected="true">模型身份盲测</button>
                     <button type="button" id="fp-tab-probe" aria-controls="fp-pane-probe" class="fp-seg-btn" role="tab" aria-selected="false">能力探针</button>
+                    <button type="button" id="fp-tab-specific" aria-controls="fp-pane-specific" class="fp-seg-btn" role="tab" aria-selected="false">专项核验</button>
                   </div>
                   <button type="button" id="fp-bank-toggle-btn" aria-controls="fp-bank-drawer" aria-expanded="false" class="soft-btn">参考库</button>
                 </div>
@@ -521,11 +558,12 @@
                     <span id="fp-bank-drawer-meta" class="muted-label num">—</span>
                   </div>
                   <label class="search-pill">
+                    <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
                     <input id="fp-bank-search" type="search" placeholder="搜索 237+ 型号（如 ds1214 / 6.3-astra / claude / qwen）" aria-label="搜索参考库模型" autocomplete="off">
                   </label>
                 </div>
                 <div class="fp-bank-update-row">
-                  <span id="fp-bank-status-chip" class="muted-label num">Dubias 官方库：内置基准 (2026-12-14) · 83 旗舰</span>
+                  <span id="fp-bank-status-chip" class="muted-label num">Dubias 官方库：内置基准 (2026-12-22) · 89 旗舰</span>
                   <div class="fp-row-actions">
                     <button type="button" id="fp-bank-update-btn" class="fp-mini-btn" title="仅在点击时直连官方仓库校验 SHA 并更新最新旗舰指纹库">检查更新官方库</button>
                     <button type="button" id="fp-bank-rollback-btn" class="fp-mini-btn hidden" title="一键回退到上一个 Dubias 官方指纹库版本">回退旧版</button>
@@ -576,6 +614,7 @@
                           <option value="openai">OpenAI 兼容</option>
                           <option value="responses">OpenAI Responses</option>
                           <option value="anthropic">Anthropic Messages</option>
+                          <option value="gemini">Google Gemini Native</option>
                         </select>
                       </div>
                       <div class="fp-field">
@@ -596,7 +635,7 @@
                   <div class="fp-field">
                     <label for="fp-id-model">声明模型<span class="fp-label-note">（CLI / 桌面端可留空）</span></label>
                     <div class="fp-paste-row">
-                      <input id="fp-id-model" class="fp-input" type="text" placeholder="如 deepseek-v4.1-flash-1214 / gpt-6.3-astra" value="deepseek-v4.1-flash-1214" autocomplete="off">
+                      <input id="fp-id-model" class="fp-input" type="text" placeholder="如 deepseek-v4.1-flash-1214 / gpt-6.3-astra" value="" autocomplete="off">
                       <button type="button" id="fp-id-fetch-models" class="fp-mini-btn" title="调用该站 /v1/models 拉取当前 Key 可用模型">拉取模型</button>
                     </div>
                   </div>
@@ -666,6 +705,13 @@
                     <label for="fp-pair-ref">同题对照<span class="fp-label-note">（推理与工具，可选）</span></label>
                     <select id="fp-pair-ref" class="fp-select"><option value="">使用新题</option></select>
                   </div>
+                  <div id="fp-six-extra-wrap" class="fp-field hidden">
+                    <label>联检可选附加项<span class="fp-label-note">（默认关闭，不改五项基线）</span></label>
+                    <div class="fp-spec-check-group">
+                      <label class="fp-spec-check-row"><input type="checkbox" id="fp-six-inc-specific"><span>附加特定模态核验（M1–M5）</span></label>
+                      <label class="fp-spec-check-row"><input type="checkbox" id="fp-six-inc-pollution"><span>附加 C1–C6 上下文污染快检</span></label>
+                    </div>
+                  </div>
                   <div id="fp-id-eta-bar" class="fp-eta-box num"></div>
                   <div id="fp-id-progress-box" class="fp-progress-box hidden" aria-live="polite"></div>
                   <div class="fp-security-note">
@@ -706,6 +752,7 @@
                           <option value="openai">OpenAI Chat</option>
                           <option value="responses">OpenAI Responses</option>
                           <option value="anthropic">Anthropic Messages</option>
+                          <option value="gemini">Google Gemini Native</option>
                         </select>
                       </div>
                       <div class="fp-field">
@@ -727,7 +774,7 @@
                   <div class="fp-field">
                     <label for="fp-model-input">目标模型名</label>
                     <div class="fp-paste-row">
-                      <input id="fp-model-input" class="fp-input" type="text" placeholder="如 deepseek-v4.1-flash-1214 / gpt-6-luna" value="gpt-6-luna" autocomplete="off">
+                      <input id="fp-model-input" class="fp-input" type="text" placeholder="如 deepseek-v4.1-flash-1214 / gpt-6-luna" value="" autocomplete="off">
                       <button type="button" id="fp-probe-fetch-models" class="fp-mini-btn" title="调用该站 /v1/models 拉取当前 Key 可用模型">拉取模型</button>
                     </div>
                   </div>
@@ -755,6 +802,145 @@
                   </div>
                 </div>
                 <div id="fp-result-panel" class="fp-result-panel"></div>
+              </div>
+
+              <!-- TAB 3: Model-Specific Multimodal & Context Pollution Verification -->
+              <div id="fp-pane-specific" role="tabpanel" aria-labelledby="fp-tab-specific" class="fp-workbench-grid hidden">
+                <div class="fp-form">
+                  <div class="fp-field">
+                    <label>专项核验通道</label>
+                    <div class="fp-seg-bar" role="tablist" aria-label="专项核验通道">
+                      <button type="button" id="fp-spec-mode-http" class="fp-seg-btn" role="tab" aria-selected="true">HTTP API</button>
+                      <button type="button" id="fp-spec-mode-cli" class="fp-seg-btn" role="tab" aria-selected="false">本机 CLI</button>
+                      <button type="button" id="fp-spec-mode-desktop" class="fp-seg-btn" role="tab" aria-selected="false">桌面端资产包</button>
+                    </div>
+                  </div>
+                  <div id="fp-spec-http-fields">
+                    <div class="fp-field">
+                      <label for="fp-spec-protocol">接口协议</label>
+                      <select id="fp-spec-protocol" class="fp-select">
+                        <option value="openai">OpenAI 兼容</option>
+                        <option value="responses" selected>OpenAI Responses</option>
+                        <option value="anthropic">Anthropic Messages</option>
+                        <option value="gemini">Google Gemini Native</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div id="fp-spec-cli-fields" class="hidden">
+                    <div class="fp-field">
+                      <label for="fp-spec-cli-select">选择本机 CLI<span class="fp-label-note">（宿主链路 · 自动豁免 C1/C4）</span></label>
+                      <select id="fp-spec-cli-select" class="fp-select"></select>
+                    </div>
+                  </div>
+                  <div class="fp-field fp-spec-model-field">
+                    <label for="fp-spec-model">声明模型<span class="fp-label-note">（输入模型系列可展开同系列抽屉）</span></label>
+                    <div class="fp-spec-model-wrap">
+                      <div class="fp-paste-row">
+                        <input id="fp-spec-model" class="fp-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="fp-spec-model-drawer" placeholder="如 gpt / gemini / claude / deepseek / qwen / glm" value="gpt-6.3-astra" autocomplete="off">
+                        <button type="button" id="fp-spec-fetch-models" class="fp-mini-btn" title="调用该站 /v1/models 拉取可用模型">拉取模型</button>
+                      </div>
+                      <div id="fp-spec-model-drawer" class="fp-spec-model-drawer" role="listbox" aria-label="同系列模型抽屉" hidden></div>
+                    </div>
+                  </div>
+                  <div id="fp-spec-model-picker-wrap" class="fp-field hidden">
+                    <label for="fp-spec-model-picker">可用模型<span id="fp-spec-models-count" class="fp-label-note"></span></label>
+                    <select id="fp-spec-model-picker" class="fp-select"></select>
+                  </div>
+                  <div id="fp-spec-profile-banner" class="fp-spec-profile-box"></div>
+
+                  <div id="fp-spec-options-wrap" class="fp-field">
+                    <label>检测板块组合</label>
+                    <div class="fp-spec-presets">
+                      <button type="button" class="fp-mini-btn" id="fp-spec-preset-both">全套专项</button>
+                      <button type="button" class="fp-mini-btn" id="fp-spec-preset-poll">仅污染快检</button>
+                      <button type="button" class="fp-mini-btn" id="fp-spec-preset-mm">仅多模态</button>
+                    </div>
+                    <div class="fp-spec-check-group">
+                      <label class="fp-spec-check-row">
+                        <input type="checkbox" id="fp-spec-inc-mm" checked>
+                        <span><strong>特定模型多模态（M1–M5）</strong> · 图像/声学音频/MP4 音画同步/视觉 PDF/原语</span>
+                      </label>
+                      <div id="fp-spec-mm-sub" class="fp-spec-sub-opts">
+                        <label class="fp-spec-check-row">
+                          <input type="checkbox" id="fp-spec-allow-files">
+                          <span>允许临时上传 Files API（测完自毁）</span>
+                        </label>
+                        <label class="fp-spec-check-row">
+                          <input type="checkbox" id="fp-spec-neg-boundary">
+                          <span>越界套壳复核（M6 反向能力边界 · 抓异质套壳）</span>
+                        </label>
+                      </div>
+                      <label class="fp-spec-check-row">
+                        <input type="checkbox" id="fp-spec-inc-poll" checked>
+                        <span><strong>上下文污染检测（C1–C6）</strong> · 空载注入/漂移/system 劫持/隐形工具/会话串台/截断</span>
+                      </label>
+                      <div id="fp-spec-poll-sub" class="fp-spec-sub-opts">
+                        <div class="fp-field-row">
+                          <div class="fp-field">
+                            <label for="fp-spec-retention-depth">C6 多轮深度档</label>
+                            <select id="fp-spec-retention-depth" class="fp-select">
+                              <option value="light" selected>轻量默认（~2K tok）</option>
+                              <option value="16k">16K 长文（高开销）</option>
+                              <option value="64k">64K 长文（高开销）</option>
+                              <option value="128k">128K 长文（高开销）</option>
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div id="fp-spec-desktop-fields" class="hidden">
+                    <div class="fp-step">
+                      <div class="fp-desk-meta-row">
+                        <strong><b>1</b>桌面导出黑洞微媒体测试包</strong>
+                        <button type="button" id="fp-spec-pack-btn" class="soft-btn primary">生成黑洞测试包</button>
+                      </div>
+                      <div id="fp-spec-pack-info" class="fp-spec-pack-box muted-label">点击上方按钮将在桌面生成带黑洞图标的隔离测试包（PNG/WAV/MP4/PDF + 提示词）；打开目录单独拖入媒体文件发送并判卷，完成后自动销毁，或直接删除桌面黑洞文件夹即可同步销毁。</div>
+                    </div>
+                    <div class="fp-step">
+                      <label for="fp-spec-pack-reply"><b>2</b>粘贴桌面端 JSON 回复自动判卷</label>
+                      <div class="fp-field-row">
+                        <select id="fp-spec-pack-kind" class="fp-select">
+                          <option value="auto" selected>自动识别 / 整包 4 合 1 JSON（推荐）</option>
+                          <option value="image">M1 图像空间 (.png)</option>
+                          <option value="audio">M2 原生音频 (.wav)</option>
+                          <option value="video_av_sync">M3 音画同步 (.mp4)</option>
+                          <option value="pdf">M4 视觉 PDF (.pdf)</option>
+                          <option value="c5_canary">C5 新对话无残留金丝雀</option>
+                        </select>
+                        <button type="button" id="fp-spec-pack-grade-btn" class="soft-btn">本地判卷</button>
+                      </div>
+                      <textarea id="fp-spec-pack-reply" class="fp-textarea" rows="2" placeholder="粘贴模型针对提示词返回的 JSON 回复（支持单项或整包 4 合 1 JSON）；请勿粘贴“你希望我做什么”等未执行回复"></textarea>
+                      <div id="fp-spec-pack-warn" class="fp-bh-warn hidden" role="alert"></div>
+                    </div>
+                  </div>
+
+                  <div id="fp-spec-sim-wrap" class="fp-field">
+                    <label for="fp-spec-sim-select">离线演示场景<span class="fp-label-note">（确定性离线夹具，不联网）</span></label>
+                    <select id="fp-spec-sim-select" class="fp-select">
+                      <option value="astra63_native_clean" selected>GPT-6.3 Astra 真原生纯净通（全音画 + video_read + C1–C6 纯净）</option>
+                      <option value="astra63_downgrade_62">GPT-6.3 Astra 降级 6.2 告警（图/PDF 通，音频与音画失败）</option>
+                      <option value="astra63_fake_frames">GPT-6.3 Astra 伪抽帧管线（画面序通、音画同步失灵）</option>
+                      <option value="reverse_proxy_polluted">逆向号池污染实锤（+4200 tok 注入 + 隐形工具 + system 丢弃）</option>
+                      <option value="stateful_session_leak">有状态会话串台实锤（C5 金丝雀跨单轮残留）</option>
+                      <option value="claude55_boundary_spoof">Claude 5.5 越界套壳告警（反向音频意外通过）</option>
+                      <option value="gateway_400_unsupported">中转网关 400 拒收不误报（协议不支持 ≠ 换模）</option>
+                      <option value="gemini4_native_clean">Gemini 4 Neon 原生协议全通（inline_data + 模态细分）</option>
+                      <option value="deepseek_v41_vs_v32">DeepSeek V4.1 降级 V3.2（纯文本拒图 / 静默丢图）</option>
+                    </select>
+                  </div>
+                  <div id="fp-spec-eta-bar" class="fp-eta-box num"></div>
+                  <div id="fp-spec-progress-box" class="fp-progress-box hidden" aria-live="polite"></div>
+                  <div class="fp-security-note">
+                    零越狱提示词 · 网关 HTTP 400/422 拒收绝不误判换模 · 导出证据绝不含密钥与注入原文。
+                  </div>
+                  <div id="fp-spec-actions-default" class="fp-form-actions">
+                    <button type="button" id="fp-spec-run-btn" class="soft-btn primary">执行专项核验</button>
+                    <button type="button" id="fp-spec-cancel-btn" class="soft-btn hidden">取消</button>
+                  </div>
+                </div>
+                <div id="fp-specific-result" class="fp-result-panel"></div>
               </div>
             </section>
 
@@ -807,6 +993,7 @@
                     <button type="button" class="fp-seg-btn" role="tab" data-fp-filter="running" aria-selected="false">运行中</button>
                   </div>
                   <label class="search-pill">
+                    <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
                     <input id="fp-search-input" type="search" placeholder="搜索 Agent、模型或上游" aria-label="搜索 Agent、模型或上游" autocomplete="off">
                   </label>
                 </div>
@@ -837,7 +1024,15 @@
         <section id="page-personalize" class="page-view scroll-fade-y" data-page="personalize" data-active="false">
           <div class="card hero-stage-card">
             <div class="hero-stage-left">
-              <div id="pers-active-title" class="hero-theme-title">春 · 苔石新绿 / 瑞雪 · 霜蓝冬霁</div>
+              <div class="hero-title-row">
+                <div id="pers-active-title" class="hero-theme-title">春 · 苔石新绿 / 瑞雪 · 霜蓝冬霁</div>
+                <span id="pers-xmas-pill" class="hero-xmas-pill hidden">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 1.5L9.7 6.1L14.5 7.8L9.7 9.5L8 14.3L6.3 9.5L1.5 7.8L6.3 6.1L8 1.5Z" fill="#e5ad3c" stroke="#a66f15" stroke-width="1"/>
+                  </svg>
+                  圣诞限定
+                </span>
+              </div>
               <div class="hero-controls">
                 <button id="btn-pers-pause" class="soft-pill-btn" type="button">暂停循环</button>
                 <button id="btn-pers-sample" class="soft-pill-btn hidden" type="button" aria-pressed="false"
@@ -851,6 +1046,20 @@
                   <button type="button" data-rain="light" aria-pressed="false">小雨</button>
                   <button type="button" data-rain="moderate" aria-pressed="true">中雨</button>
                   <button type="button" data-rain="heavy" aria-pressed="false">大雨</button>
+                  <span id="snow-xmas-sep" class="precip-sep hidden" aria-hidden="true"></span>
+                  <button id="btn-snow-christmas" class="xmas-dress-btn hidden" type="button" aria-pressed="true" title="雪天默认开启圣诞装扮，点击可取消">
+                    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <path class="hx-leaf" d="M9.6 10.6C6.8 6.4 3.4 5.8 1.4 8.2C3.8 9.6 4.4 11.8 3.2 13.8C6.0 13.9 8.3 12.6 9.6 10.6Z" stroke-width="1.15" stroke-linejoin="round"/>
+                      <path class="hx-leaf" d="M10.4 10.6C13.2 6.4 16.6 5.8 18.6 8.2C16.2 9.6 15.6 11.8 16.8 13.8C14.0 13.9 11.7 12.6 10.4 10.6Z" stroke-width="1.15" stroke-linejoin="round"/>
+                      <circle class="hx-berry" cx="8.1" cy="12.2" r="2.2" stroke-width="0.95"/>
+                      <circle class="hx-berry" cx="11.9" cy="12.2" r="2.2" stroke-width="0.95"/>
+                      <circle class="hx-berry" cx="10.0" cy="9.2" r="2.35" stroke-width="0.95"/>
+                      <circle cx="9.3" cy="8.5" r="0.65" fill="#ffffff"/>
+                      <circle cx="7.5" cy="11.6" r="0.55" fill="#ffffff"/>
+                    </svg>
+                    <span>圣诞装扮</span>
+                    <span class="xmas-check" aria-hidden="true">✓</span>
+                  </button>
                 </div>
               </div>
               <div id="cloud-layout" class="hidden" role="group" aria-label="多云仪表样式">
@@ -940,6 +1149,89 @@
       </div>
     </div>
 
+    <div id="uninstall-modal" class="fp-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="uninstall-modal-title">
+      <div class="fp-modal-card uninstall-modal-card">
+        <div class="fp-modal-head">
+          <h3 id="uninstall-modal-title">卸载 Agent Bench</h3>
+          <button type="button" id="uninstall-modal-close" class="fp-modal-close" aria-label="关闭卸载确认">×</button>
+        </div>
+        <div class="fp-modal-body">
+          <p id="uninstall-lead" class="uninstall-lead">卸载将关闭当前应用，并移除以下本地文件：</p>
+          <div id="uninstall-blocked" class="uninstall-blocked hidden" role="status"></div>
+          <div id="uninstall-paths" class="uninstall-paths">
+            <div class="uninstall-path-row">
+              <span class="uninstall-path-label">安装目录</span>
+              <code id="uninstall-install-dir" class="uninstall-path-value">—</code>
+            </div>
+            <div class="uninstall-path-row">
+              <span class="uninstall-path-label">桌面快捷方式</span>
+              <code id="uninstall-shortcut-path" class="uninstall-path-value">—</code>
+            </div>
+          </div>
+          <label class="uninstall-check-row" for="uninstall-remove-data">
+            <input id="uninstall-remove-data" type="checkbox" />
+            <span class="uninstall-check-body">
+              <span class="uninstall-check-title">同时删除本地数据目录</span>
+              <code id="uninstall-data-dir" class="uninstall-data-path">—</code>
+            </span>
+          </label>
+          <p id="uninstall-note" class="uninstall-note">默认仅卸载应用本体，保留历史评测与本地配置数据。</p>
+        </div>
+        <div class="fp-modal-foot">
+          <div class="fp-modal-foot-right">
+            <button type="button" id="uninstall-cancel-btn" class="soft-btn">取消</button>
+            <button type="button" id="uninstall-confirm-btn" class="soft-btn fp-danger-btn">确认卸载</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="discovery-modal" class="fp-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="discovery-modal-title">
+      <div class="fp-modal-card disc-modal-card">
+        <div class="fp-modal-head">
+          <h3 id="discovery-modal-title">Agent 发现与路径管理</h3>
+          <button type="button" id="discovery-modal-close" class="fp-modal-close" aria-label="关闭发现设置">×</button>
+        </div>
+        <div class="disc-tabs" role="tablist" aria-label="发现设置分页">
+          <div class="disc-tabs-pill" aria-hidden="true"></div>
+          <button type="button" class="disc-tab active" role="tab" aria-selected="true" data-disc-tab="overview">总览与来源</button>
+          <button type="button" class="disc-tab" role="tab" aria-selected="false" data-disc-tab="scan-dirs">附加搜索目录</button>
+          <button type="button" class="disc-tab" role="tab" aria-selected="false" data-disc-tab="manual-paths">手动路径管理</button>
+          <button type="button" class="disc-tab" role="tab" aria-selected="false" data-disc-tab="diagnostics">诊断报告</button>
+        </div>
+        <div class="fp-modal-body disc-modal-body">
+          <div id="disc-pane-overview" data-disc-pane="overview"></div>
+          <div id="disc-pane-scan-dirs" data-disc-pane="scan-dirs" class="hidden"></div>
+          <div id="disc-pane-manual-paths" data-disc-pane="manual-paths" class="hidden"></div>
+          <div id="disc-pane-diagnostics" data-disc-pane="diagnostics" class="hidden"></div>
+        </div>
+        <div class="fp-modal-foot">
+          <span class="disc-resize-hint muted-tiny">拖拽底部边缘可调高/变短</span>
+          <div class="fp-modal-foot-right">
+            <button type="button" id="discovery-modal-done" class="soft-btn primary">完成</button>
+          </div>
+        </div>
+        <div id="discovery-modal-resize" class="disc-resize-handle" role="separator" aria-orientation="horizontal" aria-label="上下拖拽调整弹窗高度（双击恢复默认）" title="上下拖拽可伸长或变短，双击恢复默认高度">
+          <span class="disc-resize-pill" aria-hidden="true"></span>
+        </div>
+      </div>
+    </div>
+
+    <div id="agent-detail-modal" class="fp-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="agent-detail-title">
+      <div class="fp-modal-card disc-detail-modal-card">
+        <div class="fp-modal-head">
+          <h3 id="agent-detail-title">Agent 发现详情</h3>
+          <button type="button" id="agent-detail-close" class="fp-modal-close" aria-label="关闭详情">×</button>
+        </div>
+        <div id="agent-detail-body" class="fp-modal-body disc-modal-body"></div>
+        <div class="fp-modal-foot">
+          <div class="fp-modal-foot-right">
+            <button type="button" id="agent-detail-done" class="soft-btn primary">关闭</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div id="toast-bar" role="status" class="toast-bar" data-open="false"></div>
   </div>
 
@@ -949,7 +1241,9 @@
   <script src="/static/snow.js"></script>
   <script src="/static/instruments.js"></script>
   <script src="/static/gauges.js"></script>
+  <script src="/static/blackhole.js"></script>
   <script src="/static/fingerprint.js"></script>
+  <script src="/static/discovery.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

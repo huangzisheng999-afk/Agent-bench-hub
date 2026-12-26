@@ -71,7 +71,7 @@
     providerModalOpen: false,
     editingProviderId: '',
     clearKeyFlag: false,
-    activeTab: 'identify', // 'identify' | 'probe'
+    activeTab: 'identify', // 'identify' | 'probe' | 'specific'
     bankOpen: false,
     bankQuery: '',
     bankItems: [],
@@ -81,6 +81,7 @@
     selectedAgent: null,
     selectedRunId: null,
     selectedIdentId: null,
+    selectedSpecificId: null,
     selectedGroupId: '',
     selectedGroupModelId: '',
     selectedGroupByChannel: {},
@@ -96,6 +97,18 @@
     identCli: 'codex',
     identSim: 'ds1214_match',
     identRunning: false,
+    // L1 Model-Specific & Context Pollution form state
+    specificMode: 'http', // 'http' | 'cli' | 'desktop'
+    specificProtocol: 'responses',
+    specificCli: 'codex',
+    specificSim: 'astra63_native_clean',
+    specificRunning: false,
+    specPackBusy: false,
+    specModelDrawerOpen: false,
+    specModelDrawerCloseTimer: 0,
+    specModelActiveIdx: -1,
+    specModelItems: [],
+    specModelComposing: false,
     // Desktop Harvest state
     deskClient: 'antigravity',
     deskPackMode: 'dubias',
@@ -111,7 +124,7 @@
     // Real-time progress from backend
     progress: { active: false },
     // Fetched /v1/models lists per workbench tab
-    fetchedModels: { identify: [], probe: [] },
+    fetchedModels: { identify: [], probe: [], specific: [] },
     fetchingModels: false,
     onToast: () => {},
   };
@@ -157,7 +170,7 @@
   function computeIdentEta() {
     if (local.identMode === 'desktop') {
       if (local.deskPackMode === 'dubias') {
-        return '开 3 个新对话发送 Dubias 挑战（或粘贴 1–3 条回答），即可识别 <strong>ds1214 / 1017 / 6.3-astra</strong> 等 83 旗舰，免 API Key。';
+        return '开 3 个新对话发送 Dubias 挑战（或粘贴 1–3 条回答），即可识别 <strong>ds1214 / 1017 / 6.3-astra / 5.6</strong> 等 89 旗舰，免 API Key。';
       }
       const profMap = { quick: [4, 5], standard: [8, 5], deep: [8, 10] };
       const [cells, samples] = profMap[local.identProfile] || [8, 5];
@@ -214,19 +227,43 @@
     return etaMarkup(total, minS, maxS, typS, extra);
   }
 
+  function computeSpecificEta() {
+    if (local.specificMode === 'desktop') {
+      return '导出本地微媒体测试包（PNG / WAV / MP4 / PDF），打开目录单独拖入媒体文件发送后粘贴 JSON 回复即可离线判卷，免 API Key。';
+    }
+    const incMm = Boolean($('fp-spec-inc-mm')?.checked ?? true);
+    const incPoll = Boolean($('fp-spec-inc-poll')?.checked ?? true);
+    const incNeg = Boolean($('fp-spec-neg-boundary')?.checked);
+    const isCli = local.specificMode === 'cli';
+    const mmSteps = incMm ? (isCli ? 3 : (4 + (incNeg ? 1 : 0))) : 0;
+    const pollSteps = incPoll ? (isCli ? 2 : 7) : 0;
+    const total = Math.max(1, mmSteps + pollSteps);
+    const minS = Math.max(2, total * (isCli ? 5 : 2));
+    const maxS = Math.max(minS + 4, total * (isCli ? 11 : 4));
+    const typS = Math.round((minS + maxS) / 2);
+    const extra = !incMm && incPoll
+      ? '仅上下文污染快检（纯文本极速低成本）'
+      : (isCli ? '宿主链路模式 · 自动豁免 CLI 合法系统提示词与工具开销' : '零越狱侧信道 · 400 协议拒收绝不误判换模');
+    return etaMarkup(total, minS, maxS, typS, extra);
+  }
+
   function renderEtaBanners() {
     const idEta = $('fp-id-eta-bar');
     if (idEta) idEta.innerHTML = computeIdentEta();
     const pEta = $('fp-probe-eta-bar');
     if (pEta) pEta.innerHTML = computeProbeEta();
+    const sEta = $('fp-spec-eta-bar');
+    if (sEta) sEta.innerHTML = computeSpecificEta();
   }
 
   function renderProgressBox() {
     const prog = local.progress || { active: false };
     const idBox = $('fp-id-progress-box');
     const pBox = $('fp-probe-progress-box');
+    const sBox = $('fp-spec-progress-box');
     const showId = Boolean(prog.active && prog.kind === 'identify') || local.identRunning;
     const showProbe = Boolean(prog.active && prog.kind === 'probe') || local.running;
+    const showSpec = Boolean(prog.active && prog.kind === 'specific') || local.specificRunning;
 
     const buildHtml = (p) => {
       const done = Number(p.completed || 0);
@@ -249,6 +286,7 @@
 
     $('fp-id-eta-bar')?.classList.toggle('hidden', showId);
     $('fp-probe-eta-bar')?.classList.toggle('hidden', showProbe);
+    $('fp-spec-eta-bar')?.classList.toggle('hidden', showSpec);
     if (idBox) {
       idBox.classList.toggle('hidden', !showId);
       if (showId) idBox.innerHTML = buildHtml(prog.active && prog.kind === 'identify' ? prog : { stage: '正在启动盲测…', completed: 0, total: 1 });
@@ -257,8 +295,13 @@
       pBox.classList.toggle('hidden', !showProbe);
       if (showProbe) pBox.innerHTML = buildHtml(prog.active && prog.kind === 'probe' ? prog : { stage: '正在启动微探针…', completed: 0, total: 1 });
     }
+    if (sBox) {
+      sBox.classList.toggle('hidden', !showSpec);
+      if (showSpec) sBox.innerHTML = buildHtml(prog.active && prog.kind === 'specific' ? prog : { stage: '正在执行专项核验…', completed: 0, total: 1 });
+    }
     $('fp-id-cancel-btn')?.classList.toggle('hidden', !local.identRunning);
     $('fp-probe-cancel-btn')?.classList.toggle('hidden', !local.running);
+    $('fp-spec-cancel-btn')?.classList.toggle('hidden', !local.specificRunning);
   }
 
   function rowKey(r) {
@@ -303,7 +346,7 @@
     deg.textContent = `${s.degradedCount ?? 0} 告警 · ${s.watchCount ?? 0} 关注`;
     deg.dataset.tone = (s.degradedCount || 0) > 0 ? 'error' : ((s.watchCount || 0) > 0 ? 'warning' : 'success');
 
-    const dubiasCnt = bank.dubiasModels ?? s.bankDubias ?? 83;
+    const dubiasCnt = bank.dubiasModels ?? s.bankDubias ?? 89;
     const pamelaCnt = bank.pamelaModels ?? s.bankPamela ?? 161;
     const totalBeh = bank.totalBehavioralModels ?? s.bankBehavioral ?? (dubiasCnt + pamelaCnt);
     const tokCand = bank.tokenizerCandidates ?? s.bankTokenizerCandidates ?? 280;
@@ -332,9 +375,10 @@
     let mode = 'http';
     if (local.activeTab === 'identify') mode = local.identMode;
     else if (local.activeTab === 'probe') mode = local.probeMode;
+    else if (local.activeTab === 'specific') mode = local.specificMode;
     if (mode === 'cli') {
-      const sel = local.activeTab === 'probe' ? $('fp-cli-select') : $('fp-id-cli-select');
-      const cli = (sel?.value || (local.activeTab === 'probe' ? local.probeCli : local.identCli) || 'codex').trim().toLowerCase();
+      const sel = local.activeTab === 'probe' ? $('fp-cli-select') : (local.activeTab === 'specific' ? $('fp-spec-cli-select') : $('fp-id-cli-select'));
+      const cli = (sel?.value || (local.activeTab === 'probe' ? local.probeCli : (local.activeTab === 'specific' ? local.specificCli : local.identCli)) || 'codex').trim().toLowerCase();
       const optText = sel?.selectedOptions?.[0]?.textContent?.replace(/\s*\([^)]*\)\s*$/, '').trim();
       return { key: `cli:${cli}`, label: `CLI · ${optText || cli}` };
     }
@@ -369,6 +413,10 @@
     if (!mdl || !mdl.name) return;
     if ($('fp-id-model')) $('fp-id-model').value = mdl.name;
     if ($('fp-model-input')) $('fp-model-input').value = mdl.name;
+    if ($('fp-spec-model')) {
+      $('fp-spec-model').value = mdl.name;
+      renderSpecificProfileBanner();
+    }
   }
 
   function syncChannelView() {
@@ -376,6 +424,7 @@
     if (local.data) {
       renderIdentResult(local.data.identification);
       renderProbeResult(local.data.probeRuns, local.data.probeBaselines);
+      renderSpecificResult(local.data.identification);
     }
   }
 
@@ -723,7 +772,7 @@
   }
 
   function syncProviderLock() {
-    const busy = local.fetchingModels || local.running || local.identRunning || local.progress.active || local.providerBusy;
+    const busy = local.fetchingModels || local.running || local.identRunning || local.specificRunning || local.progress.active || local.providerBusy;
     if (busy && $('fp-provider-drawer') && !$('fp-provider-drawer').hidden) setProviderOpen(false);
     if ($('fp-provider-toggle')) $('fp-provider-toggle').disabled = !!busy;
     if ($('fp-provider-chevron-btn')) $('fp-provider-chevron-btn').disabled = !!busy;
@@ -1068,12 +1117,16 @@
     const fixtureMode = !isLive && !installedMode;
     const isIdentTab = local.activeTab === 'identify';
     const isProbeTab = local.activeTab === 'probe';
+    const isSpecificTab = local.activeTab === 'specific';
     if (installedMode && local.identMode === 'desktop') local.identMode = 'http';
+    if (installedMode && local.specificMode === 'desktop') local.specificMode = 'http';
 
     $('fp-tab-identify')?.setAttribute('aria-selected', String(isIdentTab));
     $('fp-tab-probe')?.setAttribute('aria-selected', String(isProbeTab));
+    $('fp-tab-specific')?.setAttribute('aria-selected', String(isSpecificTab));
     setPaneVisible($('fp-pane-identify'), isIdentTab);
     setPaneVisible($('fp-pane-probe'), isProbeTab);
+    setPaneVisible($('fp-pane-specific'), isSpecificTab);
     $('fp-bank-toggle-btn')?.setAttribute('aria-expanded', String(local.bankOpen));
     $('fp-bank-drawer')?.classList.toggle('hidden', !local.bankOpen);
 
@@ -1112,7 +1165,8 @@
     $('fp-check-field')?.classList.toggle('hidden', !canSix);
     const pair = $('fp-pair-ref');
     const showPair = canSix && local.six;
-    $('fp-pair-wrap')?.classList.toggle('hidden', !showPair);
+    setPaneVisible($('fp-pair-wrap'), showPair);
+    setPaneVisible($('fp-six-extra-wrap'), showPair);
     if (showPair && pair) {
       const oldValue = pair.value;
       const choices = (local.data?.identification?.runs || []).filter(r =>
@@ -1170,6 +1224,38 @@
       pBtn.textContent = local.running ? '探针执行中…' : '执行探针';
     }
 
+    // Specific Verification Tab controls
+    const spHttp = local.specificMode === 'http';
+    const spCli = local.specificMode === 'cli';
+    const spDesk = local.specificMode === 'desktop';
+    setPaneVisible($('fp-spec-http-fields'), spHttp);
+    setPaneVisible($('fp-spec-cli-fields'), spCli);
+    setPaneVisible($('fp-spec-desktop-fields'), spDesk);
+    $('fp-spec-options-wrap')?.classList.toggle('hidden', spDesk);
+    $('fp-spec-actions-default')?.classList.toggle('hidden', spDesk);
+    $('fp-spec-fetch-models')?.classList.toggle('hidden', !spHttp);
+    $('fp-spec-model-picker-wrap')?.classList.toggle('hidden', !spHttp || !(local.fetchedModels.specific || []).length);
+    $('fp-spec-sim-wrap')?.classList.toggle('hidden', !fixtureMode || spDesk);
+    $('fp-spec-mode-http')?.setAttribute('aria-selected', String(spHttp));
+    $('fp-spec-mode-cli')?.setAttribute('aria-selected', String(spCli));
+    $('fp-spec-mode-desktop')?.setAttribute('aria-selected', String(spDesk));
+    const spDeskBtn = $('fp-spec-mode-desktop');
+    if (spDeskBtn) {
+      spDeskBtn.disabled = installedMode;
+      spDeskBtn.setAttribute('aria-disabled', String(installedMode));
+    }
+    const incMmOn = Boolean($('fp-spec-inc-mm')?.checked ?? true);
+    const incPollOn = Boolean($('fp-spec-inc-poll')?.checked ?? true);
+    setPaneVisible($('fp-spec-mm-sub'), incMmOn && !spCli);
+    setPaneVisible($('fp-spec-poll-sub'), incPollOn && !spCli);
+    const spBtn = $('fp-spec-run-btn');
+    if (spBtn) {
+      spBtn.disabled = local.specificRunning || (!incMmOn && !incPollOn);
+      spBtn.setAttribute('aria-busy', String(local.specificRunning));
+      spBtn.textContent = local.specificRunning ? '专项核验执行中…' : '执行专项核验';
+    }
+    renderSpecificProfileBanner();
+
     renderEtaBanners();
     renderProgressBox();
     syncGroupControls(local.data?.identification);
@@ -1183,7 +1269,7 @@
       `<option value="${esc(o.key)}">${esc(o.label)} (${o.installed ? '已安装' : '未检测到'})</option>`
     )).join('');
 
-    for (const [selId, stateKey] of [['fp-cli-select', 'probeCli'], ['fp-id-cli-select', 'identCli']]) {
+    for (const [selId, stateKey] of [['fp-cli-select', 'probeCli'], ['fp-id-cli-select', 'identCli'], ['fp-spec-cli-select', 'specificCli']]) {
       const sel = $(selId);
       if (!sel || sel.dataset.sig === sig) continue;
       const prev = sel.value || local[stateKey];
@@ -1202,13 +1288,13 @@
     const summary = ident.bank || {};
     const status = ident.bankStatus || summary.dubiasStatus || {};
     if (metaEl) {
-      metaEl.textContent = `Dubias 2026-12 (${summary.dubiasModels ?? 83} 旗舰) + Pamela ${summary.pamelaModels ?? 161} · 自收录 ${summary.customModels ?? 0} · 命中 ${local.bankTotalMatched} 项`;
+      metaEl.textContent = `Dubias 2026-12 (${summary.dubiasModels ?? 89} 旗舰) + Pamela ${summary.pamelaModels ?? 161} · 自收录 ${summary.customModels ?? 0} · 命中 ${local.bankTotalMatched} 项`;
     }
     const statusChip = $('fp-bank-status-chip');
     if (statusChip) {
-      const src = status.sourceLabel || '内置官方库 (2026-12-14)';
+      const src = status.sourceLabel || '内置官方库 (2026-12-22)';
       const sha = status.shortSha ? ` · SHA ${status.shortSha}` : '';
-      const cnt = status.modelsCount ?? summary.dubiasModels ?? 83;
+      const cnt = status.modelsCount ?? summary.dubiasModels ?? 89;
       statusChip.textContent = `Dubias 官方库：${src} · ${cnt} 旗舰${sha}`;
     }
     const rbBtn = $('fp-bank-rollback-btn');
@@ -1784,13 +1870,22 @@
     const total = a ? (run.simulated?'离线回放 · ':'本轮 ') + a.requests + ' 步' : '快速归因';
     const radarHtml = buildRadarSvg(run, prevRun);
     const gridChecks = checks;
+    const extraChecksHtml = Array.isArray(run.extraChecks) && run.extraChecks.length
+      ? `<div class="fp-spec-extra-grid">${run.extraChecks.map(card).join('')}</div>`
+      : '';
+    const confounderText = String(run.confounderWarning || '').replace(/，当前端点并非干净原生 API——不仅影响日常对话质量与缓存计费，也可能干扰 Dubias\/Pamela 行为分布与多模态探针结果。?/g, '');
+    const confounderHtml = confounderText
+      ? `<div class="fp-spec-confounder"><strong>前置污染警示：</strong>${esc(confounderText)}</div>`
+      : '';
     return `<section class="six-report" aria-label="五项核验">
       <header><strong>五项核验</strong><span>${esc(total)}</span>
         <button type="button" class="fp-mini-btn" data-six="proof" aria-expanded="${open}" aria-controls="six-why">${open?'收起依据 ↑':'查看依据 ↓'}</button></header>
+      ${confounderHtml}
       <div class="six-viz-layout">
         <div class="six-grid">${gridChecks.map(card).join('')}</div>
         ${radarHtml}
       </div>
+      ${extraChecksHtml}
       <div id="six-why" class="six-why" ${open?'':'hidden'}>
        ${evidence('参考来源',(run.referenceSource || '—')+' · '+(run.simulated?(a?'数值回放，其他项为模拟':'离线演示'):'当前采样')+' · '+(run.claimedRef || '声明未覆盖'))}
        ${a ? evidence('分批首选',a.batchTops.map(x=>x||'缺测').join(' → ')) : ''}
@@ -2049,10 +2144,10 @@
     }).join('');
 
     const metaRight = isDubias
-      ? `Dubias v2 · ${run.totalBankCompared ?? 83} 旗舰 · 有效 ${run.samplesValid}/${run.samplesRequested}`
+      ? `Dubias v2 · ${run.totalBankCompared ?? 89} 旗舰 · 有效 ${run.samplesValid}/${run.samplesRequested}`
       : `${thLabel}${run.eerPct==null?"":" · EER "+run.eerPct+"%"} · 样本 ${run.samplesValid}/${run.samplesRequested}`;
     const rankHeading = isDubias
-      ? `Top-5 · ${run.audit?'首批 ':''}Dubias 闭集（${run.totalBankCompared ?? 83}）`
+      ? `Top-5 · ${run.audit?'首批 ':''}Dubias 闭集（${run.totalBankCompared ?? 89}）`
       : `Top-5 · Pamela 分布（${run.totalBankCompared ?? 161}）`;
     const rankHeadCols = isDubias
       ? '<span>排名</span><span>候选模型</span><span>权重 / 得分</span><span>得分</span>'
@@ -2247,6 +2342,521 @@
     `;
   }
 
+  function getSpecModelCatalog() {
+    const raw = local.data?.modelProfiles?.catalog;
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  function querySpecModelGroups(rawQuery, { expandSiblingSeries = false } = {}) {
+    const catalog = getSpecModelCatalog();
+    const q = String(rawQuery || '').trim().toLowerCase();
+    const qNorm = q.replace(/[_\s]+/g, '-');
+    const fetched = Array.isArray(local.fetchedModels?.specific) ? local.fetchedModels.specific : [];
+
+    const groupEntries = (entries) => {
+      const map = new Map();
+      for (const item of entries) {
+        const key = item.family || 'other';
+        if (!map.has(key)) {
+          map.set(key, {
+            family: key,
+            label: item.seriesLabel || item.vendorName || key.toUpperCase(),
+            items: [],
+          });
+        }
+        map.get(key).items.push(item);
+      }
+      return Array.from(map.values());
+    };
+
+    if (!q) {
+      if (!expandSiblingSeries) return [];
+      // Empty + explicit ArrowDown: show top flagship models per major series
+      const perFam = new Map();
+      const picks = [];
+      for (const item of catalog) {
+        const cnt = perFam.get(item.family) || 0;
+        if (cnt < 2) {
+          perFam.set(item.family, cnt + 1);
+          picks.push(item);
+        }
+        if (picks.length >= 16) break;
+      }
+      return groupEntries(picks);
+    }
+
+    if (expandSiblingSeries) {
+      const exact = catalog.find((it) => it.id.toLowerCase() === qNorm || (it.aliases || []).some((a) => a.toLowerCase() === qNorm));
+      if (exact) {
+        return groupEntries(catalog.filter((it) => it.family === exact.family));
+      }
+    }
+
+    // 1. Check exact series keyword match (e.g. "gpt", "ds", "claude", "gemini", "qwen", "glm", "kimi", "hy", "智谱", "千问")
+    const exactSeries = catalog.filter((it) => {
+      const kws = Array.isArray(it.keywords) ? it.keywords : [];
+      return kws.some((kw) => kw.toLowerCase() === q) || String(it.family || '').toLowerCase() === q;
+    });
+
+    let matched = [];
+    if (exactSeries.length) {
+      matched = exactSeries;
+    } else {
+      const seen = new Set();
+      const pushUnique = (list) => {
+        for (const it of list) {
+          if (!seen.has(it.id)) {
+            seen.add(it.id);
+            matched.push(it);
+          }
+        }
+      };
+      // 2. Prefix matches on model ID, aliases, or series keywords (e.g. "gpt-6", "claude-op", "deep", "gem")
+      pushUnique(catalog.filter((it) => {
+        const idLow = it.id.toLowerCase();
+        const kws = Array.isArray(it.keywords) ? it.keywords : [];
+        const aliases = Array.isArray(it.aliases) ? it.aliases : [];
+        return idLow.startsWith(qNorm)
+          || aliases.some((a) => a.toLowerCase().startsWith(qNorm))
+          || kws.some((kw) => kw.toLowerCase().startsWith(q));
+      }));
+      // 3. Substring matches on model ID, displayName, seriesLabel, vendorName, or aliases (e.g. "5.5", "astra", "opus", "flash")
+      pushUnique(catalog.filter((it) => {
+        const idLow = it.id.toLowerCase();
+        const dispLow = String(it.displayName || '').toLowerCase();
+        const labelLow = String(it.seriesLabel || '').toLowerCase();
+        const vendorLow = String(it.vendorName || '').toLowerCase();
+        const aliases = Array.isArray(it.aliases) ? it.aliases : [];
+        return idLow.includes(qNorm)
+          || dispLow.includes(q)
+          || labelLow.includes(q)
+          || vendorLow.includes(q)
+          || aliases.some((a) => a.toLowerCase().includes(qNorm));
+      }));
+    }
+
+    const groups = groupEntries(matched);
+    // Merge matching endpoint-fetched models not already in catalog
+    if (fetched.length) {
+      const existing = new Set(matched.map((it) => it.id.toLowerCase()));
+      const extra = fetched
+        .filter((fid) => {
+          const fl = String(fid || '').toLowerCase();
+          return fl && !existing.has(fl) && (fl.includes(qNorm) || fl.includes(q));
+        })
+        .slice(0, 12)
+        .map((fid) => ({
+          id: fid,
+          displayName: fid,
+          family: '_fetched',
+          seriesLabel: '当前接口拉取',
+          capTag: '',
+          capTone: 'muted',
+          aliases: [],
+        }));
+      if (extra.length) {
+        groups.push({ family: '_fetched', label: '当前接口拉取', items: extra });
+      }
+    }
+    return groups;
+  }
+
+  function closeSpecModelDrawer({ immediate = false } = {}) {
+    const drawer = $('fp-spec-model-drawer');
+    const input = $('fp-spec-model');
+    clearTimeout(local.specModelDrawerCloseTimer);
+    local.specModelDrawerCloseTimer = 0;
+    const wasOpen = local.specModelDrawerOpen || (drawer && !drawer.hidden);
+    local.specModelDrawerOpen = false;
+    local.specModelActiveIdx = -1;
+    local.specModelItems = [];
+    if (input) input.setAttribute('aria-expanded', 'false');
+    if (!drawer) return;
+    drawer.dataset.open = 'false';
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    if (immediate || reduced || !wasOpen) {
+      drawer.hidden = true;
+      drawer.innerHTML = '';
+      return;
+    }
+    local.specModelDrawerCloseTimer = setTimeout(() => {
+      if (!local.specModelDrawerOpen && drawer) {
+        drawer.hidden = true;
+        drawer.innerHTML = '';
+      }
+      local.specModelDrawerCloseTimer = 0;
+    }, 200);
+  }
+
+  function syncSpecModelDrawerActive() {
+    const drawer = $('fp-spec-model-drawer');
+    if (!drawer) return;
+    const opts = drawer.querySelectorAll('.fp-spec-model-opt');
+    opts.forEach((btn, idx) => {
+      const isAct = idx === local.specModelActiveIdx;
+      btn.classList.toggle('is-active', isAct);
+      if (isAct) btn.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function openSpecModelDrawer({ expandSiblingSeries = false } = {}) {
+    const input = $('fp-spec-model');
+    const drawer = $('fp-spec-model-drawer');
+    if (!input || !drawer) return;
+    const rawVal = input.value || '';
+    const curLow = rawVal.trim().toLowerCase();
+    const groups = querySpecModelGroups(rawVal, { expandSiblingSeries });
+    if (!groups.length) {
+      closeSpecModelDrawer();
+      return;
+    }
+    const flatItems = [];
+    const checkSvg = '<svg class="fp-spec-model-opt-check" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8 3.5 3.5 6.5-7"/></svg>';
+    const html = groups.map((grp) => {
+      const head = `<div class="fp-spec-model-group-head"><span>${esc(grp.label)}</span><span class="num">${grp.items.length}</span></div>`;
+      const rows = grp.items.map((item) => {
+        const idx = flatItems.length;
+        flatItems.push(item.id);
+        const isSel = item.id.toLowerCase() === curLow;
+        const normId = item.id.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const normDisp = String(item.displayName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const subBits = [];
+        if (item.displayName && normDisp && normDisp !== normId) subBits.push(item.displayName);
+        if (Array.isArray(item.aliases) && item.aliases.length) {
+          const shortAlias = item.aliases.find((a) => a.length <= 10);
+          if (shortAlias) subBits.push(`简称 ${shortAlias}`);
+        }
+        const subHtml = subBits.length ? `<span class="fp-spec-model-opt-sub">${esc(subBits.join(' · '))}</span>` : '';
+        const capHtml = item.capTag ? `<span class="fp-badge" data-tone="${esc(item.capTone || 'muted')}">${esc(item.capTag)}</span>` : '';
+        return `
+          <button type="button" class="fp-spec-model-opt" role="option" data-spec-model-pick="${esc(item.id)}" data-spec-model-idx="${idx}" aria-selected="${String(isSel)}">
+            <span class="fp-spec-model-opt-main">
+              <span class="fp-spec-model-opt-id">${esc(item.id)}</span>
+              ${subHtml}
+            </span>
+            <span class="fp-spec-model-opt-side">${capHtml}${isSel ? checkSvg : ''}</span>
+          </button>`;
+      }).join('');
+      return head + rows;
+    }).join('');
+    clearTimeout(local.specModelDrawerCloseTimer);
+    local.specModelDrawerCloseTimer = 0;
+    const wasVisible = !drawer.hidden && drawer.dataset.open === 'true';
+    local.specModelItems = flatItems;
+    const selectedIdx = flatItems.findIndex((id) => id.toLowerCase() === curLow);
+    local.specModelActiveIdx = selectedIdx >= 0 ? selectedIdx : 0;
+    local.specModelDrawerOpen = true;
+    drawer.innerHTML = html;
+    drawer.hidden = false;
+    if (!wasVisible) {
+      drawer.dataset.open = 'false';
+      void drawer.offsetHeight;
+    }
+    drawer.dataset.open = 'true';
+    input.setAttribute('aria-expanded', 'true');
+    syncSpecModelDrawerActive();
+  }
+
+  function selectSpecModelFromDrawer(modelId, optBtn = null) {
+    const input = $('fp-spec-model');
+    const drawer = $('fp-spec-model-drawer');
+    if (drawer && optBtn) {
+      drawer.querySelectorAll('.fp-spec-model-opt[aria-selected="true"]').forEach((b) => b.setAttribute('aria-selected', 'false'));
+      optBtn.setAttribute('aria-selected', 'true');
+    }
+    if (input) input.value = modelId;
+    renderSpecificProfileBanner();
+    renderEtaBanners();
+    closeSpecModelDrawer();
+  }
+
+  function matchLocalProfile(claimedModel) {
+    const reg = local.data?.modelProfiles;
+    const list = Array.isArray(reg?.profiles) ? reg.profiles : [];
+    const raw = String(claimedModel || '').trim().toLowerCase();
+    const tail = raw.split('/').pop().split(':')[0].replace(/_/g, '-');
+    if (tail) {
+      for (const p of list) {
+        if (String(p.id || '').toLowerCase() === tail) return p;
+      }
+      for (const p of list) {
+        for (const pat of (p.patterns || [])) {
+          try {
+            if (new RegExp(pat, 'i').test(tail)) return p;
+          } catch (_) {}
+        }
+      }
+    }
+    return null;
+  }
+
+  function renderSpecificProfileBanner() {
+    const box = $('fp-spec-profile-banner');
+    if (!box) return;
+    const modelVal = ($('fp-spec-model')?.value || '').trim();
+    const proto = $('fp-spec-protocol')?.value || local.specificProtocol || 'openai';
+    const prof = matchLocalProfile(modelVal);
+    if (!prof) {
+      box.innerHTML = `
+        <div class="fp-spec-profile-head">
+          <strong>通用专项画像</strong>
+          <span class="fp-badge" data-tone="muted">未精确建档</span>
+        </div>
+        <span class="muted-label">输入常见旗舰（如 gpt-6.3-astra / gemini-4-neon / claude-opus-5.5 / ds1214 / qwen4-max）可自动匹配多模态能力分水岭与干净开销基线。</span>`;
+      return;
+    }
+    const labels = { image: '图', audio: '音', video: '视', av_sync: '音画同步', pdf: 'PDF' };
+    const caps = prof.capabilities || {};
+    const capPills = Object.entries(labels).map(([k, lbl]) => {
+      const lv = caps[k] || 'protocol_dependent';
+      const tone = lv === 'native' ? 'ok' : (lv === 'none' ? 'muted' : 'accent');
+      const txt = lv === 'native' ? `${lbl} 原生` : (lv === 'none' ? `${lbl} 无` : `${lbl} 协议依赖`);
+      return `<span class="fp-badge" data-tone="${tone}">${txt}</span>`;
+    }).join('');
+    const suggestFiles = prof.id === 'gpt-6.3-astra' && proto === 'responses' && local.specificMode === 'http';
+    const prefProto = (prof.preferredProtocols || [])[0] || '';
+    const protoHint = local.specificMode === 'http' && prefProto && !(prof.preferredProtocols || []).includes(proto)
+      ? `<span class="fp-badge" data-tone="warn">推荐协议：${esc(prefProto.toUpperCase())}</span>`
+      : '';
+    box.innerHTML = `
+      <div class="fp-spec-profile-head">
+        <strong>${esc(prof.displayName)}</strong>
+        <div class="fp-row-actions">
+          <span class="fp-badge" data-tone="accent">${esc(prof.vendorName || prof.family)}</span>
+          ${protoHint}
+          ${suggestFiles ? '<span class="fp-badge" data-tone="ok">推荐开启 Files API</span>' : ''}
+        </div>
+      </div>
+      <div class="fp-spec-cap-pills">${capPills}</div>`;
+  }
+
+  function buildBlackHoleSlot(destroyed) {
+    return `<span class="fp-bh-slot" data-destroyed="${String(Boolean(destroyed))}" aria-hidden="true"><img class="fp-bh-fallback" src="/static/blackhole-gargantua.png" alt=""></span>`;
+  }
+
+  function renderDesktopSpecificPack(desk) {
+    const box = $('fp-spec-pack-info');
+    if (!box) return;
+    const pack = desk?.specificPack;
+    if (!pack) {
+      window.BenchBlackHole?.unmount?.();
+      box.innerHTML = '点击上方按钮将在桌面生成带黑洞图标的隔离测试包（PNG/WAV/MP4/PDF + 提示词）；打开目录单独拖入媒体文件发送并判卷，完成后自动销毁，或直接删除桌面黑洞文件夹同步销毁。';
+      return;
+    }
+    const destroyed = Boolean(pack.destroyed);
+    const reqCnt = Number(pack.requiredCount ?? (pack.files || []).length);
+    const gradedCnt = Number(pack.gradedCount ?? 0);
+    const allClientUnsup = !destroyed && reqCnt > 0 && gradedCnt >= reqCnt
+      && (pack.files || []).every((f) => (pack.grades || {})[f.id]?.status === 'unsupported_by_client');
+    const reasonMap = {
+      graded_complete: { text: '全部判卷完成 · 已自动销毁桌面黑洞包', tone: 'ok' },
+      deleted_from_desktop: { text: '桌面黑洞文件已删除 · 会话已同步销毁', tone: 'warn' },
+      manual_destroy: { text: '已手动销毁桌面黑洞包', tone: 'muted' },
+      app_shutdown: { text: '应用退出已自动销毁', tone: 'muted' },
+    };
+    const statusInfo = destroyed
+      ? (reasonMap[pack.destroyedReason] || { text: '已销毁', tone: 'muted' })
+      : (allClientUnsup
+        ? { text: `已填 ${gradedCnt}/${reqCnt} · 均为客户端未支持（已保留测试包供重测）`, tone: 'warn' }
+        : { text: `运行中 · 已判 ${gradedCnt}/${reqCnt}（完成后自动销毁）`, tone: 'accent' });
+    const filesHtml = (pack.files || []).map((f) => {
+      const g = (pack.grades || {})[f.id];
+      const badge = g
+        ? `<span class="fp-badge" data-tone="${esc(g.tone || 'muted')}" title="${esc(g.detail || '')}">${esc(g.statusLabel || g.status)}</span>`
+        : `<span class="fp-badge" data-tone="muted">${destroyed ? '未回填' : '待回填'}</span>`;
+      const copyBtn = destroyed ? '' : `<button type="button" class="fp-mini-btn" data-spec-pack-copy="${esc(f.id)}">复制提示词</button>`;
+      const detailLine = (g && g.detail && (g.status === 'unsupported_by_client' || g.tone === 'alert' || g.tone === 'warn'))
+        ? `<div class="muted-label" style="font-size:11.5px;margin-top:-2px">${esc(g.detail)}</div>`
+        : '';
+      return `<div class="fp-desk-meta-row"><span><strong>${esc(f.filename)}</strong> (${Math.round((f.sizeBytes || 0) / 1024 * 10) / 10} KB)</span><div class="fp-row-actions">${copyBtn}${badge}</div></div>${detailLine}`;
+    }).join('');
+    const c5g = (pack.grades || {}).c5_canary;
+    const c5Html = c5g
+      ? `<div class="fp-desk-meta-row"><span><strong>C5 金丝雀</strong></span><span class="fp-badge" data-tone="${esc(c5g.tone || 'muted')}">${esc(c5g.detail || c5g.status)}</span></div>`
+      : '';
+    const locLabel = pack.onDesktop ? `桌面 / ${pack.folderName || ''}` : (pack.packDir || '');
+    const actionBtns = destroyed ? '' : `
+      <div class="fp-row-actions">
+        <button type="button" class="fp-mini-btn fp-bh-copy-primary" data-spec-pack-action="open">打开目录</button>
+        <button type="button" class="fp-mini-btn fp-bh-copy-primary" data-spec-pack-action="copy-batch">复制整包提示词</button>
+        <button type="button" class="fp-mini-btn fp-danger-btn" data-spec-pack-action="destroy">立即销毁</button>
+      </div>`;
+    const guideTip = destroyed ? '' : `
+      <div class="fp-bh-tip">
+        <strong>防误判提示：</strong>请勿直接拖入整个文件夹（多数桌面端如 Codex Desktop 拖文件夹仅传路径文本，不附带媒体内容）；请先点「打开目录」全选或逐个拖入具体媒体文件，再点「复制整包提示词」或各文件「复制提示词」一起发送。若桌面端禁工具时不直传 MP4/PDF，返回 unsupported 将标为「客户端未支持」，不会误判为模型降代。
+      </div>`;
+    const gradeBtn = $('fp-spec-pack-grade-btn');
+    if (gradeBtn) gradeBtn.disabled = destroyed;
+    box.innerHTML = `
+      <div class="fp-bh-head">
+        ${buildBlackHoleSlot(destroyed)}
+        <div class="fp-bh-head-meta">
+          <div class="fp-desk-meta-row">
+            <strong>黑洞测试包 #${esc(pack.sessionCode)}</strong>
+            <span class="fp-badge" data-tone="accent">${esc(pack.profileName || '')}</span>
+          </div>
+          <span class="fp-badge" data-tone="${esc(statusInfo.tone)}" style="align-self:flex-start">${esc(statusInfo.text)}</span>
+        </div>
+      </div>
+      <div class="fp-desk-meta-row">
+        <span class="muted-label" style="font-family:var(--fp-mono);font-size:12px" title="${esc(pack.packDir || '')}">${destroyed ? '原位置：' : '位置：'}${esc(locLabel)}</span>
+        ${actionBtns}
+      </div>
+      ${guideTip}
+      ${filesHtml}
+      ${c5Html}
+      ${destroyed ? '' : `<div class="muted-label">直接删除桌面该黑洞文件夹亦可立即销毁本轮会话 · 提示词文件：${esc(pack.promptSheetPath || '')}</div>`}`;
+    const bhSlot = box.querySelector('.fp-bh-slot');
+    if (bhSlot && window.BenchBlackHole) {
+      window.BenchBlackHole.mount(bhSlot, pack);
+    }
+  }
+
+  function renderSpecificResult(ident) {
+    const box = $('fp-specific-result');
+    if (!box) return;
+    const runs = ident?.specificRuns || [];
+    if (!runs.length) {
+      box.innerHTML = '<div class="muted-label" style="padding:18px 4px">尚未执行专项核验。可在左侧同时运行「特定模型多模态（M1–M5/M6）」与「上下文污染检测（C1–C6）」，或单独执行上下文污染快检。</div>';
+      return;
+    }
+    if (!local.selectedSpecificId || !runs.some((r) => r.id === local.selectedSpecificId)) {
+      local.selectedSpecificId = runs[0].id;
+    }
+    const run = runs.find((r) => r.id === local.selectedSpecificId) || runs[0];
+    const pol = run.pollution || {};
+    const mods = run.modalities || [];
+    const prim = run.primitives;
+    const { grp: curGrp, mdl: curMdl } = currentGroupModel();
+    const isPinned = Boolean(curMdl?.specificSnapshot?.runId === run.id);
+
+    const confounderText = String(run.confounderWarning || '').replace(/，当前端点并非干净原生 API——不仅影响日常对话质量与缓存计费，也可能干扰 Dubias\/Pamela 行为分布与多模态探针结果。?/g, '');
+    const confounderHtml = confounderText
+      ? `<div class="fp-spec-confounder"><strong>前置上下文污染警示：</strong>${esc(confounderText)}</div>`
+      : '';
+    const comboHtml = run.comboDiagnosis
+      ? `<div class="fp-spec-combo"><strong>组合诊断：</strong>${esc(run.comboDiagnosis)}</div>`
+      : '';
+    const snapCmp = run.snapshotCompare;
+    const snapCmpHtml = snapCmp
+      ? `<div class="fp-drift-card" data-status="${esc(snapCmp.status || 'ok')}"><span class="fp-badge" data-tone="${snapCmp.status === 'alert' ? 'alert' : 'ok'}">${esc(snapCmp.statusLabel)}</span> ${esc(snapCmp.summary)}</div>`
+      : '';
+
+    const modCardsHtml = mods.map((m) => {
+      const metaBits = [];
+      if (m.mediaDroppedSuspected) metaBits.push('疑似静默丢弃媒体');
+      if (m.filesApiCleanup) {
+        metaBits.push(m.filesApiCleanup.deleted ? 'Files API 已清理 DELETE' : (m.filesApiCleanup.uploaded ? 'Files API 清理待核' : 'Files API 未上传'));
+      }
+      if (m.httpStatus) metaBits.push(`HTTP ${m.httpStatus}`);
+      const modDetailText = String(m.detail || '').replace(
+        /(不支持该模态字段\/格式)（[^）]*）(?:（且\s*\/v1\/files\s*上传被网关拒收，无法走官方\s*file_id\s*视频链路）)?(?=，属协议\/网关未透传)/g,
+        '$1',
+      );
+      return `
+        <div class="fp-spec-item" data-tone="${esc(m.tone || 'muted')}">
+          <div class="fp-spec-item-top">
+            <strong>${esc(m.name || m.id)}</strong>
+            <span class="fp-badge" data-tone="${esc(m.tone || 'muted')}">${esc(m.statusLabel || m.status)}</span>
+          </div>
+          <div class="fp-spec-item-detail">${esc(modDetailText)}</div>
+          ${metaBits.length ? `<div class="fp-spec-item-meta num">${metaBits.map((b) => `<span>${esc(b)}</span>`).join('')}</div>` : ''}
+        </div>`;
+    }).join('');
+
+    const primHtml = prim && Array.isArray(prim.signals) && prim.signals.length ? `
+      <div class="fp-spec-item fp-spec-item-wide" data-tone="${esc(prim.tone || 'muted')}">
+        <div class="fp-spec-item-top">
+          <strong>${esc(prim.name || 'M5 原生原语')}</strong>
+          <span class="fp-badge" data-tone="${esc(prim.tone || 'muted')}">${esc((prim.protocol || '').toUpperCase())}</span>
+        </div>
+        <div class="fp-spec-prim-grid">
+          ${prim.signals.map((s) => `
+            <div class="fp-spec-prim-item" data-tone="${esc(s.tone || 'muted')}">
+              <span class="fp-spec-prim-label">${esc(s.label)}</span>
+              <span class="fp-badge fp-spec-prim-val" data-tone="${esc(s.tone || 'muted')}">${esc(s.value)}</span>
+            </div>`).join('')}
+        </div>
+      </div>` : '';
+
+    const mmSectionHtml = (mods.length || primHtml) ? `
+      <section class="fp-spec-section" aria-label="特定模型多模态能力矩阵">
+        <div class="fp-spec-section-head">
+          <strong>特定模型多模态能力矩阵</strong>
+          <span class="fp-badge" data-tone="${esc(run.capabilityTone || 'muted')}">${esc(run.capabilityLabel || '已核验')}</span>
+        </div>
+        <div class="fp-spec-grid">${modCardsHtml}${primHtml}</div>
+      </section>` : '';
+
+    const pollItems = pol.items || [];
+    const pollCardsHtml = pollItems.map((it) => {
+      const metaBits = [];
+      if (it.measuredPromptTokens != null) metaBits.push(`实测 ${it.measuredPromptTokens} tok`);
+      if (Array.isArray(it.expectedRange)) metaBits.push(`干净参考 ${it.expectedRange[0]}–${it.expectedRange[1]} tok`);
+      if (it.estimatedInjectedTokens != null && it.estimatedInjectedTokens > 0) metaBits.push(`估算注入 +${it.estimatedInjectedTokens} tok`);
+      if (it.protocolProof) metaBits.push('协议层铁证');
+      if (Array.isArray(it.unrequestedToolNames) && it.unrequestedToolNames.length) metaBits.push(`未请求工具: ${it.unrequestedToolNames.join(', ')}`);
+      if (it.hits) metaBits.push(`头${it.hits.head ? '✓' : '✗'} 中${it.hits.mid ? '✓' : '✗'} 尾${it.hits.tail ? '✓' : '✗'}`);
+      const detailText = String(it.detail || '')
+        .replace(/（注：不排除零副作用的极短温和前缀）/g, '')
+        .replace(/（超出干净上限约\s*\+\d+\s*tok(?:，[^）]+)?）/g, '');
+      return `
+        <div class="fp-spec-item" data-tone="${esc(it.tone || 'muted')}">
+          <div class="fp-spec-item-top">
+            <strong>${esc(it.name || it.id)}</strong>
+            <span class="fp-badge" data-tone="${esc(it.tone || 'muted')}">${esc(it.status)}</span>
+          </div>
+          <div class="fp-spec-item-detail">${esc(detailText)}</div>
+          ${metaBits.length ? `<div class="fp-spec-item-meta num">${metaBits.map((b) => `<span>${esc(b)}</span>`).join('')}</div>` : ''}
+        </div>`;
+    }).join('');
+
+    const pollSummaryText = String(pol.summary || '').replace(/；不排除零副作用的极短温和前缀/g, '');
+    const pollSectionHtml = pollItems.length ? `
+      <section class="fp-spec-section" aria-label="上下文纯净度体检卡">
+        <div class="fp-spec-section-head">
+          <strong>上下文纯净度体检卡（C1–C6 · 零越狱双轨）</strong>
+          <span class="fp-badge" data-tone="${esc(pol.tone || 'muted')}">${esc(pol.verdictLabel || '已核验')}</span>
+        </div>
+        <div class="muted-label">${esc(pollSummaryText)}</div>
+        <div class="fp-spec-grid">${pollCardsHtml}</div>
+      </section>` : '';
+
+    const histHtml = runs.slice(0, 6).map((r) => `
+      <button type="button" class="fp-hist-chip" data-fp-spec="${esc(r.id)}" aria-selected="${String(r.id === run.id)}">
+        <i class="fp-hist-dot" style="background:${_toneColorVar(r.tone)}"></i>${esc((r.claimedModel || '未指定').split('/').pop())} · ${esc((r.verdictLabel || '').split(' · ')[0])}${r.simulated ? ' · 模拟' : ''}
+      </button>
+    `).join('');
+
+    box.innerHTML = `
+      <div class="fp-result-top">
+        <div class="fp-result-title">
+          <span class="fp-badge" data-tone="${esc(run.tone || 'muted')}">${esc(run.verdictLabel || '专项完成')}</span>
+          <strong>${esc(run.claimedModel || '未指定模型')}</strong>
+          <span class="fp-badge" data-tone="accent">${esc((run.protocol || run.mode || '').toUpperCase())}</span>
+          ${run.hostMediated ? '<span class="fp-badge" data-tone="muted">宿主链路</span>' : ''}
+          ${run.simulated ? '<span class="fp-badge" data-tone="accent">离线演示</span>' : ''}
+        </div>
+        <div class="fp-row-actions">
+          <button type="button" class="soft-btn" id="fp-spec-snapshot-btn" data-run-id="${esc(run.id)}" ${isPinned ? 'disabled' : ''}>
+            ${isPinned ? '已存为专项快照' : '存为分组专项快照'}
+          </button>
+          <button type="button" class="fp-mini-btn" data-spec="copy">复制脱敏证据</button>
+        </div>
+      </div>
+      <div class="fp-viz-summary" data-tone="${esc(run.tone || '')}">
+        <span>${esc(run.summary || '')}</span>
+        <span class="num muted-label">${esc(run.profile?.displayName || '')} · ${run.requests || 0} 步</span>
+      </div>
+      ${confounderHtml}
+      ${comboHtml}
+      ${snapCmpHtml}
+      ${mmSectionHtml}
+      ${pollSectionHtml}
+      <div class="fp-history-bar"><span class="muted-label">最近专项：</span>${histHtml}</div>
+    `;
+  }
+
   function render(data) {
     if (!data) return;
     if (!local.data && data.useLiveHost) {
@@ -2266,7 +2876,9 @@
     renderMatrix(data.rows);
     renderIdentResult(data.identification);
     renderProbeResult(data.probeRuns, data.probeBaselines);
+    renderSpecificResult(data.identification);
     renderDesktopHarvestPanel(data.desktopHarvest);
+    renderDesktopSpecificPack(data.desktopHarvest);
     syncFormVisibility();
     if (local.bankOpen) refreshBankList();
   }
@@ -2352,6 +2964,8 @@
         groupModelId: mdl?.id || '',
         pairRunId: local.six ? ($('fp-pair-ref')?.value || '') : '',
         sixChecks: local.six && local.identMode==='http' && local.identEngine==='dubias',
+        includeSpecific: local.six && Boolean($('fp-six-inc-specific')?.checked),
+        includePollution: local.six && Boolean($('fp-six-inc-pollution')?.checked),
         profile: local.identProfile,
         protocol: $('fp-id-protocol')?.value || local.identProtocol,
         includeTokenizer: ($('fp-id-tok-select')?.value || 'on') === 'on',
@@ -2379,8 +2993,9 @@
       return;
     }
     const isIdent = scope === 'identify';
-    const btn = $(isIdent ? 'fp-id-fetch-models' : 'fp-probe-fetch-models');
-    const protocol = $(isIdent ? 'fp-id-protocol' : 'fp-protocol-select')?.value || 'openai';
+    const isSpec = scope === 'specific';
+    const btn = $(isIdent ? 'fp-id-fetch-models' : (isSpec ? 'fp-spec-fetch-models' : 'fp-probe-fetch-models'));
+    const protocol = $(isIdent ? 'fp-id-protocol' : (isSpec ? 'fp-spec-protocol' : 'fp-protocol-select'))?.value || 'openai';
     const provider = local.provider;
     const controller = new AbortController();
     local.modelController = controller;
@@ -2395,12 +3010,13 @@
     try {
       const body = await apiPost('/api/fingerprint/models', { protocol, ...httpConfig() }, controller.signal);
       if (controller.signal.aborted) throw new DOMException('Cancelled','AbortError');
-      if (provider !== local.provider || protocol !== $(isIdent ? 'fp-id-protocol' : 'fp-protocol-select').value) return;
+      const curProtoEl = $(isIdent ? 'fp-id-protocol' : (isSpec ? 'fp-spec-protocol' : 'fp-protocol-select'));
+      if (provider !== local.provider || (curProtoEl && protocol !== curProtoEl.value)) return;
       const models = Array.isArray(body.models) ? body.models : [];
       local.fetchedModels[scope] = models;
-      const picker = $(isIdent ? 'fp-id-model-picker' : 'fp-probe-model-picker');
-      const cntEl = $(isIdent ? 'fp-id-models-count' : 'fp-probe-models-count');
-      const modelInput = $(isIdent ? 'fp-id-model' : 'fp-model-input');
+      const picker = $(isIdent ? 'fp-id-model-picker' : (isSpec ? 'fp-spec-model-picker' : 'fp-probe-model-picker'));
+      const cntEl = $(isIdent ? 'fp-id-models-count' : (isSpec ? 'fp-spec-models-count' : 'fp-probe-models-count'));
+      const modelInput = $(isIdent ? 'fp-id-model' : (isSpec ? 'fp-spec-model' : 'fp-model-input'));
       if (cntEl) cntEl.textContent = `（共 ${models.length} 个${body.simulated ? ' · 离线演示' : ''}）`;
       if (picker) {
         picker.innerHTML = `<option value="">请选择该站可用模型（${models.length} 个）…</option>`
@@ -2759,6 +3375,163 @@
     }
   }
 
+  async function executeSpecific() {
+    if (local.specificRunning) return;
+    local.specificRunning = true;
+    syncFormVisibility();
+    try {
+      const isHttp = local.specificMode === 'http';
+      const { ch, grp, mdl } = currentGroupModel();
+      const body = await apiPost('/api/fingerprint/specific', {
+        mode: local.specificMode,
+        channel: ch,
+        groupId: grp?.id || '',
+        groupModelId: mdl?.id || '',
+        protocol: $('fp-spec-protocol')?.value || local.specificProtocol,
+        ...(isHttp ? httpConfig() : {}),
+        cliAgent: $('fp-spec-cli-select')?.value || local.specificCli,
+        model: $('fp-spec-model')?.value || '',
+        includeMultimodal: Boolean($('fp-spec-inc-mm')?.checked ?? true),
+        includePollution: Boolean($('fp-spec-inc-poll')?.checked ?? true),
+        includeNegativeBoundary: Boolean($('fp-spec-neg-boundary')?.checked),
+        allowFilesApi: Boolean($('fp-spec-allow-files')?.checked),
+        retentionDepth: $('fp-spec-retention-depth')?.value || 'light',
+        ...(local.data?.installed ? {} : { simScenario: $('fp-spec-sim-select')?.value || local.specificSim }),
+      });
+      if (body.run && body.run.id) local.selectedSpecificId = body.run.id;
+      if (body.overview) render(body.overview);
+      local.onToast(`专项核验完成：${body.run?.verdictLabel || '已完成'}`);
+    } catch (err) {
+      local.onToast(`专项核验失败：${err.message}`);
+    } finally {
+      local.specificRunning = false;
+      local.progress = { active: false };
+      syncFormVisibility();
+    }
+  }
+
+  async function saveSpecificSnapshot(runId) {
+    try {
+      const { ch } = currentGroupModel();
+      let { grp, mdl } = currentGroupModel();
+      const run = (local.data?.identification?.specificRuns || []).find((r) => r.id === runId);
+      if (!grp) {
+        const gRes = await apiPost('/api/fingerprint/groups', { name: '默认分组', channel: ch });
+        grp = gRes.group;
+        local.selectedGroupByChannel[ch] = grp.id;
+        local.selectedGroupId = grp.id;
+      }
+      if (!mdl) {
+        const mName = (run?.claimedModel || $('fp-spec-model')?.value || '默认模型').trim();
+        const mRes = await apiPost(`/api/fingerprint/groups/${encodeURIComponent(grp.id)}/models`, { name: mName });
+        mdl = mRes.model;
+        local.selectedModelByChannel[`${ch}::${grp.id}`] = mdl.id;
+        local.selectedGroupModelId = mdl.id;
+      }
+      const body = await apiPost('/api/fingerprint/specific/snapshot', {
+        runId,
+        channel: ch,
+        groupId: grp.id,
+        groupModelId: mdl.id,
+      });
+      if (body.overview) render(body.overview);
+      local.onToast(`已将专项能力与纯净度快照存入「${grp.name} / ${mdl.name}」`);
+    } catch (err) {
+      local.onToast(`保存专项快照失败：${err.message}`);
+    }
+  }
+
+  function setSpecPackWarn(msg) {
+    const el = $('fp-spec-pack-warn');
+    if (!el) return;
+    if (!msg) {
+      el.textContent = '';
+      el.classList.add('hidden');
+    } else {
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    }
+  }
+
+  async function generateDesktopSpecificPack() {
+    if (local.specPackBusy) return;
+    local.specPackBusy = true;
+    setSpecPackWarn('');
+    try {
+      const body = await apiPost('/api/fingerprint/specific/pack', {
+        model: $('fp-spec-model')?.value || '',
+      });
+      if (body.overview) render(body.overview);
+      if (!body.pack?.destroyed) window.BenchBlackHole?.respawn?.();
+      const where = body.pack?.onDesktop ? '桌面' : '隔离目录';
+      local.onToast(`已在${where}生成黑洞测试包 #${body.pack?.sessionCode || ''}，请点「打开目录」单独拖入媒体文件并配合提示词发送`);
+    } catch (err) {
+      local.onToast(`导出测试包失败：${err.message}`);
+    } finally {
+      local.specPackBusy = false;
+    }
+  }
+
+  async function destroyDesktopSpecificPack() {
+    setSpecPackWarn('');
+    try {
+      const body = await apiPost('/api/fingerprint/specific/pack/destroy', {});
+      if (body.overview) render(body.overview);
+      local.onToast('已销毁桌面黑洞测试包');
+    } catch (err) {
+      local.onToast(`销毁失败：${err.message}`);
+    }
+  }
+
+  async function openDesktopSpecificPack() {
+    try {
+      await apiPost('/api/fingerprint/specific/pack/open', {});
+    } catch (err) {
+      local.onToast(`无法打开目录：${err.message}`);
+    }
+  }
+
+  async function gradeDesktopSpecificReply() {
+    const text = ($('fp-spec-pack-reply')?.value || '').trim();
+    if (!text) {
+      local.onToast('请先粘贴桌面端的回复内容');
+      return;
+    }
+    setSpecPackWarn('');
+    try {
+      const body = await apiPost('/api/fingerprint/specific/pack/grade', {
+        kind: $('fp-spec-pack-kind')?.value || 'auto',
+        text,
+        model: $('fp-spec-model')?.value || '',
+      });
+      if ($('fp-spec-pack-reply')) $('fp-spec-pack-reply').value = '';
+      if (body.overview) render(body.overview);
+      if (body.allClientUnsupported) {
+        setSpecPackWarn('当前所有项均为「客户端未支持 / 未透传」，尚未获得有效模型判分；已保留测试包供你单独拖入文件重测，或改走 HTTP 通道验证。');
+      }
+      const suffix = body.autoDestroyed ? ' · 全部判卷完成，已自动销毁桌面黑洞包' : '';
+      const items = Array.isArray(body.gradedItems) ? body.gradedItems : (body.grade ? [body.grade] : []);
+      const batchN = Number(body.gradedBatchCount || items.length || 1);
+      let summaryTxt;
+      if (batchN > 1) {
+        const okN = items.filter((g) => g.status === 'native_pass' || g.status === 'boundary_consistent').length;
+        const unsupN = items.filter((g) => g.status === 'unsupported_by_client').length;
+        const failN = Math.max(0, items.length - okN - unsupN);
+        const parts = [];
+        if (okN) parts.push(`${okN} 项通过`);
+        if (unsupN) parts.push(`${unsupN} 项客户端未支持`);
+        if (failN) parts.push(`${failN} 项异常`);
+        summaryTxt = `批量判卷完成（${parts.join(' / ') || `${batchN} 项`}）`;
+      } else {
+        summaryTxt = `判卷完成：${body.grade?.statusLabel || body.grade?.status || '已完成'}`;
+      }
+      local.onToast(`${summaryTxt}${suffix}`);
+    } catch (err) {
+      setSpecPackWarn(err.message);
+      local.onToast(`未计入判卷：${err.message}`);
+    }
+  }
+
   function bind({ onToast } = {}) {
     bindProvider();
     if (typeof onToast === 'function') local.onToast = onToast;
@@ -2766,7 +3539,10 @@
       if (local.data?.identification) renderIdentResult(local.data.identification);
     });
     window.addEventListener('ab:theme-changed', () => {
-      requestAnimationFrame(() => paintRadarCanvases($('fp-ident-result')));
+      requestAnimationFrame(() => {
+        paintRadarCanvases($('fp-ident-result'));
+        window.BenchBlackHole?.refreshTheme?.();
+      });
     });
 
     document.querySelectorAll('#fp-filter-bar [data-fp-filter]').forEach((btn) => {
@@ -2877,8 +3653,151 @@
     $('fp-bank-update-btn')?.addEventListener('click', updateDubiasBank);
     $('fp-bank-rollback-btn')?.addEventListener('click', rollbackDubiasBank);
 
-    $('fp-tab-identify')?.addEventListener('click', () => { local.activeTab = 'identify'; syncFormVisibility(); syncChannelView(); });
-    $('fp-tab-probe')?.addEventListener('click', () => { local.activeTab = 'probe'; syncFormVisibility(); syncChannelView(); });
+    $('fp-tab-identify')?.addEventListener('click', () => { closeSpecModelDrawer(); local.activeTab = 'identify'; syncFormVisibility(); syncChannelView(); });
+    $('fp-tab-probe')?.addEventListener('click', () => { closeSpecModelDrawer(); local.activeTab = 'probe'; syncFormVisibility(); syncChannelView(); });
+    $('fp-tab-specific')?.addEventListener('click', () => { closeSpecModelDrawer(); local.activeTab = 'specific'; syncFormVisibility(); syncChannelView(); });
+
+    // Specific Verification Tab controls
+    $('fp-spec-mode-http')?.addEventListener('click', () => { closeSpecModelDrawer(); local.specificMode = 'http'; syncFormVisibility(); syncChannelView(); });
+    $('fp-spec-mode-cli')?.addEventListener('click', () => { closeSpecModelDrawer(); local.specificMode = 'cli'; syncFormVisibility(); syncChannelView(); });
+    $('fp-spec-mode-desktop')?.addEventListener('click', () => {
+      if (isOfflineInstalled()) {
+        local.onToast('安装版离线模式不生成桌面资产包；请显式使用 --live 或 --demo');
+        return;
+      }
+      closeSpecModelDrawer();
+      local.specificMode = 'desktop'; syncFormVisibility(); syncChannelView();
+    });
+    $('fp-spec-protocol')?.addEventListener('change', (ev) => {
+      local.specificProtocol = ev.target.value;
+      local.fetchedModels.specific = [];
+      renderSpecificProfileBanner();
+      syncFormVisibility();
+    });
+    $('fp-spec-cli-select')?.addEventListener('change', (ev) => { local.specificCli = ev.target.value; renderEtaBanners(); syncChannelView(); });
+    const specModelInput = $('fp-spec-model');
+    const specModelDrawer = $('fp-spec-model-drawer');
+    specModelInput?.addEventListener('compositionstart', () => { local.specModelComposing = true; });
+    specModelInput?.addEventListener('compositionend', () => {
+      local.specModelComposing = false;
+      renderSpecificProfileBanner();
+      renderEtaBanners();
+      openSpecModelDrawer();
+    });
+    specModelInput?.addEventListener('input', () => {
+      renderSpecificProfileBanner();
+      renderEtaBanners();
+      if (!local.specModelComposing) openSpecModelDrawer();
+    });
+    specModelInput?.addEventListener('focus', () => {
+      const val = (specModelInput.value || '').trim().toLowerCase();
+      if (!val) return;
+      const isExact = getSpecModelCatalog().some((it) => it.id.toLowerCase() === val);
+      if (!isExact) openSpecModelDrawer();
+    });
+    specModelInput?.addEventListener('keydown', (ev) => {
+      if (local.specModelComposing) return;
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        if (!local.specModelDrawerOpen) {
+          openSpecModelDrawer({ expandSiblingSeries: true });
+        } else if (local.specModelItems.length) {
+          local.specModelActiveIdx = (local.specModelActiveIdx + 1) % local.specModelItems.length;
+          syncSpecModelDrawerActive();
+        }
+      } else if (ev.key === 'ArrowUp') {
+        if (local.specModelDrawerOpen && local.specModelItems.length) {
+          ev.preventDefault();
+          local.specModelActiveIdx = (local.specModelActiveIdx - 1 + local.specModelItems.length) % local.specModelItems.length;
+          syncSpecModelDrawerActive();
+        }
+      } else if (ev.key === 'Enter') {
+        if (local.specModelDrawerOpen && local.specModelActiveIdx >= 0 && local.specModelItems[local.specModelActiveIdx]) {
+          ev.preventDefault();
+          selectSpecModelFromDrawer(local.specModelItems[local.specModelActiveIdx]);
+        }
+      } else if (ev.key === 'Escape') {
+        if (local.specModelDrawerOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeSpecModelDrawer();
+        }
+      } else if (ev.key === 'Tab') {
+        if (local.specModelDrawerOpen) closeSpecModelDrawer();
+      }
+    });
+    specModelDrawer?.addEventListener('mousedown', (ev) => {
+      if (ev.target.closest('[data-spec-model-pick]')) {
+        // Keep input focused while allowing global pointerdown press-ripple & click to complete
+        ev.preventDefault();
+      }
+    });
+    specModelDrawer?.addEventListener('click', (ev) => {
+      const opt = ev.target.closest('[data-spec-model-pick]');
+      if (!opt) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      selectSpecModelFromDrawer(opt.dataset.specModelPick, opt);
+    });
+    specModelDrawer?.addEventListener('mousemove', (ev) => {
+      const opt = ev.target.closest('[data-spec-model-idx]');
+      if (!opt) return;
+      const idx = Number(opt.dataset.specModelIdx);
+      if (Number.isInteger(idx) && idx !== local.specModelActiveIdx) {
+        local.specModelActiveIdx = idx;
+        syncSpecModelDrawerActive();
+      }
+    });
+    document.addEventListener('pointerdown', (ev) => {
+      if (!local.specModelDrawerOpen) return;
+      const wrap = specModelInput?.closest('.fp-spec-model-wrap');
+      if (wrap && !wrap.contains(ev.target)) closeSpecModelDrawer();
+    }, true);
+    $('fp-spec-fetch-models')?.addEventListener('click', () => fetchEndpointModels('specific'));
+    $('fp-spec-model-picker')?.addEventListener('change', (ev) => {
+      const val = ev.target.value;
+      if (!val) return;
+      if ($('fp-spec-model')) $('fp-spec-model').value = val;
+      renderSpecificProfileBanner();
+      local.onToast(`已选择模型 ${val}`);
+    });
+    $('fp-spec-inc-mm')?.addEventListener('change', syncFormVisibility);
+    $('fp-spec-inc-poll')?.addEventListener('change', syncFormVisibility);
+    $('fp-spec-neg-boundary')?.addEventListener('change', renderEtaBanners);
+    $('fp-spec-preset-both')?.addEventListener('click', () => {
+      if ($('fp-spec-inc-mm')) $('fp-spec-inc-mm').checked = true;
+      if ($('fp-spec-inc-poll')) $('fp-spec-inc-poll').checked = true;
+      syncFormVisibility();
+    });
+    $('fp-spec-preset-poll')?.addEventListener('click', () => {
+      if ($('fp-spec-inc-mm')) $('fp-spec-inc-mm').checked = false;
+      if ($('fp-spec-inc-poll')) $('fp-spec-inc-poll').checked = true;
+      syncFormVisibility();
+    });
+    $('fp-spec-preset-mm')?.addEventListener('click', () => {
+      if ($('fp-spec-inc-mm')) $('fp-spec-inc-mm').checked = true;
+      if ($('fp-spec-inc-poll')) $('fp-spec-inc-poll').checked = false;
+      syncFormVisibility();
+    });
+    $('fp-spec-sim-select')?.addEventListener('change', (ev) => {
+      const sc = ev.target.value;
+      local.specificSim = sc;
+      const meta = (local.data?.specificScenarios || []).find((s) => s.key === sc);
+      if (meta) {
+        if ($('fp-spec-model') && meta.model) $('fp-spec-model').value = meta.model;
+        if ($('fp-spec-protocol') && meta.protocol) {
+          $('fp-spec-protocol').value = meta.protocol;
+          local.specificProtocol = meta.protocol;
+        }
+        if ($('fp-spec-neg-boundary')) $('fp-spec-neg-boundary').checked = sc === 'claude55_boundary_spoof';
+      }
+      renderSpecificProfileBanner();
+      syncFormVisibility();
+    });
+    $('fp-spec-run-btn')?.addEventListener('click', executeSpecific);
+    $('fp-spec-cancel-btn')?.addEventListener('click', cancelActive);
+    $('fp-spec-pack-btn')?.addEventListener('click', generateDesktopSpecificPack);
+    $('fp-spec-pack-grade-btn')?.addEventListener('click', gradeDesktopSpecificReply);
 
     // Blind Identification controls
     $('fp-id-mode-http')?.addEventListener('click', () => { local.identMode = 'http'; syncFormVisibility(); syncChannelView(); });
@@ -3109,6 +4028,60 @@
         const baseBtn = ev.target.closest('#fp-save-baseline');
         if (baseBtn && !baseBtn.disabled) {
           saveBaseline(baseBtn.dataset.runId);
+          return;
+        }
+        const specChip = ev.target.closest('[data-fp-spec]');
+        if (specChip) {
+          local.selectedSpecificId = specChip.dataset.fpSpec;
+          if (local.data) renderSpecificResult(local.data.identification);
+          return;
+        }
+        const specSnapBtn = ev.target.closest('#fp-spec-snapshot-btn');
+        if (specSnapBtn && !specSnapBtn.disabled) {
+          saveSpecificSnapshot(specSnapBtn.dataset.runId);
+          return;
+        }
+        const specPackCopyBtn = ev.target.closest('[data-spec-pack-copy]');
+        if (specPackCopyBtn) {
+          const cid = specPackCopyBtn.dataset.specPackCopy;
+          const pack = local.data?.desktopHarvest?.specificPack;
+          const item = (pack?.prompts || []).find((p) => p.id === cid);
+          if (item?.prompt) {
+            copyText(item.prompt, `${item.filename} 提示词`, specPackCopyBtn);
+          } else {
+            local.onToast('当前测试包已销毁或无可用提示词');
+          }
+          return;
+        }
+        const specPackBtn = ev.target.closest('[data-spec-pack-action]');
+        const specPackAct = specPackBtn?.dataset.specPackAction;
+        if (specPackAct === 'copy-batch') {
+          const pack = local.data?.desktopHarvest?.specificPack;
+          if (pack?.batchPrompt) {
+            copyText(pack.batchPrompt, '整包 4 合 1 提示词', specPackBtn);
+          } else {
+            local.onToast('当前测试包已销毁或无整包提示词');
+          }
+          return;
+        }
+        if (specPackAct === 'destroy') {
+          destroyDesktopSpecificPack();
+          return;
+        }
+        if (specPackAct === 'open') {
+          openDesktopSpecificPack();
+          return;
+        }
+        const specCopy = ev.target.closest('[data-spec="copy"]');
+        if (specCopy) {
+          const cur = (local.data?.identification?.specificRuns || []).find((x) => x.id === local.selectedSpecificId);
+          if (cur?.evidenceJSON && navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(JSON.stringify({ sha256: cur.evidenceDigest, record: cur.evidenceJSON }, null, 2))
+              .then(() => local.onToast('已复制脱敏专项证据与摘要'))
+              .catch(() => local.onToast('复制失败，请检查剪贴板权限'));
+          } else {
+            local.onToast('当前环境不支持复制');
+          }
         }
       });
     }
@@ -3181,6 +4154,12 @@
           local.selectedRunId = runs[0].id;
           renderProbeResult(runs, local.data?.probeBaselines);
         }
+        $('page-fingerprint').scrollTop = 0;
+      } else if (target === 'fingerprint-specific') {
+        local.activeTab = 'specific';
+        local.specificMode = 'http';
+        syncFormVisibility();
+        renderSpecificResult(local.data?.identification);
         $('page-fingerprint').scrollTop = 0;
       } else if (target === 'fingerprint-desktop') {
         local.activeTab = 'identify';

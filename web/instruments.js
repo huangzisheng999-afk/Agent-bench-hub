@@ -11,9 +11,10 @@
 
   // Build once per theme change. F4's older workbench overrides still work;
   // a gauge-only file takes precedence without changing the rest of the shell.
-  function resolve(data, weather, variant, overrides, preview, intensity='moderate', season='spring') {
+  function resolve(data, weather, variant, overrides, preview, intensity='moderate', season='spring', christmas=false) {
     if (!data?.styles[weather]) return null;
     const style = structuredClone(preview?.[weather] || data.styles[weather]);
+    const snowChristmas = weather === 'snowy' && Boolean(christmas);
     for (const side of ['speed', 'context']) {
       const d = style[side];
       if (!preview?.[weather]) {
@@ -37,8 +38,8 @@
         layer.top = layer.bottom = overrides.cloud;
     }
     if (weather === 'rainy') window.BenchRain.tint(style,season);
-    if (weather === 'snowy') window.BenchSnow.tint(style,season);
-    return {style, intensity, variant, layout:data.variants[variant], cloud:data.cloud, rays:data.rays};
+    if (weather === 'snowy') window.BenchSnow.tint(style,season,snowChristmas);
+    return {style, intensity, variant, christmas:snowChristmas, layout:data.variants[variant], cloud:data.cloud, rays:data.rays};
   }
 
   // The logo has a 128-unit viewBox. Anchors belong to the arc, not to the
@@ -173,8 +174,10 @@
         const points=[edge(hi,-1),edge(hi,1),edge(lo,1),edge(lo,-1)];
         scene.push({role:'needle',kind:'polygon',fill:p.needle.color,roundTip:hi===tip,tipRadius:tipHalf,points});
       }
-      scene.push({role:'hub',kind:'circle',x:0,y:0,r:5.0,fill:p.hub.color});
-      scene.push({role:'pin',kind:'circle',x:0,y:0,r:1.75,fill:'#fbf6e8'});
+      const hubObj = {role:'hub',kind:'circle',x:0,y:0,r:p.hub.r || 5.0,fill:p.hub.color};
+      if (p.hub.stroke) { hubObj.stroke = p.hub.stroke; hubObj.width = p.hub.strokeWidth || 0.95; }
+      scene.push(hubObj);
+      scene.push({role:'pin',kind:'circle',x:0,y:0,r:p.pin?.r || 1.75,fill:p.pin?.color || '#fbf6e8'});
     }
     if (available) {
       if (clear) sunny(scene,dial,settings,p,w);
@@ -231,6 +234,16 @@
         }
         g.fillStyle=item.fill;
         g.fillText(item.value,item.x,item.y,item.max);
+        continue;
+      }
+      if (item.kind === 'custom') {
+        if (typeof item.draw === 'function') {
+          g.save();
+          g.globalAlpha = item.opacity ?? 1;
+          item.draw(g);
+          g.restore();
+          g.globalAlpha = 1;
+        }
         continue;
       }
       g.globalAlpha=item.opacity ?? 1;

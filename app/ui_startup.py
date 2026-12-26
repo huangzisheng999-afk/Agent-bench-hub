@@ -428,6 +428,13 @@ class StartupRevealOverlay:
             self._ready = True
             self._ready_ts = time.monotonic()
             self._ready_from_progress = self._last_progress
+        if self._after_id is None and self._canvas is not None:
+            gen = self._gen
+            try:
+                if self._root.winfo_exists():
+                    self._after_id = self._root.after(STARTUP_FRAME_MS, lambda g=gen: self._tick(g))
+            except tk.TclError:
+                pass
 
     def start(self, *, scale: float = 1.0, season: str | None = None,
               weather: str | None = None, live_img=None, on_done=None,
@@ -503,7 +510,9 @@ class StartupRevealOverlay:
             ry = int(self._root.winfo_rooty())
             self._shield_helper._show_shield(bg_hex, rx, ry, w, h, splash_end_img)
             self._canvas.place_forget()
-            self._root.update()
+            # Use update_idletasks() rather than re-entering full update() inside an after tick,
+            # preventing re-entrant callbacks and destroyed-widget TclErrors during startup reveal.
+            self._root.update_idletasks()
             if not self._root.winfo_exists() or self._canvas is None or not self._canvas.winfo_exists():
                 return None
             live = _capture_hwnd_rgb(int(self._root.winfo_id()), w, h)

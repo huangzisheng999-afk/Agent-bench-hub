@@ -41,7 +41,8 @@ def main():
             continue
         data = git("show", ":" + name)
         if name in expected:
-            if hashlib.sha256(data).hexdigest() != banks[Path(name).name]:
+            rel_key = name[len("app/data/"):]
+            if hashlib.sha256(data).hexdigest() != banks.get(rel_key, banks.get(Path(name).name)):
                 problems.append(name)
         elif name.startswith("app/data/") and name.endswith((".bin", ".json")):
             problems.append(name)
