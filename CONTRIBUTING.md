@@ -10,7 +10,7 @@
 python.exe -X utf8 tools/build_installer.py --skip-host
 ```
 
-安装包构建输出到已被 Git 忽略的 `dist/`。测试需要可用的本机回环端口，不需要供应商密钥。发布检查读取 Git 暂存区而非工作区，检查常见隐私文件、疑似密钥和 6 份参考数据的 SHA-256，不能代替人工审查。更新数据时请一并核对来源、许可、摘要和回归结果。CI 另外使用 Node.js 做语法检查，并编译原生窗口；发布工作流在 `v*` 标签上附加安装包与校验文件。
+安装包构建输出到已被 Git 忽略的 `dist/`。测试需要可用的本机回环端口，不需要供应商密钥。发布检查读取 Git 暂存区而非工作区，检查常见隐私文件、疑似密钥和 9 份参考数据的 SHA-256（见 `tools/banks.json`），不能代替人工审查。更新数据时请一并核对来源、许可、摘要和回归结果。CI 另外使用 Node.js 做语法检查，并编译原生窗口；发布工作流在 `v*` 标签上附加安装包与校验文件。
 
 ## 图标规范与测试验收要求
 
@@ -40,9 +40,9 @@ python.exe -X utf8 tools/build_installer.py --skip-host
 - `run_demo.py` 决定启动模式，`backend_server.py` 组织临时会话、API、WebSocket 与前端资源。
 - `version.py` 保存版本号；`installer_support.py` 提供安装包下载入口与桌面快捷方式创建；`tools/build_installer.py` 与 `installer/AgentBenchInstaller.cs` 生成 Windows 安装包。界面侧边栏提供「下载安装包」和「创建桌面快捷方式」入口。
 - `app/offline_fixtures.py` 提供模拟数据。添加客户端时，把真实日志裁减成最小的虚构示例，勿提交日志原件。
-- `app/live_agents.py`、`app/live_monitor.py`、`app/bench_core.py` 负责日志适配、指标与模型配置。
-- `provider_presets.py` 统一管理供应商地址、密钥与存储槽；`app/probe_runner.py`、`app/model_identifier.py`、`app/six_checks.py` 负责请求、匹配与判分。
-- `web/` 包含界面；`host/` 是可选的 Windows 原生窗口。界面改动请附带离线截图，并验证窄窗口和键盘操作。
+- `app/live_agents.py`、`app/live_monitor.py`、`app/bench_core.py`、`app/agent_discovery/` 负责通用 Agent 发现、日志适配、指标与模型配置。
+- `provider_presets.py` 统一管理用户自定义接口配置、密钥与凭据存储；`app/tls_http.py` 负责严格 TLS 校验；`app/probe_runner.py`、`app/model_identifier.py`、`app/six_checks.py`、`app/specific_probes.py`、`app/media_oracles.py`、`app/context_pollution.py` 负责请求、盲测匹配、多模态与上下文污染探针及判分。
+- `web/` 包含界面（含 `web/discovery.js` 通用发现设置、`web/blackhole.js` 桌面黑洞、`web/snow.js` 雪天与圣诞装扮）；`host/` 是可选的 Windows 原生窗口。界面改动请附带离线截图，并验证窄窗口和键盘操作。
 
 ## 可选配置
 
