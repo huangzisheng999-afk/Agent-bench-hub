@@ -657,25 +657,47 @@ def verify_release_artifacts(
         if stale_records:
             errors.append(f'Stale dist-info RECORD launcher entries found ({len(stale_records)}): {stale_records[:6]}')
 
-        # Deep host-path leak scan across ALL archive entries (binaries & text, UTF-8 & UTF-16LE)
-        host_markers: list[tuple[str, bytes]] = []
-        raw_patterns = ['agent-bench-stage-']
-        for env_val in (os.environ.get('USERPROFILE'), str(Path.home()), str(ROOT), str(Path(sys.executable).parent)):
-            if env_val and len(env_val) >= 6:
-                norm = env_val.rstrip('\\/')
-                for variant in (norm, norm.replace('\\', '/'), norm.replace('\\', '\\\\')):
-                    if variant not in raw_patterns:
-                        raw_patterns.append(variant)
-        for pat in raw_patterns:
-            low = pat.lower()
-            host_markers.append((pat, low.encode('utf-8', errors='ignore')))
-            host_markers.append((pat + ' (utf-16le)', low.encode('utf-16le', errors='ignore')))
+        # Deep host-path leak scan across archive entries (binaries & text, UTF-8 & UTF-16LE).
+        # Separate build-specific markers (checked against every file, including binaries) from
+        # generic USERPROFILE/HOME markers: official prebuilt Python/PyPI native extensions
+        # (.pyd/.dll under python/) compiled on GitHub Actions can embed upstream toolchain
+        # paths under the generic runneradmin profile (e.g. .cargo/registry/src), colliding with CI's USERPROFILE.
+        def _expand_markers(values: list[str]) -> list[tuple[str, bytes]]:
+            patterns: list[str] = []
+            for env_val in values:
+                if env_val and len(env_val) >= 6:
+                    norm = env_val.rstrip('\\/')
+                    for variant in (norm, norm.replace('\\', '/'), norm.replace('\\', '\\\\')):
+                        if variant not in patterns:
+                            patterns.append(variant)
+            markers: list[tuple[str, bytes]] = []
+            for pat in patterns:
+                low = pat.lower()
+                markers.append((pat, low.encode('utf-8', errors='ignore')))
+                markers.append((pat + ' (utf-16le)', low.encode('utf-16le', errors='ignore')))
+            return markers
+
+        strict_markers = _expand_markers([
+            'agent-bench-stage-',
+            str(ROOT),
+            str(Path(sys.executable).parent),
+        ])
+        home_markers = _expand_markers([
+            os.environ.get('USERPROFILE') or '',
+            str(Path.home()),
+        ])
 
         path_leaks: list[str] = []
         for n in sorted(names):
+            n_low = n.lower()
+            is_prebuilt_python_native_bin = (
+                n_low.startswith('python/')
+                and n_low.endswith(('.pyd', '.dll'))
+            )
+            markers = strict_markers if is_prebuilt_python_native_bin else (strict_markers + home_markers)
             raw = archive.read(n)
             raw_lower = raw.lower()
-            for label, needle in host_markers:
+            for label, needle in markers:
                 if needle and needle in raw_lower:
                     path_leaks.append(f'{n} ({label})')
                     break

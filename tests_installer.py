@@ -2084,3 +2084,79 @@ def test_installer_setup_gui_contract_and_non_system_drive_validation(tmp_path):
             info = json.loads((nonsys_target / 'install-info.json').read_text('utf-8'))
             assert Path(info['installDir']).resolve() == nonsys_target.resolve()
             assert Path(info['shortcut']).resolve() == shortcut.resolve()
+
+
+def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    spec = importlib.util.spec_from_file_location('build_installer_mod', ROOT / 'tools' / 'build_installer.py')
+    assert spec is not None and spec.loader is not None
+    build_installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_installer)
+
+    fake_home = str(tmp_path / 'runneradmin-profile')
+    monkeypatch.setenv('USERPROFILE', fake_home)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: Path(fake_home)))
+
+    def _make_bundle(name: str, extra_entries: dict[str, bytes]):
+        setup = tmp_path / f'{name}.exe'
+        portable = tmp_path / f'{name}.zip'
+        checksums = tmp_path / f'{name}.SHA256SUMS.txt'
+        setup.write_bytes(b'MZ-stub-installer')
+        required = {
+            'install-manifest.json': json.dumps({'version': '1.2.0', 'embeddedPython': False}).encode('utf-8'),
+            'run_demo.py': b'print("ok")\n',
+            'backend_server.py': b'pass\n',
+            'app/agent_registry.py': b'pass\n',
+            'app/bench_core.py': b'pass\n',
+            'app/tls_http.py': b'pass\n',
+            'app/agent_discovery/__init__.py': b'pass\n',
+            'app/agent_discovery/resolver.py': b'pass\n',
+            'app/agent_discovery/validation.py': b'pass\n',
+            'app/agent_discovery/catalog.py': b'pass\n',
+            'web/index.html': b'<!doctype html>',
+            'web/app.js': b'// ok',
+            'web/discovery.js': b'// ok',
+            'requirements.txt': b'fastapi\n',
+            'version.py': b'APP_VERSION = "1.2.0"\n',
+        }
+        required.update(extra_entries)
+        with ZipFile(portable, 'w') as zf:
+            for arc, payload in required.items():
+                zf.writestr(arc, payload)
+        checksums.write_text(
+            f'{build_installer._sha256(setup)}  {setup.name}\n'
+            f'{build_installer._sha256(portable)}  {portable.name}\n',
+            encoding='utf-8',
+        )
+        return setup, portable, checksums
+
+    fake_home_bytes = fake_home.encode('utf-8')
+    # Upstream prebuilt PyPI .pyd carrying Rust/CI runneradmin .cargo path must pass.
+    setup, portable, checksums = _make_bundle('ok-upstream-pyd', {
+        'python/Lib/site-packages/pydantic_core/_pydantic_core.cp314-win_amd64.pyd': (
+            b'\x00' + fake_home_bytes + b'\\.cargo\\registry\\src\\pyo3\\src\\conversion.rs\x00'
+        ),
+    })
+    res = build_installer.verify_release_artifacts(
+        setup, portable, checksums, expected_version='1.2.0', require_embedded_python=False)
+    assert res['ok'] is True
+
+    # Leaking USERPROFILE into any non-binary or app file must still fail.
+    setup, portable, checksums = _make_bundle('bad-app-home-leak', {
+        'app/leaked.py': b'HOME = r"' + fake_home_bytes + b'\\secret"\n',
+    })
+    with pytest.raises(SystemExit) as exc_info:
+        build_installer.verify_release_artifacts(
+            setup, portable, checksums, expected_version='1.2.0', require_embedded_python=False)
+    assert 'app/leaked.py' in str(exc_info.value)
+
+    # Leaking staging/repo path even into a .pyd binary must still fail.
+    setup, portable, checksums = _make_bundle('bad-pyd-stage-leak', {
+        'python/Lib/site-packages/foo/bar.pyd': b'\x00D:\\build\\agent-bench-stage-xyz\\foo\x00',
+    })
+    with pytest.raises(SystemExit) as exc_info:
+        build_installer.verify_release_artifacts(
+            setup, portable, checksums, expected_version='1.2.0', require_embedded_python=False)
+    assert 'bar.pyd' in str(exc_info.value)
+
