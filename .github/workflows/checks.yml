@@ -135,25 +135,27 @@ jobs:
           if (-not (Test-Path (Join-Path $desktopDir 'Agent Bench.lnk'))) { throw 'Desktop shortcut missing' }
 
           $bundledPy = Join-Path $installDir 'python\python.exe'
-          $smokePsi = New-Object System.Diagnostics.ProcessStartInfo
-          $smokePsi.FileName = $bundledPy
-          $smokePsi.Arguments = "-E -s -X utf8 `"$(Join-Path $installDir 'run_demo.py')`" --installed --smoke"
-          $smokePsi.WorkingDirectory = $installDir
-          $smokePsi.UseShellExecute = $false
-          $smokePsi.RedirectStandardOutput = $true
-          $smokePsi.RedirectStandardError = $true
-          $smokePsi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
-          $smokePsi.EnvironmentVariables['USERPROFILE'] = $userRoot
-          $smokePsi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $userRoot 'AppData\Local'
-          $smokePsi.EnvironmentVariables['APPDATA'] = Join-Path $userRoot 'AppData\Roaming'
-          $smokePsi.EnvironmentVariables['TEMP'] = $tmpDir
-          $smokePsi.EnvironmentVariables['TMP'] = $tmpDir
-          $smoke = [System.Diagnostics.Process]::Start($smokePsi)
-          $out = $smoke.StandardOutput.ReadToEnd()
-          $err = $smoke.StandardError.ReadToEnd()
-          $smoke.WaitForExit(45000) | Out-Null
-          if ($smoke.ExitCode -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "Smoke failed: $out $err" }
-          Write-Host "CLEAN_USER_E2E_SMOKE: $out"
+          foreach ($mode in @('--installed', '--demo', '--live')) {
+            $smokePsi = New-Object System.Diagnostics.ProcessStartInfo
+            $smokePsi.FileName = $bundledPy
+            $smokePsi.Arguments = "-E -s -X utf8 `"$(Join-Path $installDir 'run_demo.py')`" $mode --smoke"
+            $smokePsi.WorkingDirectory = $installDir
+            $smokePsi.UseShellExecute = $false
+            $smokePsi.RedirectStandardOutput = $true
+            $smokePsi.RedirectStandardError = $true
+            $smokePsi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+            $smokePsi.EnvironmentVariables['USERPROFILE'] = $userRoot
+            $smokePsi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $userRoot 'AppData\Local'
+            $smokePsi.EnvironmentVariables['APPDATA'] = Join-Path $userRoot 'AppData\Roaming'
+            $smokePsi.EnvironmentVariables['TEMP'] = $tmpDir
+            $smokePsi.EnvironmentVariables['TMP'] = $tmpDir
+            $smoke = [System.Diagnostics.Process]::Start($smokePsi)
+            $out = $smoke.StandardOutput.ReadToEnd()
+            $err = $smoke.StandardError.ReadToEnd()
+            $smoke.WaitForExit(45000) | Out-Null
+            if ($smoke.ExitCode -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "Smoke ($mode) failed: $out $err" }
+            Write-Host "CLEAN_USER_E2E_SMOKE ($mode): $out"
+          }
 
           # Normal installed startup discovers local agents; smoke alone does not.
           $port = 54321

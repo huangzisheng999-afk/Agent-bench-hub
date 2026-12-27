@@ -1,16 +1,17 @@
-name: Release Agent Bench 1.2.0
+name: Release Agent Bench
 on:
   workflow_dispatch:
   push:
     tags: ['v*']
 permissions:
   contents: write
+env:
+  PYTHONUTF8: '1'
+  APP_VERSION: '1.2.1'
 jobs:
   windows-build:
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,6 +24,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Verify workflow APP_VERSION matches version.py
+        run: python -c "import os, version; assert version.APP_VERSION == os.environ['APP_VERSION'], (version.APP_VERSION, os.environ['APP_VERSION'])"
       - name: Install repo test dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: Stage managed Python 3.14 x64 at the trusted standard location
@@ -83,10 +86,10 @@ jobs:
         run: python tools/build_installer.py --with-embedded-python
       - uses: actions/upload-artifact@v4
         with:
-          name: AgentBench-1.2.0-release-assets
+          name: AgentBench-${{ env.APP_VERSION }}-release-assets
           path: |
-            dist/AgentBench-Setup-1.2.0-win-x64.exe
-            dist/AgentBench-1.2.0-win-x64.zip
+            dist/AgentBench-Setup-${{ env.APP_VERSION }}-win-x64.exe
+            dist/AgentBench-${{ env.APP_VERSION }}-win-x64.zip
             dist/SHA256SUMS.txt
 
   clean-user-e2e:
@@ -94,18 +97,21 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - name: Download release installer only (zero-source clean machine)
+      - name: Download release assets only (zero-source clean machine)
         uses: actions/download-artifact@v4
         with:
-          name: AgentBench-1.2.0-release-assets
+          name: AgentBench-${{ env.APP_VERSION }}-release-assets
           path: release-drop
-      - name: Verify Setup.exe installs and runs with zero host Python
+      - name: Verify Setup.exe and Portable ZIP run cleanly with zero host Python
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $setup = Get-Item 'release-drop/AgentBench-Setup-1.2.0-win-x64.exe'
+          $ver = $env:APP_VERSION
+          $setup = Get-Item "release-drop/AgentBench-Setup-$ver-win-x64.exe"
+          $portableZip = Get-Item "release-drop/AgentBench-$ver-win-x64.zip"
           $cleanRoot = 'C:\CleanReleaseE2E'
           $installDir = Join-Path $cleanRoot 'App'
+          $portableDir = Join-Path $cleanRoot 'Portable'
           $desktopDir = Join-Path $cleanRoot 'Desktop'
           $userRoot = Join-Path $cleanRoot 'User'
           $tmpDir = Join-Path $cleanRoot 'Temp'
@@ -131,26 +137,33 @@ jobs:
           $proc.WaitForExit(180000) | Out-Null
           if ($proc.ExitCode -ne 0) { throw "Release installer clean install failed rc=$($proc.ExitCode)" }
 
-          $bundledPy = Join-Path $installDir 'python\python.exe'
-          $smokePsi = New-Object System.Diagnostics.ProcessStartInfo
-          $smokePsi.FileName = $bundledPy
-          $smokePsi.Arguments = "-E -s -X utf8 `"$(Join-Path $installDir 'run_demo.py')`" --installed --smoke"
-          $smokePsi.WorkingDirectory = $installDir
-          $smokePsi.UseShellExecute = $false
-          $smokePsi.RedirectStandardOutput = $true
-          $smokePsi.RedirectStandardError = $true
-          $smokePsi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
-          $smokePsi.EnvironmentVariables['USERPROFILE'] = $userRoot
-          $smokePsi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $userRoot 'AppData\Local'
-          $smokePsi.EnvironmentVariables['APPDATA'] = Join-Path $userRoot 'AppData\Roaming'
-          $smokePsi.EnvironmentVariables['TEMP'] = $tmpDir
-          $smokePsi.EnvironmentVariables['TMP'] = $tmpDir
-          $smoke = [System.Diagnostics.Process]::Start($smokePsi)
-          $out = $smoke.StandardOutput.ReadToEnd()
-          $err = $smoke.StandardError.ReadToEnd()
-          $smoke.WaitForExit(45000) | Out-Null
-          if ($smoke.ExitCode -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "Release smoke failed: $out $err" }
-          Write-Host "RELEASE_CLEAN_USER_E2E_OK: $out"
+          function Invoke-CleanSmoke([string]$appDir, [string]$mode) {
+            $bundledPy = Join-Path $appDir 'python\python.exe'
+            $smokePsi = New-Object System.Diagnostics.ProcessStartInfo
+            $smokePsi.FileName = $bundledPy
+            $smokePsi.Arguments = "-E -s -X utf8 `"$(Join-Path $appDir 'run_demo.py')`" $mode --smoke"
+            $smokePsi.WorkingDirectory = $appDir
+            $smokePsi.UseShellExecute = $false
+            $smokePsi.RedirectStandardOutput = $true
+            $smokePsi.RedirectStandardError = $true
+            $smokePsi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+            $smokePsi.EnvironmentVariables['USERPROFILE'] = $userRoot
+            $smokePsi.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $userRoot 'AppData\Local'
+            $smokePsi.EnvironmentVariables['APPDATA'] = Join-Path $userRoot 'AppData\Roaming'
+            $smokePsi.EnvironmentVariables['TEMP'] = $tmpDir
+            $smokePsi.EnvironmentVariables['TMP'] = $tmpDir
+            $smoke = [System.Diagnostics.Process]::Start($smokePsi)
+            $out = $smoke.StandardOutput.ReadToEnd()
+            $err = $smoke.StandardError.ReadToEnd()
+            $smoke.WaitForExit(45000) | Out-Null
+            if ($smoke.ExitCode -ne 0 -or $out -notmatch 'SMOKE_OK') { throw "Release smoke ($appDir $mode) failed: $out $err" }
+            Write-Host "RELEASE_CLEAN_USER_E2E_OK ($appDir $mode): $out"
+          }
+
+          Invoke-CleanSmoke $installDir '--installed'
+          Expand-Archive -Path $portableZip.FullName -DestinationPath $portableDir -Force
+          Invoke-CleanSmoke $portableDir '--demo'
+          Invoke-CleanSmoke $portableDir '--live'
 
   publish-release:
     needs: [windows-build, clean-user-e2e]
@@ -162,15 +175,15 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: AgentBench-1.2.0-release-assets
+          name: AgentBench-${{ env.APP_VERSION }}-release-assets
           path: dist
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: Agent Bench 1.2.0
-          body_path: RELEASE_NOTES_1.2.0.md
+          name: Agent Bench ${{ env.APP_VERSION }}
+          body_path: RELEASE_NOTES_${{ env.APP_VERSION }}.md
           files: |
-            dist/AgentBench-Setup-1.2.0-win-x64.exe
-            dist/AgentBench-1.2.0-win-x64.zip
+            dist/AgentBench-Setup-${{ env.APP_VERSION }}-win-x64.exe
+            dist/AgentBench-${{ env.APP_VERSION }}-win-x64.zip
             dist/SHA256SUMS.txt
           generate_release_notes: false

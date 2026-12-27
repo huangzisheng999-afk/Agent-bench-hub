@@ -14,7 +14,6 @@ import os
 import sys
 import tempfile
 import time
-import tkinter as tk
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -839,6 +838,8 @@ def _capture_window(app, path):
 
 
 def main():
+    import tkinter as tk
+
     screenshot = '--no-screenshot' not in sys.argv
     run = build_fixture()
     from app import BenchApp

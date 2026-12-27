@@ -319,3 +319,32 @@ def test_run_demo_defaults_to_live_and_supports_demo_flag():
     assert 'use_live_host = not (args.demo or args.capture or args.smoke)' in src
 
 
+def test_demo_and_live_startup_work_without_tkinter_embedded_python():
+    """Embedded Python 3.14 x64 does not ship tkinter; portable --demo and --live must not fail."""
+    import subprocess
+    code = (
+        "import sys\n"
+        "sys.modules['tkinter'] = None\n"
+        f"sys.path.insert(0, {str(DEMO)!r})\n"
+        f"sys.path.insert(0, {str(DEMO / 'app' / 'tests')!r})\n"
+        f"sys.path.insert(0, {str(DEMO / 'app')!r})\n"
+        "import ui_smoke as fx\n"
+        "assert hasattr(fx, 'build_fixture') and hasattr(fx, 'live_fixture')\n"
+        "from backend_server import BenchBackendState\n"
+        "s = BenchBackendState(use_live_host=False, initial_season='winter', "
+        "initial_weather='snowy', auto_weather=False, allow_geo_sync=False, installed=False)\n"
+        "try:\n"
+        "    assert s.build_monitor_payload()['view'] is not None\n"
+        "finally:\n"
+        "    s.stop()\n"
+        "print('NO_TKINTER_OK')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, '-B', '-X', 'utf8', '-c', code],
+        cwd=str(DEMO), capture_output=True, text=True, timeout=30,
+    )
+    assert res.returncode == 0, res.stdout + '\n' + res.stderr
+    assert 'NO_TKINTER_OK' in res.stdout
+
+
+
