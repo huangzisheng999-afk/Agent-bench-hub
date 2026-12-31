@@ -1306,6 +1306,24 @@ def _direct(path):
     return not (stat.S_ISLNK(st.st_mode) or getattr(st,'st_file_attributes',0)&0x400)
 
 
+def _direct_chain(path: Path) -> bool:
+    """Verify neither path nor any existing ancestor is a symlink or NTFS junction/reparse point."""
+    cur = Path(os.path.abspath(path))
+    seen: set[str] = set()
+    while True:
+        key = os.path.normcase(str(cur))
+        if key in seen:
+            return False
+        seen.add(key)
+        if os.path.lexists(cur):
+            if not _direct(cur):
+                return False
+        parent = cur.parent
+        if parent == cur:
+            return True
+        cur = parent
+
+
 def _identity(path):
     if not _direct(path):
         raise ValueError('不处理链接或重解析点')
@@ -1336,10 +1354,13 @@ def _enroll_pack(target,code,filenames):
 
 def owned_pack(pack,*,intact=True):
     try:
-        path=Path(pack['packDir']).absolute()
+        raw_path=Path(pack['packDir'])
+        if not _direct_chain(raw_path):
+            return False
+        path=raw_path.resolve()
         with _PACK_LOCK:
             rec=_PACKS.get(path)
-            if (not rec or rec['session']!=pack['sessionCode'] or path.resolve()!=path
+            if (not rec or rec['session']!=pack['sessionCode'] or not _direct_chain(path)
                     or rec['identity']!=_identity(path)):
                 return False
             return not intact or all(_fingerprint(path/n)==sig for n,sig in rec['manifest'].items())
@@ -1351,7 +1372,10 @@ def destroy_desktop_specific_pack(pack_dir: str | Path, *, expected_code: str = 
     """A marker alone never grants deletion authority. Fail closed on ANY unknown file."""
     if not pack_dir:
         return False
-    target=Path(pack_dir).absolute()
+    raw_target=Path(pack_dir)
+    if not _direct_chain(raw_target):
+        return False
+    target=raw_target.resolve()
     with _PACK_LOCK:
         rec=_PACKS.get(target)
         if not rec or (expected_code and rec['session']!=expected_code):
@@ -1405,11 +1429,13 @@ def build_desktop_specific_pack(
     else:
         pack_dir = Path(output_dir)
         on_desktop = False
-    if pack_dir.is_symlink() or getattr(pack_dir,'is_junction',lambda:False)():
+    if pack_dir.is_symlink() or getattr(pack_dir,'is_junction',lambda:False)() or not _direct_chain(pack_dir):
         raise ValueError('测试包目标不得是链接')
     pack_dir.mkdir(parents=True,exist_ok=True)
-    pack_dir=pack_dir.absolute()
-    if pack_dir.resolve()!=pack_dir or not _direct(pack_dir) or any(pack_dir.iterdir()):
+    if not _direct_chain(pack_dir):
+        raise ValueError('测试包需要未使用的空目录，不能覆盖内容或使用联接')
+    pack_dir=pack_dir.resolve()
+    if not _direct_chain(pack_dir) or any(pack_dir.iterdir()):
         raise ValueError('测试包需要未使用的空目录，不能覆盖内容或使用联接')
 
     # Write hidden safety ownership marker so destroy_desktop_specific_pack only deletes genuine packs

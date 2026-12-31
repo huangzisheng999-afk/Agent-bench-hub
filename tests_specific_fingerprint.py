@@ -1060,6 +1060,48 @@ def test_workbuddy_bundled_cli_and_shebang_prefix(tmp_path):
         assert rt_ok is True and len(prefix) == 2 and prefix[1] == str(cb_script)
 
 
+def test_desktop_pack_allows_windows_short_path_but_rejects_junction(tmp_path):
+    """Windows 8.3 short-name ancestors (e.g. RUNNER~1) must succeed, while junctions fail closed."""
+    import os
+    long_parent = tmp_path / 'runneradmin-long-profile-dir'
+    long_parent.mkdir(parents=True, exist_ok=True)
+    base_for_pack = long_parent
+    if os.name == 'nt':
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(long_parent), buf, len(buf))
+        if n > 0 and buf.value:
+            base_for_pack = Path(buf.value)
+
+    target = base_for_pack / 'pack-short-ok'
+    pack = SP.build_desktop_specific_pack(
+        claimed_model='gpt-6.3-astra', output_dir=target, include_modalities=('image',),
+    )
+    assert SP.owned_pack(pack) is True
+    assert SP.destroy_desktop_specific_pack(target, expected_code=pack['sessionCode']) is True
+    assert not target.exists()
+
+    if os.name == 'nt':
+        import subprocess
+        real_dir = tmp_path / 'real-dest'
+        real_dir.mkdir()
+        junc_dir = tmp_path / 'junc-parent'
+        mk = subprocess.run(
+            ['cmd', '/c', 'mklink', '/J', str(junc_dir), str(real_dir)],
+            capture_output=True, text=True,
+        )
+        if mk.returncode == 0:
+            try:
+                with pytest.raises(ValueError):
+                    SP.build_desktop_specific_pack(
+                        claimed_model='gpt-6.3-astra',
+                        output_dir=junc_dir / 'pack-via-junction',
+                        include_modalities=('image',),
+                    )
+            finally:
+                subprocess.run(['cmd', '/c', 'rmdir', str(junc_dir)], capture_output=True)
+
+
 
 
 

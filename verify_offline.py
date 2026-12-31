@@ -14,7 +14,7 @@ def main():
     if not node:
         raise SystemExit('Node.js 24 is required by the offline UI tests')
     with tempfile.TemporaryDirectory(prefix='bench-offline-') as temp:
-        root = Path(temp)
+        root = Path(temp).resolve()
         env = {k:os.environ[k] for k in ('SystemRoot','WINDIR','COMSPEC','PATHEXT','ProgramFiles',
                'ProgramFiles(x86)','ProgramData','SYSTEMDRIVE','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS')
                if k in os.environ}
