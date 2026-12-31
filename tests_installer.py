@@ -2133,10 +2133,16 @@ def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(t
         return setup, portable, checksums
 
     fake_home_bytes = fake_home.encode('utf-8')
-    # Upstream prebuilt PyPI .pyd carrying Rust/CI runneradmin .cargo path must pass.
+    # Upstream prebuilt PyPI .pyd / NumPy wheel build metadata carrying generic CI runneradmin profile must pass.
     setup, portable, checksums = _make_bundle('ok-upstream-pyd', {
         'python/Lib/site-packages/pydantic_core/_pydantic_core.cp314-win_amd64.pyd': (
             b'\x00' + fake_home_bytes + b'\\.cargo\\registry\\src\\pyo3\\src\\conversion.rs\x00'
+        ),
+        'python/Lib/site-packages/numpy-2.5.0.dist-info/DELVEWHEEL': (
+            b'{"path": "' + fake_home_bytes.replace(b'\\', b'\\\\') + b'"}'
+        ),
+        'python/Lib/site-packages/numpy/__config__.py': (
+            b'BUILD_DIR = r"' + fake_home_bytes + b'\\AppData\\Local\\Temp\\cibw"\n'
         ),
     })
     res = build_installer.verify_release_artifacts(

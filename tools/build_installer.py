@@ -690,11 +690,15 @@ def verify_release_artifacts(
         path_leaks: list[str] = []
         for n in sorted(names):
             n_low = n.lower()
-            is_prebuilt_python_native_bin = (
+            is_upstream_prebuilt_artifact = (
                 n_low.startswith('python/')
-                and n_low.endswith(('.pyd', '.dll'))
+                and (
+                    n_low.endswith(('.pyd', '.dll'))
+                    or n_low.endswith('.dist-info/delvewheel')
+                    or n_low == 'python/lib/site-packages/numpy/__config__.py'
+                )
             )
-            markers = strict_markers if is_prebuilt_python_native_bin else (strict_markers + home_markers)
+            markers = strict_markers if is_upstream_prebuilt_artifact else (strict_markers + home_markers)
             raw = archive.read(n)
             raw_lower = raw.lower()
             for label, needle in markers:
