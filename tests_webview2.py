@@ -319,6 +319,141 @@ def test_run_demo_defaults_to_live_and_supports_demo_flag():
     assert 'use_live_host = not (args.demo or args.capture or args.smoke)' in src
 
 
+def test_antigravity_effective_context_checkpoint_and_series(tmp_path, monkeypatch):
+    import json
+    import live_agents as LA
+    import live_monitor as LM
+
+    agy_root = tmp_path / 'agy'
+    agy_root.mkdir(parents=True, exist_ok=True)
+    adapter = LA.Adapter(
+        'antigravity', 'Antigravity', ('Antigravity.exe',),
+        '.gemini/antigravity', 'cobalt', root=agy_root,
+        sessions_subdir='brain',
+        session_glob='*/.system_generated/logs/transcript.jsonl',
+    )
+    monkeypatch.delenv('AGY_CLI_AUTO_COMPACT_OVERRIDE', raising=False)
+    monkeypatch.delenv('AGENT_BENCH_HOME', raising=False)
+
+    # 1. No hardcoded host/model cap when unconfigured; real config & env overrides apply accurately
+    assert LA.resolve_context_window(adapter, 'gemini-4-neon-xhigh') == (None, 'unknown')
+    assert LA.infer_context_window(adapter, 'gemini-4-hydrogen-tiered-high') is None
+
+    (agy_root / 'config.json').write_text(
+        json.dumps({'userSettings': {'contextWindow': 1_048_576}}),
+        encoding='utf-8',
+    )
+    assert LA.resolve_context_window(adapter, 'gemini-4-neon-xhigh') == (1_048_576, 'config')
+
+    monkeypatch.setenv('AGY_CLI_AUTO_COMPACT_OVERRIDE', '50%')
+    assert LA.resolve_context_window(adapter, 'gemini-4-neon-xhigh') == (524_288, 'env')
+    monkeypatch.setenv('AGY_CLI_AUTO_COMPACT_OVERRIDE', '750k')
+    assert LA.resolve_context_window(adapter, 'gemini-4-neon-xhigh') == (768_000, 'env')
+    monkeypatch.delenv('AGY_CLI_AUTO_COMPACT_OVERRIDE', raising=False)
+    (agy_root / 'config.json').unlink()
+
+    # 2. Transcript with real CHECKPOINT: calibrates strictly from observed compaction tokens (no hardcoded 524K)
+    tfile = tmp_path / 'transcript.jsonl'
+    events = [
+        {'step_index': 1, 'type': 'USER_INPUT', 'created_at': '2026-12-30T01:00:00Z', 'content': 'start'},
+        {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-30T01:00:05Z',
+         'model': 'gemini-4-neon-xhigh', 'input_tokens': 25_000, 'cache_read_tokens': 0, 'output_tokens': 500},
+        {'step_index': 3, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-30T01:02:00Z',
+         'model': 'gemini-4-neon-xhigh', 'input_tokens': 9_082, 'cache_read_tokens': 500_000, 'output_tokens': 400},
+        {'step_index': 4, 'type': 'CHECKPOINT', 'created_at': '2026-12-30T01:02:10Z',
+         'input_tokens': 4_548, 'cache_read_tokens': 509_080, 'output_tokens': 5_718},
+        {'step_index': 5, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-30T01:02:30Z',
+         'model': 'gemini-4-neon-xhigh', 'input_tokens': 34_920, 'cache_read_tokens': 0, 'output_tokens': 600},
+        {'step_index': 6, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-30T01:05:00Z',
+         'model': 'gemini-4-neon-xhigh', 'input_tokens': 2_107, 'cache_read_tokens': 240_000, 'output_tokens': 300},
+    ]
+    tfile.write_text('\n'.join(json.dumps(e) for e in events) + '\n', encoding='utf-8')
+    st = LA.SessionState(adapter, tfile, session_id='test-agy-ctx')
+    st.read_new()
+    snap = st.snapshot(now=LA.to_epoch('2026-12-30T01:10:00Z'), running=True)
+    assert snap['context_window'] == 513_628
+    assert snap['context_window_source'] == 'compaction'
+    assert snap['last_input_tokens'] == 242_107
+    assert abs(snap['context_ratio'] - 242_107 / 513_628) < 1e-6
+    assert snap['input_tokens'] == 25_000 + 509_082 + 513_628 + 34_920 + 242_107
+    assert snap['cached_tokens'] == 500_000 + 509_080 + 240_000
+    assert snap['output_tokens'] == 500 + 400 + 5_718 + 600 + 300
+    assert snap['compactions'] == 1
+    assert any(ev['kind'] == 'compact' for ev in snap['events'])
+    assert len(snap['context_series']) >= 4
+    # Post-compaction drop is reflected in context_series (peak 100% -> ~6.8% -> ~47.14%)
+    pcts = [pt[1] for pt in snap['context_series']]
+    expected_last_pct = round(242_107 / 513_628 * 100.0, 2)
+    assert max(pcts) > 95.0 and min(pcts) < 10.0 and abs(pcts[-1] - expected_last_pct) < 0.05
+
+    # Backend payload uses log-backed context_series even after > 60s idle
+    view = LM.build_view(snap, now=LA.to_epoch('2026-12-30T01:10:00Z'))
+    assert view['tokens']['context_window_source'] == 'compaction'
+    assert len(view['tokens']['context_series']) == len(snap['context_series'])
+    class OneSnap:
+        def __init__(self, *a, **kw):
+            pass
+        def start(self):
+            pass
+        def refresh_once(self):
+            pass
+        def snapshot(self):
+            return {'sources': [{'key': 'antigravity', 'label': 'Antigravity', 'running': True}],
+                    'agents': [snap], 'events': [], 'totals': {},
+                    'generated_at': LA.to_epoch('2026-12-30T01:10:00Z')}
+        def stop(self):
+            pass
+    import bench_core as BC
+    monkeypatch.setattr('agent_registry.refresh_registry', lambda scan_host: {})
+    monkeypatch.setattr(LA, 'LiveAgentService', OneSnap)
+    monkeypatch.setattr('backend_server.agent_icons.detect', lambda *a: {})
+    monkeypatch.setattr(BC, 'model_snapshot', lambda a, with_hash=False: {'agent': a})
+    backend = BenchBackendState(use_live_host=True, auto_weather=False, allow_geo_sync=False)
+    try:
+        backend.monitor_source = 'antigravity'
+        mon = backend.build_monitor_payload()
+        assert len(mon['ctxSeries']) == len(snap['context_series'])
+        assert abs(mon['ctxSeries'][-1] - expected_last_pct) < 0.05
+    finally:
+        backend.stop()
+
+    # 3. Without config/env/CHECKPOINT, high usage does NOT invent a hardcoded 1M tier
+    tfile2 = tmp_path / 'unconfigured.jsonl'
+    tfile2.write_text('\n'.join(json.dumps(e) for e in [
+        {'step_index': 1, 'type': 'USER_INPUT', 'created_at': '2026-12-30T02:00:00Z', 'content': 'big'},
+        {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-30T02:00:10Z',
+         'model': 'gemini-4-neon-xhigh', 'input_tokens': 10_000, 'cache_read_tokens': 550_000, 'output_tokens': 200},
+    ]) + '\n', encoding='utf-8')
+    st2 = LA.SessionState(adapter, tfile2, session_id='test-agy-no-guess')
+    st2.read_new()
+    snap2 = st2.snapshot(now=LA.to_epoch('2026-12-30T02:01:00Z'), running=True)
+    assert snap2['context_window'] is None
+    assert snap2['context_window_source'] == 'unknown'
+    assert snap2['last_input_tokens'] == 560_000
+
+    # 4. Brand-new unlisted model calibrates strictly to observed CHECKPOINT pre-compaction count
+    tfile3 = tmp_path / 'unknown.jsonl'
+    tfile3.write_text('\n'.join(json.dumps(e) for e in [
+        {'step_index': 1, 'type': 'USER_INPUT', 'created_at': '2026-12-30T03:00:00Z', 'content': 'new'},
+        {'step_index': 2, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-30T03:00:10Z',
+         'model': 'future-brand-new-model', 'input_tokens': 8_000, 'cache_read_tokens': 240_000, 'output_tokens': 200},
+        {'step_index': 3, 'type': 'CHECKPOINT', 'created_at': '2026-12-30T03:00:20Z',
+         'input_tokens': 0, 'cache_read_tokens': 0, 'output_tokens': 0},
+        {'step_index': 4, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-30T03:00:30Z',
+         'model': 'future-brand-new-model', 'input_tokens': 20_000, 'cache_read_tokens': 0, 'output_tokens': 100},
+    ]) + '\n', encoding='utf-8')
+    st3 = LA.SessionState(adapter, tfile3, session_id='test-agy-unknown')
+    st3.read_new()
+    snap3 = st3.snapshot(now=LA.to_epoch('2026-12-30T03:01:00Z'), running=True)
+    assert snap3['context_window'] == 248_000
+    assert snap3['context_window_source'] == 'compaction'
+    assert snap3['last_input_tokens'] == 20_000
+
+    # 5. Christmas theme sparkline must not hardcode red berry color for safe context levels
+    app_js = (DEMO / 'web' / 'app.js').read_text(encoding='utf-8')
+    assert 'ctxSparkColor' in app_js and 'theme.berry' not in app_js.split('function renderSparklines')[1].split('function changeScope')[0]
+
+
 def test_demo_and_live_startup_work_without_tkinter_embedded_python():
     """Embedded Python 3.14 x64 does not ship tkinter; portable --demo and --live must not fail."""
     import subprocess
@@ -345,6 +480,5 @@ def test_demo_and_live_startup_work_without_tkinter_embedded_python():
     )
     assert res.returncode == 0, res.stdout + '\n' + res.stderr
     assert 'NO_TKINTER_OK' in res.stdout
-
 
 

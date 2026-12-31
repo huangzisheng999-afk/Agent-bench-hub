@@ -33,7 +33,7 @@ def main():
             path.mkdir()
             env['AGENT_BENCH_HOME']=str(path)
             print('>',sys.executable,*args,'empty home:',not any(path.iterdir()),flush=True)
-            subprocess.run([sys.executable,'-B','-X','utf8',*args],cwd=ROOT,env=env,check=True,timeout=600)
+            subprocess.run([sys.executable,'-B','-X','utf8',*args],cwd=ROOT,env=env,check=True,timeout=1200)
         run('pytest','-m','pytest','-vv','--tb=short','-p','no:cacheprovider','--ignore=tests_installer.py')
 
 

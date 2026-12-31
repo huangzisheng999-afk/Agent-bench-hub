@@ -114,7 +114,7 @@ def generate(seed):
     return {k: {'prompt': p, 'expected': a} for k, (p, a) in tasks.items()}
 
 
-def grade(text, expected):
+def normalized_answer(text):
     def distinct(pairs):
         if len(dict(pairs)) != len(pairs):
             raise ValueError('duplicate key')
@@ -122,9 +122,13 @@ def grade(text, expected):
     try:
         parsed = json.loads(text, object_pairs_hook=distinct)
         # Avoid Python's True == 1 and 1 == 1.0.
-        return json.dumps(parsed, sort_keys=True) == json.dumps(expected, sort_keys=True)
+        return json.dumps(parsed, sort_keys=True,allow_nan=False)
     except (ValueError, TypeError, RecursionError):
-        return False
+        return None
+
+
+def grade(text, expected):
+    return normalized_answer(text)==json.dumps(expected,sort_keys=True,allow_nan=False)
 
 
 def paired(base, current):

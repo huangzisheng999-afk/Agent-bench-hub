@@ -35,15 +35,54 @@ def _load_bundled(path_str: str) -> dict[str, Any]:
     return json.loads(Path(path_str).read_text(encoding='utf-8'))
 
 
+@lru_cache(maxsize=2)
+def _bundled_index(path_str: str):
+    reg = _load_bundled(path_str)
+    profiles = reg.get('profiles') or []
+    by_id: dict[str, dict[str, Any]] = {}
+    compiled: list[tuple[dict[str, Any], tuple[re.Pattern[str], ...]]] = []
+    for item in profiles:
+        pid = str(item.get('id') or '').lower()
+        if pid and pid not in by_id:
+            by_id[pid] = item
+        pats = tuple(re.compile(pat, re.IGNORECASE) for pat in (item.get('patterns') or []))
+        if pats:
+            compiled.append((item, pats))
+    return reg, by_id, tuple(compiled)
+
+
 def load_registry(path: Path = PROFILES_PATH) -> dict[str, Any]:
     return deepcopy(_load_bundled(str(Path(path).resolve())))
 
 
+_FALLBACK_OVERRIDES_PATH: Path | None = None
+
+
+def set_default_overrides_path(path: Path | str | None) -> None:
+    """Register fallback override path when AGENT_BENCH_HOME is unset."""
+    global _FALLBACK_OVERRIDES_PATH
+    _FALLBACK_OVERRIDES_PATH = Path(path).expanduser().resolve() if path else None
+
+
 def _default_overrides_path() -> Path | None:
     home = os.environ.get('AGENT_BENCH_HOME', '').strip()
-    if not home:
-        return None
-    return Path(home).expanduser().resolve() / 'data' / 'model-profile-overrides.json'
+    if home:
+        return Path(home).expanduser().resolve() / 'data' / 'model-profile-overrides.json'
+    return _FALLBACK_OVERRIDES_PATH
+
+
+def overrides_path_for(owner: Any) -> Path | None:
+    """Resolve the authoritative override file path for a ModelIdentifier / service owner."""
+    runs_path = getattr(owner, 'runs_store_path', None)
+    if runs_path is not None:
+        candidate = Path(runs_path).expanduser().resolve().parent / 'model-profile-overrides.json'
+        if candidate.is_file():
+            return candidate
+        default = _default_overrides_path()
+        if default is not None and default.is_file():
+            return default
+        return candidate
+    return _default_overrides_path()
 
 
 def load_user_overrides(overrides_path: Path | None = None) -> dict[str, Any]:
@@ -105,8 +144,17 @@ def normalize_model_tail(model_name: str) -> str:
     return tail
 
 
+def _clone_json(obj: Any) -> Any:
+    """Fast deep copy for JSON-shaped dicts/lists (avoids copy.deepcopy memo overhead)."""
+    if isinstance(obj, dict):
+        return {k: _clone_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clone_json(v) for v in obj]
+    return obj
+
+
 def _apply_override(profile: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
-    out = deepcopy(profile)
+    out = _clone_json(profile)
     if not override:
         return out
     if isinstance(override.get('capabilities'), dict):
@@ -129,28 +177,22 @@ def resolve_profile(
     *,
     overrides: dict[str, Any] | None = None,
     overrides_path: Path | None = None,
+    endpoint_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Match a claimed model string to its declarative capability profile."""
-    reg = load_registry()
+    """Match a claimed model string to its declarative capability profile, enriched by real endpoint metadata."""
+    reg, by_id, compiled = _bundled_index(str(PROFILES_PATH.resolve()))
     ov_map = overrides if overrides is not None else load_user_overrides(overrides_path)
     tail = normalize_model_tail(claimed_model)
-    profiles = reg.get('profiles') or []
 
     matched = None
     if tail:
         # 1. Exact profile id match
-        for item in profiles:
-            if str(item.get('id') or '').lower() == tail:
-                matched = item
-                break
-        # 2. Regex pattern match
+        matched = by_id.get(tail)
+        # 2. Precompiled regex pattern match
         if matched is None:
-            for item in profiles:
-                for pat in item.get('patterns') or []:
-                    if re.search(pat, tail, re.IGNORECASE):
-                        matched = item
-                        break
-                if matched is not None:
+            for item, pats in compiled:
+                if any(pat.search(tail) for pat in pats):
+                    matched = item
                     break
 
     if matched is None:
@@ -178,22 +220,49 @@ def resolve_profile(
             'verifiedAt': reg.get('verifiedAt', ''),
             'matched': False,
         }
+        out = matched
     else:
-        matched = deepcopy(matched)
-        matched['matched'] = True
+        out = _clone_json(matched)
+        out['matched'] = True
         # Preserve vendor/family nuance for multi-vendor vision-video group
-        if matched.get('id') == 'vision-video-flagships' and tail:
+        if out.get('id') == 'vision-video-flagships' and tail:
             fam, vendor_name, _ = DD.model_family_info(tail)
             if fam != 'other':
-                matched['family'] = fam
-                matched['vendorName'] = vendor_name
+                out['family'] = fam
+                out['vendorName'] = vendor_name
+
+    if isinstance(endpoint_metadata, dict) and endpoint_metadata:
+        out['endpointMetadata'] = _clone_json(endpoint_metadata)
+        if not out.get('matched'):
+            in_mods = set(endpoint_metadata.get('inputModalities') or [])
+            ep_caps = endpoint_metadata.get('capabilities') if isinstance(endpoint_metadata.get('capabilities'), dict) else {}
+            caps = dict(out.get('capabilities') or {})
+            rec_probes: list[str] = []
+            for mod_key, probe_key in (('image', 'image'), ('audio', 'audio'), ('video', 'video_av_sync'), ('pdf', 'pdf')):
+                if mod_key in in_mods or ep_caps.get(mod_key) is True:
+                    caps[mod_key] = 'native'
+                    if probe_key not in rec_probes:
+                        rec_probes.append(probe_key)
+                elif ep_caps.get(mod_key) is False:
+                    caps[mod_key] = 'none'
+            if in_mods or any(k in ep_caps for k in ('image', 'audio', 'video', 'pdf')):
+                out['capabilities'] = caps
+                # An explicit text-only declaration is not a request to test an image.
+                out['recommendedProbes'] = rec_probes
+                out['confidence'] = 'endpoint_metadata'
+                out['distinguishesNote'] = '能力声明来自目标接口 /models 实时返回元数据（非静态画像猜测）。'
+
+    # Apply local exceptions last. Disabling one probe must not discard
+    # unrelated endpoint declarations and restore the generic image default.
+    if ov_map.get(matched['id']):
+        out = _apply_override(out, ov_map[matched['id']])
 
     # Check deprecated alias notice (e.g. gemini-4-argon -> gemini-4-carbon)
-    dep_map = matched.get('deprecatedAliases') or {}
-    matched['deprecatedRedirectTarget'] = dep_map.get(tail, '')
-    matched['specVersion'] = reg.get('specVersion', '')
-    matched['claimedNormalized'] = tail
-    return _apply_override(matched, ov_map.get(matched['id']))
+    dep_map = out.get('deprecatedAliases') or {}
+    out['deprecatedRedirectTarget'] = dep_map.get(tail, '')
+    out['specVersion'] = reg.get('specVersion', '')
+    out['claimedNormalized'] = tail
+    return out
 
 
 def clean_overhead_range(
@@ -203,7 +272,7 @@ def clean_overhead_range(
     registry: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
     """Return expected clean (no-system, no-tools) empty-prompt token count range [low, high]."""
-    reg = registry if registry is not None else load_registry()
+    reg = registry if registry is not None else _load_bundled(str(PROFILES_PATH.resolve()))
     table = reg.get('cleanOverheadBaselines') or {}
     fam = str(family or 'default').strip().lower()
     proto = str(protocol or 'openai').strip().lower()
@@ -339,14 +408,14 @@ def _build_model_catalog() -> tuple[dict[str, Any], ...]:
 
 
 def list_profiles(*, overrides_path: Path | None = None) -> dict[str, Any]:
-    reg = load_registry()
+    reg = _load_bundled(str(PROFILES_PATH.resolve()))
     ov_map = load_user_overrides(overrides_path)
     items = [_apply_override(p, ov_map.get(p['id'])) for p in (reg.get('profiles') or [])]
     return {
         'schema': reg.get('schema'),
         'specVersion': reg.get('specVersion'),
         'verifiedAt': reg.get('verifiedAt'),
-        'cleanOverheadBaselines': reg.get('cleanOverheadBaselines') or {},
+        'cleanOverheadBaselines': _clone_json(reg.get('cleanOverheadBaselines') or {}),
         'modalityLabels': dict(MODALITY_LABELS),
         'profiles': items,
         'catalog': [dict(entry) for entry in _build_model_catalog()],
@@ -362,32 +431,41 @@ def recommend_suite(
     include_pollution: bool = True,
     include_multimodal: bool = True,
     overrides_path: Path | None = None,
+    endpoint_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return recommended probes, estimated step count, and protocol hints for a claimed model."""
-    prof = resolve_profile(claimed_model, overrides_path=overrides_path)
+    prof = resolve_profile(
+        claimed_model,
+        overrides_path=overrides_path,
+        endpoint_metadata=endpoint_metadata,
+    )
     proto = str(protocol or 'openai').strip().lower()
     m = str(mode or 'http').strip().lower()
 
+    disabled = set(prof.get('disabledProbes') or [])
     mm_probes: list[str] = []
     if include_multimodal:
-        mm_probes = list(prof.get('recommendedProbes') or ['image'])
+        mm_probes = list(prof.get('recommendedProbes', ['image']))
         if include_negative:
             for neg in prof.get('negativeBoundaryProbes') or []:
                 if neg not in mm_probes:
                     mm_probes.append(neg)
-        if m == 'cli':
-            # CLI only runs file-based media probes when supported, skip HTTP primitives
-            mm_probes = [x for x in mm_probes if x != 'primitives']
+        if m == 'http' and proto == 'anthropic':
+            disabled.update(('audio', 'video_av_sync'))
+        if m != 'http':
+            disabled.add('primitives')
+        mm_probes = [x for x in mm_probes if x not in disabled]
 
     poll_probes: list[str] = []
     if include_pollution:
         if m == 'http':
             poll_probes = ['c1_overhead', 'c2_drift', 'c3_system', 'c4_ghost_tools', 'c5_canary', 'c6_retention']
-        elif m == 'cli':
-            # Local CLIs legitimately inject host prompts & tools; exempt C1/C4
+        elif m in ('cli', 'desktop'):
+            # The workbench only schedules the isolated canary on a host.
             poll_probes = ['c5_canary']
-        elif m == 'desktop':
-            poll_probes = ['c5_canary', 'c6_retention']
+        if 'c1_overhead' in disabled:
+            disabled.add('c2_drift')
+        poll_probes = [x for x in poll_probes if x not in disabled]
 
     # Rough request count estimate
     mm_steps = len(mm_probes)

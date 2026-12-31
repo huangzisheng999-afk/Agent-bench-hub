@@ -144,11 +144,19 @@ def test_claude_antigravity_zcode_dsh_and_opencode_parsers(tmp_path):
     assert agy_snap['model'] == 'gemini-4-neon-high'
     assert agy_snap['effort'] == 'high'
     assert agy_snap['last_input_tokens'] == 16000
-    assert agy_snap['context_window'] == 1000000
-    assert agy_snap['context_ratio'] == pytest.approx(0.016, rel=1e-3)
+    assert agy_snap['context_window'] is None
+    assert agy_snap['context_window_source'] == 'unknown'
+    assert agy_snap['context_ratio'] is None
     assert agy_snap['model_last_tps'] == pytest.approx(100.0, rel=1e-2)
     assert agy_snap['live_params']['thinking_mode'] == 'adaptive'
     assert agy_snap['tool_calls'] == 1
+
+    # When Antigravity has a real local config window, SessionState reads it instead of hardcoding
+    (tmp_path / 'agy' / 'settings.json').write_text(json.dumps({'contextWindow': 750000}), encoding='utf-8')
+    agy_snap_cfg = agy_st.snapshot(now_s, running=True)
+    assert agy_snap_cfg['context_window'] == 750000
+    assert agy_snap_cfg['context_window_source'] == 'config'
+    assert agy_snap_cfg['context_ratio'] == pytest.approx(16000 / 750000, rel=1e-3)
 
     # ZCode
     zc_ad = LA.Adapter('zcode', 'ZCode', ('ZCode.exe',), '.zcode', root=tmp_path / 'zc')

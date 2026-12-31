@@ -186,15 +186,16 @@
 
     const small = role => Math.max(p[role].size, 11/scale);
     if (speed) {
+      const maxV = Number(dial.maxValue) > 0 ? Number(dial.maxValue) : 200;
       for (let i=0; i<5; i++) {
         const a = start+sweep*i/4;
         const [x,y] = labelCenter(start,sweep,i);
         const halo = !weatherFx && available && Math.abs(end-a)<.28 ? p.card.color : null;
-        text('label', String(i*50), x,y, Math.min(14,small('label')),p.label.weight,p.label.color,27,halo);
+        text('label', String(Math.round(maxV * i / 4)), x,y, Math.min(14,small('label')),p.label.weight,p.label.color,27,halo);
       }
     }
     const y = speed ? 35.7 : -4.76;
-    const ink = !available ? theme.faint : warning ? alert : p.value.color;
+    const ink = (!available && !dial.hasReading) ? theme.faint : warning ? alert : p.value.color;
     text('value', dial.valueText || '—', 0,y,Math.max(p.value.size,22/scale),p.value.weight,ink,speed ? 106 : 159);
     text('unit',dial.unitText,0,y+32,small('unit'),p.unit.weight,p.unit.color,142);
     text('status',dial.statusText || (available ? (speed ? '已采样' : '最近一次请求') : '暂无采样'),

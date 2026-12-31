@@ -22,7 +22,9 @@ STRICT SAFETY CONTRACT:
 from __future__ import annotations
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+import fingerprint_budget as FB
+from fingerprint_budget import Pool as ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -44,6 +46,8 @@ from typing import Any, Callable
 import dubias_detector as DD
 import bench_tasks as BT
 import six_checks as SC
+import fingerprint_evidence as FE
+from fingerprint_storage import JsonFiles
 import probe_runner as PB
 
 DATA_DIR = Path(__file__).resolve().parent / 'data'
@@ -295,6 +299,20 @@ def resolve_claimed_reference(model_ids: list[str], claim: str) -> str | None:
     return None
 
 
+def identification_limit(p):
+    """Resolve legacy options at the caller; low-level metering never imports a runner."""
+    if p.get('versionCheck') is True:
+        import version_verifier as vv
+        return vv.budget(p)+vv.refill_limit(p)+int(p.get('versionKnowledge') is True)
+    if p.get('sixChecks') is True:
+        return SC.combined_limit(p)
+    prof=IDENT_PROFILES.get(p.get('profile'),IDENT_PROFILES['quick'])
+    is_db=p.get('engine')=='dubias' or (not p.get('engine') and (
+        p.get('profile')=='dubias' or str(p.get('simScenario','')).startswith(('ds1214','gpt63','gemini4'))))
+    n=3 if is_db else max(1,min(8,int(p.get('cells') or prof['cells'])))*max(1,min(15,int(p.get('samples') or prof['samples'])))
+    return n + (TOKENIZER_MODEL['maximumProbes']+4 if p.get('mode','http')=='http' and p.get('includeTokenizer',True) else 0)
+
+
 def estimate_ident_eta(
     *,
     mode: str = 'http',
@@ -309,11 +327,11 @@ def estimate_ident_eta(
     eng = 'dubias' if str(engine or '').lower() == 'dubias' else 'pamela'
     if eng == 'dubias':
         beh_calls = 3
-        tok_calls = 12 if (m == 'http' and include_tokenizer) else 0
+        tok_calls = TOKENIZER_MODEL["maximumProbes"]+4 if (m == 'http' and include_tokenizer) else 0
     else:
         prof = IDENT_PROFILES.get(str(profile or 'standard').lower(), IDENT_PROFILES['standard'])
         beh_calls = int(prof['cells']) * int(prof['samples'])
-        tok_calls = 12 if (m == 'http' and include_tokenizer) else 0
+        tok_calls = TOKENIZER_MODEL["maximumProbes"]+4 if (m == 'http' and include_tokenizer) else 0
     total_steps = beh_calls + tok_calls
 
     if m == 'http':
@@ -722,7 +740,11 @@ class ModelIdentifier:
         tokenizer_path: Path = TOKENIZER_BANK_PATH,
         snapshots_store_path: Path | None = None,
         bank_updates_dir: Path | None = None,
+        follow_live_audit_home: bool = False,
     ):
+        self._follow_live_audit_home=follow_live_audit_home
+        self._version_audit_path=None
+        self._legacy_root=None
         self.custom_bank_path = Path(custom_bank_path)
         self.runs_store_path = Path(runs_store_path)
         self.snapshots_store_path = Path(snapshots_store_path) if snapshots_store_path else self.runs_store_path.with_name('ident-snapshots.json')
@@ -751,65 +773,83 @@ class ModelIdentifier:
         self.bank_update_state: dict[str, Any] = {'active': None, 'previous': None}
         self._load_state()
 
+    @property
+    def version_audit_path(self):
+        return self._version_audit_path or self.runs_store_path.with_name('version-audit.sqlite3')
+
+    @version_audit_path.setter
+    def version_audit_path(self, value):
+        """Use the host's existing explicit durable V3 directory, never the demo fixture.
+
+        Live starts with a temporary monitor store. Only after the host binds its
+        persistent audit path is the fingerprint catalogue ready. Stand-alone
+        callers which specify their own paths retain the previous behavior.
+        """
+        target=Path(value)
+        with self._lock:
+            if self._follow_live_audit_home:
+                if self._version_audit_path is not None:
+                    if target!=self._version_audit_path:
+                        raise ValueError('运行期间不能切换审计目录')
+                    return
+                self._legacy_root=target.parent
+                base=target.parent/'fingerprint-local-v1'
+                self.custom_bank_path=base/'custom-fingerprint-bank.json'
+                self.runs_store_path=base/'ident-runs.json'
+                self.groups_store_path=base/'fingerprint-groups.json'
+                self.snapshots_store_path=base/'ident-snapshots.json'
+                self.specific_runs_store_path=base/'specific-runs.json'
+                self.bank_updates_dir=base/'bank-updates'
+                self._load_state()
+            self._version_audit_path=target
+
     def _load_state(self) -> None:
-        if self.custom_bank_path.is_file():
+        self._files=JsonFiles(self.runs_store_path.parent,self._legacy_root)
+        self.custom_models=self._files.load(self.custom_bank_path,'models',dict)
+        self.ident_runs=self._files.load(self.runs_store_path,'runs',list)[:20]
+        self.specific_runs=self._files.load(self.specific_runs_store_path,'runs',list)[:20]
+        self.ident_snapshots=self._files.load(self.snapshots_store_path,'snapshots',dict)
+        self.groups=self._files.load(self.groups_store_path,'groups',list)
+        for group in self.groups:
+            group['channel']=self.normalize_channel(group.get('channel'))
+        # Group associations have a single durable authority: the atomically replaced
+        # group file. Rebuild the in-memory index, never double-write grouped pins.
+        for item in self.ident_runs + self.specific_runs:
+            if not item.get('context'):
+                item.update(historyTier='pending', canSnapshot=False, canSaveTrustedBaseline=False)
+        self.ident_snapshots = {k:v for k,v in self.ident_snapshots.items() if not k.startswith('group:')}
+        for group in self.groups:
+            for model in group.get('models') or []:
+                for snap in [model.get('snapshot'),model.get('specificSnapshot'),*(model.get('snapshots') or [])]:
+                    if isinstance(snap,dict) and 'tier' not in snap:
+                        snap['tier']='pending'
+                snap=model.get('snapshot')
+                if snap and snap.get('channelKey') and snap.get('tier')!='pending':
+                    self.ident_snapshots[snap['channelKey']]=snap
+        for snap in self.ident_snapshots.values():
+            if isinstance(snap,dict):
+                snap.setdefault('tier','pending')
+        upd_state_path=self.bank_updates_dir/'state.json'
+        raw=self._files.load(upd_state_path,None,dict)
+        self.bank_update_state={'active':None,'previous':None}
+        if raw:
             try:
-                raw = json.loads(self.custom_bank_path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict) and isinstance(raw.get('models'), dict):
-                    self.custom_models = raw['models']
-            except (OSError, ValueError):
-                self.custom_models = {}
-        if self.runs_store_path.is_file():
-            try:
-                raw = json.loads(self.runs_store_path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict) and isinstance(raw.get('runs'), list):
-                    self.ident_runs = raw['runs'][:20]
-            except (OSError, ValueError):
-                self.ident_runs = []
-        if self.specific_runs_store_path.is_file():
-            try:
-                raw = json.loads(self.specific_runs_store_path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict) and isinstance(raw.get('runs'), list):
-                    self.specific_runs = raw['runs'][:20]
-            except (OSError, ValueError):
-                self.specific_runs = []
-        if self.snapshots_store_path.is_file():
-            try:
-                raw = json.loads(self.snapshots_store_path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict) and isinstance(raw.get('snapshots'), dict):
-                    self.ident_snapshots = raw['snapshots']
-            except (OSError, ValueError):
-                self.ident_snapshots = {}
-        if self.groups_store_path.is_file():
-            try:
-                raw = json.loads(self.groups_store_path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict) and isinstance(raw.get('groups'), list):
-                    loaded = []
-                    for g in raw['groups']:
-                        if isinstance(g, dict):
-                            item = dict(g)
-                            item['channel'] = self.normalize_channel(item.get('channel'))
-                            loaded.append(item)
-                    self.groups = loaded
-            except (OSError, ValueError):
-                self.groups = []
-        upd_state_path = self.bank_updates_dir / 'state.json'
-        if upd_state_path.is_file():
-            try:
-                raw = json.loads(upd_state_path.read_text(encoding='utf-8'))
-                if isinstance(raw, dict):
-                    self.bank_update_state = {
-                        'active': raw.get('active') if isinstance(raw.get('active'), dict) else None,
-                        'previous': raw.get('previous') if isinstance(raw.get('previous'), dict) else None,
-                    }
-                    self._apply_bank_entry(self.bank_update_state.get('active'))
-            except (OSError, ValueError, RuntimeError):
-                self.bank_update_state = {'active': None, 'previous': None}
+                self.bank_update_state.update(active=raw.get('active') if isinstance(raw.get('active'),dict) else None,
+                    previous=raw.get('previous') if isinstance(raw.get('previous'),dict) else None)
+                if isinstance(raw.get('commitEtag'),str):
+                    self.bank_update_state['commitEtag']=raw['commitEtag']
+                self._apply_bank_entry(self.bank_update_state.get('active'))
+            except (OSError,ValueError,TypeError,RuntimeError,KeyError):
+                self._files.blocked.add(upd_state_path)
+                self.bank_update_state={'active':None,'previous':None}
+                self._apply_bank_entry(None)
 
     def _apply_bank_entry(self, entry: dict[str, Any] | None) -> None:
         """Hot-load either an updated Dubias bank entry or revert cleanly to bundled banks."""
         if entry and entry.get('detectorPath'):
             det_p = Path(entry['detectorPath'])
+            if not det_p.is_file() or entry.get('sha256') and self._file_digests(det_p)[0]!=entry['sha256']:
+                raise ValueError('本地参考版本或摘要不符')
             if det_p.is_file():
                 det = DD.DubiasDetector(detector_path=det_p)
                 det._ensure_loaded()
@@ -821,6 +861,8 @@ class ModelIdentifier:
 
         if entry and entry.get('tokenizerPath'):
             tok_p = Path(entry['tokenizerPath'])
+            if not tok_p.is_file() or entry.get('tokenizerSha256') and self._file_digests(tok_p)[0]!=entry['tokenizerSha256']:
+                raise ValueError('本地词表版本或摘要不符')
             if tok_p.is_file():
                 tok_raw = json.loads(tok_p.read_text(encoding='utf-8'))
                 self.tokenizer_raw = tok_raw
@@ -829,63 +871,61 @@ class ModelIdentifier:
         self.tokenizer_raw = json.loads(self._bundled_tokenizer_path.read_text(encoding='utf-8'))
         self.tok_bank = _PreparedTokenizerBank(self.tokenizer_raw)
 
-    def _save_bank_update_state(self) -> None:
+    @staticmethod
+    def _stage_reference(path, content):
+        # A concurrent reader or a failed prior update must never lose its file.
         try:
-            self.bank_updates_dir.mkdir(parents=True, exist_ok=True)
-            p = self.bank_updates_dir / 'state.json'
-            tmp = p.with_suffix('.tmp')
-            tmp.write_text(json.dumps(self.bank_update_state, ensure_ascii=False, indent=2), encoding='utf-8')
-            tmp.replace(p)
-        except OSError:
-            pass
+            with path.open('xb') as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+        except FileExistsError:
+            if path.is_symlink() or path.read_bytes()!=content:
+                raise ValueError('同名参考文件内容不符，已保留原件') from None
+
+    def _commit_bank_state(self, state, *, activate=False, prepared=None):
+        with self._lock:
+            prior=(self.bank_update_state,self.dubias,self.tokenizer_raw,self.tok_bank)
+            try:
+                self.bank_update_state=state
+                if activate:
+                    self._apply_bank_entry(state.get('active'))
+                elif prepared is not None:
+                    det,raw,tok=prepared
+                    if det is not None:
+                        self.dubias=det
+                    if raw is not None and tok is not None:
+                        self.tokenizer_raw,self.tok_bank=raw,tok
+                self._save_bank_update_state()
+            except Exception:
+                self.bank_update_state,self.dubias,self.tokenizer_raw,self.tok_bank=prior
+                raise
+
+    def _save_bank_update_state(self) -> None:
+        self._files.save(self.bank_updates_dir/'state.json',self.bank_update_state)
+
+    def _save_collection(self, path, key, values):
+        self._files.save(path,{'schemaVersion':1,'updatedAt':time.strftime('%Y-%m-%dT%H:%M:%S'),key:values})
 
     def _save_snapshots(self) -> None:
-        try:
-            self.snapshots_store_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                'schemaVersion': 1,
-                'updatedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
-                'snapshots': self.ident_snapshots,
-            }
-            tmp = self.snapshots_store_path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            tmp.replace(self.snapshots_store_path)
-        except OSError:
-            pass
+        self._save_collection(self.snapshots_store_path,'snapshots',
+                              {k:v for k,v in self.ident_snapshots.items() if not k.startswith('group:')})
 
     def _save_groups(self) -> None:
-        try:
-            self.groups_store_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                'schemaVersion': 1,
-                'updatedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
-                'groups': self.groups,
-            }
-            tmp = self.groups_store_path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            tmp.replace(self.groups_store_path)
-        except OSError:
-            pass
+        self._save_collection(self.groups_store_path,'groups',self.groups)
 
     def _save_specific_runs(self) -> None:
-        try:
-            self.specific_runs_store_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                'schemaVersion': 1,
-                'updatedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
-                'runs': self.specific_runs[:20],
-            }
-            tmp = self.specific_runs_store_path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            tmp.replace(self.specific_runs_store_path)
-        except OSError:
-            pass
+        self._save_collection(self.specific_runs_store_path,'runs',self.specific_runs[:20])
 
     def record_specific_run(self, run: dict[str, Any]) -> None:
         with self._lock:
-            self.specific_runs.insert(0, run)
-            del self.specific_runs[20:]
-            self._save_specific_runs()
+            previous=self.specific_runs
+            self.specific_runs=[run,*previous[:19]]
+            try:
+                self._save_specific_runs()
+            except Exception:
+                self.specific_runs=previous
+                raise
 
     def save_group_specific_snapshot(
         self,
@@ -909,8 +949,10 @@ class ModelIdentifier:
             grp_ch = self.normalize_channel(grp.get('channel'))
             if str(channel or '').strip() and grp_ch != self.normalize_channel(channel):
                 raise ValueError('目标分组不属于当前渠道，请重新选择或创建分组')
+            tier = FE.check_link(self, run, gid, mid, channel)
             pol = run.get('pollution') or {}
             snap = {
+                'tier': tier, 'context': dict(run['context']),
                 'runId': run['id'],
                 'savedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
                 'timestamp': run.get('timestamp') or '',
@@ -925,14 +967,15 @@ class ModelIdentifier:
                 'estimatedInjectedTokens': pol.get('estimatedInjectedTokens'),
                 'evidenceDigest': run.get('evidenceDigest') or '',
             }
+            old = mdl.get('specificSnapshot')
+            if old and old.get('tier') not in ('pending',tier):
+                raise ValueError('演示与正式快照必须分组保存')
             mdl['specificSnapshot'] = snap
-            run['groupId'] = grp['id']
-            run['groupName'] = grp['name']
-            run['groupModelId'] = mdl['id']
-            run['groupModelName'] = mdl['name']
-            run['groupChannel'] = grp_ch
-            self._save_groups()
-            self._save_specific_runs()
+            try:
+                self._save_groups()
+            except Exception:
+                mdl['specificSnapshot']=old
+                raise
             return json.loads(json.dumps(snap, ensure_ascii=False))
 
     def build_specific_snapshot_compare(
@@ -949,6 +992,8 @@ class ModelIdentifier:
         if not isinstance(snap, dict) or snap.get('runId') == specific_run.get('id'):
             return None
 
+        if not FE.compatible(snap, specific_run, strict=True):
+            return None
         old_mat = snap.get('capabilityMatrix') or {}
         cur_mat = specific_run.get('capabilityMatrix') or {}
         regressions: list[str] = []
@@ -974,7 +1019,11 @@ class ModelIdentifier:
         elif base_delta is not None and base_delta >= 120:
             regressions.append(f'空载输入基线暴涨 +{base_delta} tok（{old_base} → {cur_base}）')
 
-        if regressions:
+        valid_media = {'native_pass','boundary_consistent','capability_fail','pipeline_suspect','unexpected_pass'}
+        common = [k for k in old_mat if old_mat[k] in valid_media and cur_mat.get(k) in valid_media]
+        if not common and base_delta is None and not regressions:
+            status, label, summary = 'insufficient', '缺少可比较证据', '没有同一环境下的有效同项对照。'
+        elif regressions:
             status, label = 'alert', '较专项快照发生退化/新增污染'
             summary = f'对比「{grp["name"]} / {mdl["name"]}」专项快照（{snap.get("savedAt", "")}）：' + '；'.join(regressions) + '。'
         elif improvements:
@@ -1015,6 +1064,10 @@ class ModelIdentifier:
         s = re.sub(r'[\r\n\t]+', ' ', str(raw or '')).strip().lower()
         if not s:
             return 'http:go'
+        # On the former group editor, custom provider IDs were prefixed twice.
+        # Only the exact generated ID syntax is an alias, never a hostname or label.
+        if re.fullmatch(r'http:custom:cp_(?:[a-f0-9]{8}|[a-f0-9]{16}_[a-f0-9]{16})',s):
+            return 'http:'+s.rsplit(':',1)[1]
         if s in ('go', 'd1', 'custom'):
             return f'http:{s}'
         return s
@@ -1089,7 +1142,11 @@ class ModelIdentifier:
                 'models': [],
             }
             self.groups.append(grp)
-            self._save_groups()
+            try:
+                self._save_groups()
+            except Exception:
+                self.groups.pop()
+                raise
             return json.loads(json.dumps(grp, ensure_ascii=False))
 
     def delete_group(self, group_id: str) -> bool:
@@ -1098,12 +1155,15 @@ class ModelIdentifier:
             idx = next((i for i, g in enumerate(self.groups) if g.get('id') == gid), -1)
             if idx < 0:
                 return False
-            self.groups.pop(idx)
+            original=self.groups.pop(idx)
+            try:
+                self._save_groups()
+            except Exception:
+                self.groups.insert(idx,original)
+                raise
             prefix = f'group:{gid}::'
             for k in [k for k in self.ident_snapshots if k.startswith(prefix)]:
                 del self.ident_snapshots[k]
-            self._save_snapshots()
-            self._save_groups()
             return True
 
     def create_group_model(self, group_id: str, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1126,7 +1186,11 @@ class ModelIdentifier:
                 'probeBaseline': None,
             }
             models.append(mdl)
-            self._save_groups()
+            try:
+                self._save_groups()
+            except Exception:
+                models.pop()
+                raise
             return json.loads(json.dumps(mdl, ensure_ascii=False)), json.loads(json.dumps(grp, ensure_ascii=False))
 
     def delete_group_model(self, group_id: str, model_id: str) -> bool:
@@ -1140,12 +1204,14 @@ class ModelIdentifier:
             idx = next((i for i, m in enumerate(models) if m.get('id') == mid), -1)
             if idx < 0:
                 return False
-            models.pop(idx)
-            ck = self._channel_key('', '', '', group_id=gid, group_model_id=mid)
-            if ck in self.ident_snapshots:
-                del self.ident_snapshots[ck]
-                self._save_snapshots()
-            self._save_groups()
+            original=models.pop(idx)
+            try:
+                self._save_groups()
+            except Exception:
+                models.insert(idx,original)
+                raise
+            ck=self._channel_key('','','',group_id=gid,group_model_id=mid)
+            self.ident_snapshots.pop(ck,None)
             return True
 
     def save_group_probe_baseline(self, group_id: str, model_id: str, snap: dict[str, Any]) -> dict[str, Any] | None:
@@ -1162,9 +1228,15 @@ class ModelIdentifier:
                 return None
             suite = str(snap.get('suite') or 'quick')
             entry = json.loads(json.dumps(snap, ensure_ascii=False))
-            mdl.setdefault('probeBaselines', {})[suite] = entry
-            mdl['probeBaseline'] = entry
-            self._save_groups()
+            previous=dict(mdl)
+            mdl['probeBaselines']={**(mdl.get('probeBaselines') or {}),suite:entry}
+            mdl['probeBaseline']=entry
+            try:
+                self._save_groups()
+            except Exception:
+                mdl.clear()
+                mdl.update(previous)
+                raise
             return entry
 
     def build_probe_snapshot_compare(self, group_id: str, model_id: str, probe_run: dict[str, Any]) -> dict[str, Any] | None:
@@ -1175,6 +1247,10 @@ class ModelIdentifier:
         if not isinstance(snap, dict):
             return None
 
+        if probe_run.get('context') and not FE.compatible(snap, probe_run):
+            return None
+        if not probe_run.get('context') and probe_run.get('simulated') != (snap.get('tier')=='demo'):
+            return None
         snap_target = str(snap.get('top1Model') or snap.get('claimedModel') or '').strip()
         snap_claimed = str(snap.get('claimedModel') or '').strip()
         probe_resp = [str(m).strip() for m in (probe_run.get('responseModels') or []) if str(m).strip()]
@@ -1195,7 +1271,9 @@ class ModelIdentifier:
         snap_tasks = snap.get('taskItems') if isinstance(snap.get('taskItems'), dict) else {}
         probe_items = probe_run.get('items') if isinstance(probe_run.get('items'), dict) else {}
         task_paired = None
-        if snap_tasks and probe_items and probe_run.get('seed') == snap.get('taskSeed'):
+        if (snap_tasks and probe_items and probe_run.get('seed') == snap.get('taskSeed')
+                and snap.get('taskVersion')==SC.task_version() and probe_run.get('version')==BT.VERSION
+                and (snap.get('tier')=='demo' or (probe_run.get('taskDesign') and probe_run['taskDesign']==snap.get('taskDesign')))):
             task_paired = BT.paired(snap_tasks, probe_items)
 
         snap_ms = snap.get('elapsedMs')
@@ -1229,6 +1307,8 @@ class ModelIdentifier:
                 notes.append(f'本轮能力得分 {cap_score} 分')
 
         status_label = {'ok': '与分组快照一致', 'warn': '存在波动待核查', 'alert': '模型或能力偏离'}[status]
+        if model_matched is None and tok_matched is None and not (task_paired or {}).get('pairs'):
+            status, status_label, notes = 'insufficient', '缺少可比较证据', ['没有同一环境下的有效同题或计量对照']
         snap_time = str(snap.get('savedAt') or snap.get('timestamp') or '')
         if not notes:
             summary = f'已直接比对「{grp["name"]} / {mdl["name"]}」信道快照（{snap_time}）：响应模型与可用能力项一致。'
@@ -1272,6 +1352,9 @@ class ModelIdentifier:
             },
         ]
 
+        if status=='insufficient':
+            for item in items:
+                item['tone']='muted'
         return {
             'groupId': grp['id'],
             'groupName': grp['name'],
@@ -1306,7 +1389,7 @@ class ModelIdentifier:
             sha256 = (active or {}).get('sha256') or ''
             if not sha256 and det_path.is_file():
                 try:
-                    sha256 = hashlib.sha256(det_path.read_bytes()).hexdigest()
+                    sha256 = SC.ref_hash(det_path)
                 except OSError:
                     sha256 = ''
             info = self.dubias.summary()
@@ -1421,6 +1504,7 @@ class ModelIdentifier:
                 raise
 
         with self._lock:
+            before_state = self.bank_update_state
             saved_etag = str(self.bank_update_state.get('commitEtag') or '').strip()
             cur_det_sha256, cur_det_blob = self._file_digests(self.dubias.detector_path)
             cur_tok_path = Path((self.bank_update_state.get('active') or {}).get('tokenizerPath') or self._bundled_tokenizer_path)
@@ -1492,8 +1576,9 @@ class ModelIdentifier:
             if not det_changed and not tok_changed:
                 with self._lock:
                     if new_etag and new_etag != self.bank_update_state.get('commitEtag'):
-                        self.bank_update_state['commitEtag'] = new_etag
-                        self._save_bank_update_state()
+                        if self.bank_update_state is not before_state:
+                            raise ValueError('参考已改变，请重新核对版本')
+                        self._commit_bank_state(dict(self.bank_update_state,commitEtag=new_etag))
                 st = self.dubias_bank_status()
                 return {
                     'updated': False,
@@ -1528,17 +1613,14 @@ class ModelIdentifier:
             fetched_det_sha256 = hashlib.sha256(det_bytes).hexdigest()
             if not use_raw_fallback or fetched_det_sha256 != cur_det_sha256:
                 staged_det = self.bank_updates_dir / f'shared_detector-{fetched_det_sha256[:12]}.bin'
-                tmp_det = staged_det.with_suffix('.tmp')
-                tmp_det.write_bytes(det_bytes)
-                tmp_det.replace(staged_det)
+                self._stage_reference(staged_det,det_bytes)
                 try:
                     candidate = DD.DubiasDetector(detector_path=staged_det)
                     candidate._ensure_loaded()
                     if len(candidate.model_ids) < 20:
                         raise ValueError('模型数量异常偏少')
                 except Exception as exc:
-                    staged_det.unlink(missing_ok=True)
-                    raise RuntimeError(f'下载的新指纹库结构校验失败，已安全丢弃：{exc}') from None
+                    raise RuntimeError(f'下载的新指纹库结构校验失败，未启用：{exc}') from None
                 new_det_sha256 = fetched_det_sha256
                 new_det_path = staged_det
                 new_det_obj = candidate
@@ -1570,9 +1652,7 @@ class ModelIdentifier:
                 except Exception as exc:
                     raise RuntimeError(f'下载的分词器库校验失败：{exc}') from None
                 staged_tok = self.bank_updates_dir / f'tokenizer_bank-{tok_sha256[:12]}.json'
-                tmp_tok = staged_tok.with_suffix('.tmp')
-                tmp_tok.write_bytes(tok_bytes)
-                tmp_tok.replace(staged_tok)
+                self._stage_reference(staged_tok,tok_bytes)
                 new_tok_path = staged_tok
                 new_tok_raw = tok_parsed
                 new_tok_prepared = tok_prep
@@ -1592,6 +1672,8 @@ class ModelIdentifier:
 
         label_commit = commit_sha[:8] if commit_sha else 'raw-main'
         with self._lock:
+            if self.bank_update_state is not before_state:
+                raise ValueError('参考已改变，请重新核对版本')
             prev_active = self.bank_update_state.get('active')
             new_entry = {
                 'commit': commit_sha or 'raw-main',
@@ -1599,19 +1681,14 @@ class ModelIdentifier:
                 'sha256': new_det_sha256,
                 'detectorPath': str(new_det_path),
                 'tokenizerPath': str(new_tok_path),
+                'tokenizerSha256': tok_sha256 if tok_actually_updated else cur_tok_sha256,
             }
             next_state: dict[str, Any] = {'active': new_entry, 'previous': prev_active}
             if new_etag and not use_raw_fallback:
                 next_state['commitEtag'] = new_etag
             elif saved_etag:
                 next_state['commitEtag'] = saved_etag
-            self.bank_update_state = next_state
-            if new_det_obj is not None:
-                self.dubias = new_det_obj
-            if new_tok_raw is not None and new_tok_prepared is not None:
-                self.tokenizer_raw = new_tok_raw
-                self.tok_bank = new_tok_prepared
-            self._save_bank_update_state()
+            self._commit_bank_state(next_state,prepared=(new_det_obj,new_tok_raw,new_tok_prepared))
             st = self.dubias_bank_status()
 
         via_note = '（API 限流，已自动通过 raw 直连完成）' if use_raw_fallback else ''
@@ -1632,9 +1709,7 @@ class ModelIdentifier:
             if not active:
                 raise ValueError('当前已在使用内置官方基准库，无需回退')
             prev = self.bank_update_state.get('previous')
-            self.bank_update_state = {'active': prev, 'previous': None}
-            self._apply_bank_entry(prev)
-            self._save_bank_update_state()
+            self._commit_bank_state({'active':prev,'previous':None},activate=True)
             st = self.dubias_bank_status()
             return {
                 'rolledBack': True,
@@ -1643,32 +1718,10 @@ class ModelIdentifier:
             }
 
     def _save_custom_bank(self) -> None:
-        try:
-            self.custom_bank_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                'schemaVersion': 1,
-                'updatedAt': time.strftime('%Y-%m-%dT%H:%M:%S'),
-                'models': self.custom_models,
-            }
-            tmp = self.custom_bank_path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            tmp.replace(self.custom_bank_path)
-        except OSError:
-            pass
+        self._save_collection(self.custom_bank_path,'models',self.custom_models)
 
     def _save_runs(self) -> None:
-        try:
-            self.runs_store_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                'schemaVersion': 1,
-                'updatedAt': time.strftime('%Y-%m-%dT%H:%M:%S'),
-                'runs': self.ident_runs[:20],
-            }
-            tmp = self.runs_store_path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            tmp.replace(self.runs_store_path)
-        except OSError:
-            pass
+        self._save_collection(self.runs_store_path,'runs',self.ident_runs[:20])
 
     def bank_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -1774,13 +1827,19 @@ class ModelIdentifier:
             'items': entries[: max(1, min(300, int(limit or 80)))],
         }
 
-    def _combined_behavioral_models(self) -> dict[str, dict[str, Any]]:
+    def _combined_behavioral_models(self, *, simulated=False, channel_id=None) -> dict[str, dict[str, Any]]:
         """Merge built-in 161 Pamela models + custom enrolled models (protect built-in references on collision)."""
         out: dict[str, dict[str, Any]] = {}
         for mid, cells in (self.pamela.get('models') or {}).items():
             out[mid] = {'source': 'pamela-161', 'vendor': model_vendor(mid), 'cells': cells}
         with self._lock:
             for mid, entry in self.custom_models.items():
+                if entry.get('kind')=='service-local-1':
+                    continue  # hashed distributions are only comparable via the bound service action
+                if entry.get('simulated') is True and not simulated:
+                    continue
+                if channel_id is not None and entry.get('channelId')!=channel_id:
+                    continue
                 if mid in out:
                     continue  # history is retained, not a replacement for the external bank
                 out[mid] = {
@@ -1796,8 +1855,13 @@ class ModelIdentifier:
         probes: list[dict[str, str]],
         *,
         claimed_model: str = '',
+        simulated: bool = False,
+        channel_id: str | None = None,
+        public_only: bool = False,
     ) -> dict[str, Any]:
-        bank = self._combined_behavioral_models()
+        bank = self._combined_behavioral_models(simulated=simulated,channel_id=channel_id)
+        if public_only:
+            bank={k:v for k,v in bank.items() if v['source']=='pamela-161'}
         active_probes = [p for p in probes if sum((observed_cells.get(p['id']) or {}).values()) > 0]
         if not active_probes:
             return {'matches': [], 'claimedRef': None, 'claimedMatch': None, 'activeCells': 0}
@@ -2072,7 +2136,7 @@ class ModelIdentifier:
 
         def measure(probe_id: str | None) -> tuple[int, str]:
             text = probe_map[probe_id]['text'] if probe_id is not None else ''
-            resp = PB._http_call(
+            resp = FB.send(PB._http_call, '分词器',
                 protocol=protocol,
                 endpoint=endpoint,
                 model=model,
@@ -2081,11 +2145,12 @@ class ModelIdentifier:
                 max_tokens=8,
                 temperature=0.0,
                 timeout=20.0,
-                **({'session_id': session_id} if session_id else {}),
+                **({'session_id': PB._new_opencode_session_id()} if session_id else {}),
             )
             if on_step is not None:
                 on_step()
-            return int(resp.get('promptTokens') or 0), str(resp.get('responseModel') or '')
+            measured=not (resp.get('failure') or resp.get('truncated') or resp.get('promptTokensEstimated'))
+            return int(resp.get('promptTokens') or 0) if measured else 0, str(resp.get('responseModel') or '')
 
         # Initial baseline
         b0, rm0 = measure(None)
@@ -2334,7 +2399,7 @@ class ModelIdentifier:
                 'baselines': [],
             }
 
-        comparison = self.compare_behavioral(observed_cells, probes, claimed_model=claim)
+        comparison = self.compare_behavioral(observed_cells, probes, claimed_model=claim, simulated=True)
         v_eval = self._evaluate_verdict(
             comparison=comparison,
             tokenizer_report=tok_report,
@@ -2477,7 +2542,7 @@ class ModelIdentifier:
         # Verdict evaluation
         if decision == 'not_model':
             verdict, label, tone = 'NOT_MODEL_OUTPUT', '序列形态异常', 'alert'
-            summary = '相邻数字变化方式不符合语言模型直觉序列特征（疑似调用脚本/排序/伪随机数生成），未输出模型排名。'
+            summary = '相邻数字变化不符合当前参考形态，无法归因；不推断生成方式。'
         elif decision == 'unscorable' or top1 is None:
             verdict, label, tone = 'INCONCLUSIVE', '有效回答不足 · 无法归因', 'muted'
             summary = f'仅收集到 {analysis.get("used_outputs", 0)}/{analysis.get("total_outputs", 3)} 条有效整数序列（每条需 ≥80 个 1..355 整数），请检查接口输出长度上限后重试。'
@@ -2542,6 +2607,7 @@ class ModelIdentifier:
         result = {
             'id': f'ident-{uuid.uuid4().hex}',
             'engine': 'dubias',
+            'scoringMethod': analysis.get('method', 'shared-detector-v2'),
             'metricMode': 'prob',
             'fingerprintId': fp_id,
             'timestamp': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -2592,9 +2658,16 @@ class ModelIdentifier:
         simulated: bool = False,
         note: str = '',
         record: bool = True,
+        source: str = '', session_code: str = '',
     ) -> dict[str, Any]:
         """Score 1–3 Dubias integer-choice replies (Desktop Harvest / Paste / MCP) against Dec-2026 flagship models."""
         t0 = time.perf_counter()
+        if not 1<=len(outputs)<=3:
+            raise ValueError('一次只能提交 1–3 条独立回答')
+        source_tags = {o.get('source') for o in outputs if 'source' in o}
+        origin = 'simulation' if simulated else source or ('mcp' if source_mode=='mcp' else 'manual')
+        if source_tags and source_tags!={origin}:
+            raise ValueError('禁止混合来源回答')
         analysis = self.dubias.analyze_outputs(outputs, allow_partial=True)
         tok_report = {
             'supported': False,
@@ -2608,11 +2681,13 @@ class ModelIdentifier:
             claimed_model=claimed_model,
             mode=source_mode,
             target=target,
-            response_models=[claimed_model] if claimed_model else [],
+            response_models=[],  # An input label isn't an observed provider response.
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             simulated=simulated,
         )
+        result.update(source=origin, sessionCode=session_code)
         SC.finish(self,result)
+        self._bind_legacy(result,{})
         if record:
             self._record_run(result)
         return result
@@ -2686,6 +2761,7 @@ class ModelIdentifier:
             result['protocol']=protocol if mode=='http' else mode
             self._attach_group_context(result, payload)
             SC.finish(self,result)
+            self._bind_legacy(result,payload)
             if record:
                 self._record_run(result)
             return result
@@ -2700,13 +2776,14 @@ class ModelIdentifier:
                 raise ValueError(f'不支持的本机 CLI：{cli_agent}')
 
         t0 = time.perf_counter()
-        opencode_session_id = PB._new_opencode_session_id() if (mode == 'http' and PB._is_opencode_url(endpoint)) else None
+        needs_session = mode == 'http' and PB._is_opencode_url(endpoint)
         challenges = DD.generate_dubias_challenges(count=3)
-        tok_est = 12 if (mode == 'http' and include_tokenizer) else 0
+        tok_est = TOKENIZER_MODEL["maximumProbes"]+4 if (mode == 'http' and include_tokenizer) else 0
         total_steps = 3 + tok_est
         done_steps = 0
         step_lock = threading.Lock()
         outputs: list[dict[str, Any]] = [{'text': '', 'expected_count': c['expected_count']} for c in challenges]
+        metadata=[{} for _ in challenges]
         request_rows=[dict(index=i+1,stage='数值 · '+str(i+1),status='missing') for i in range(len(challenges))]
         response_models: list[str] = []
         errors: list[str] = []
@@ -2724,7 +2801,7 @@ class ModelIdentifier:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError('用户已取消本次盲测')
             if mode == 'http':
-                resp = PB._http_call(
+                resp = FB.send(PB._http_call, '数值 · '+str(idx+1),
                     protocol=protocol,
                     endpoint=endpoint,
                     model=claimed_model,
@@ -2733,10 +2810,10 @@ class ModelIdentifier:
                     max_tokens=8192,
                     temperature=1.0,
                     timeout=120.0,
-                    **({'session_id': opencode_session_id} if opencode_session_id else {}),
+                    **({'session_id': PB._new_opencode_session_id()} if needs_session else {}),
                 )
             else:
-                resp = PB._cli_call(
+                resp = FB.send(PB._cli_call,'CLI 数值',
                     cli_agent=cli_agent,
                     model=claimed_model,
                     prompt=ch['prompt'],
@@ -2756,10 +2833,11 @@ class ModelIdentifier:
                     break
                 try:
                     idx, resp = fut.result()
-                    request_rows[idx].update(status='truncated' if resp.get('truncated') else 'ok',
+                    metadata[idx]=FE.transport_info(resp,claimed_model)
+                    request_rows[idx].update(status=resp.get('failure') or ('truncated' if resp.get('truncated') else 'ok'),
                         attempts=resp.get('attempts',1),elapsedMs=resp.get('elapsedMs'),
                         responseModel=resp.get('responseModel') or '')
-                    outputs[idx] = {'text': '' if resp.get('truncated') else str(resp.get('text') or ''),
+                    outputs[idx] = {'text': str(resp.get('text') or ''), 'truncated':resp.get('truncated'), 'failure':resp.get('failure'),
                                     'expected_count': challenges[idx]['expected_count']}
                     if resp.get('responseModel'):
                         response_models.append(str(resp['responseModel']))
@@ -2793,7 +2871,7 @@ class ModelIdentifier:
                     api_key=api_key,
                     claimed_model=claimed_model,
                     on_step=on_tok_step,
-                    **({'session_id': opencode_session_id} if opencode_session_id else {}),
+                    **({'session_id': PB._new_opencode_session_id()} if needs_session else {}),
                 )
                 for rm in tok_report.get('responseModels') or []:
                     if rm:
@@ -2831,6 +2909,7 @@ class ModelIdentifier:
         )
         result['protocol']=PB.probe_protocol(protocol,endpoint) if mode=='http' else mode
         result['observations']=SC.public_observations(request_rows)
+        result['collectionQuality']=FE.collection_quality(metadata,result.get('challengeEvidence') or ())
         SC.finish(self,result)
         if record:
             self._record_run(result)
@@ -2850,6 +2929,10 @@ class ModelIdentifier:
                 result['groupModelId'] = mdl['id']
                 result['groupModelName'] = mdl['name']
 
+    def _bind_legacy(self,run,payload):
+        FE.legacy_bind(self,run,payload,meter=FB.ACTIVE.get(),seal=SC.seal)
+
+    @FB.guarded('identify', identification_limit, SC.seal)
     def run_identification(
         self,
         payload: dict[str, Any],
@@ -2864,12 +2947,33 @@ class ModelIdentifier:
         if mode not in ('http', 'cli'):
             raise ValueError('识别通道仅支持 http 或 cli')
 
-        if payload.get('sixChecks') is True:
+        if 'versionCheck' in payload and type(payload['versionCheck']) is not bool:
+            raise ValueError('versionCheck 必须是布尔值')
+        if payload.get('versionCheck') is True:
+            if type(payload.get('versionKnowledge', False)) is not bool:
+                raise ValueError('versionKnowledge 必须是布尔值')
+            if (mode != 'http' or payload.get('engine') != 'dubias' or payload.get('sixChecks')
+                    or payload.get('pairRunId') or payload.get('includeSpecific') or payload.get('includePollution')):
+                raise ValueError('版本精鉴仅支持独立 HTTP 数值引擎，不可与其他联检合并')
+        if payload.get('sixChecks') is True or payload.get('versionCheck') is True:
             if mode != 'http' or payload.get('engine') != 'dubias':
                 raise ValueError('五项联检仅支持 HTTP 数值引擎')
-            result = SC.six(self,payload,allow_network,on_progress,cancel_event)
+            version = payload.get('versionCheck') is True
+            engine = None
+            if version:
+                import version_verifier as engine
+                import audit_risk
+                audit_risk.options(payload)
+            result = SC.six(self,dict(payload, _collectAudit=version),allow_network,on_progress,cancel_event,
+                            version_engine=engine)
             self._attach_group_context(result, payload)
             SC.finish(self,result)
+            self._bind_legacy(result,payload)
+            if version:
+                import audit_sessions
+                persistent = record and allow_network and not PB._is_loopback_url(str(payload.get('endpoint') or ''))
+                audit_sessions.attach(self, payload, result, persistent)
+                SC.seal(result)
             if record:
                 self._record_run(result)
             return result
@@ -2889,6 +2993,7 @@ class ModelIdentifier:
                 record=False,
             )
             self._attach_group_context(res, payload)
+            self._bind_legacy(res,payload)
             if record:
                 self._record_run(res)
             return res
@@ -2934,6 +3039,7 @@ class ModelIdentifier:
             result['protocol']=protocol if mode=='http' else mode
             self._attach_group_context(result, payload)
             SC.finish(self,result)
+            self._bind_legacy(result,payload)
             if record:
                 self._record_run(result)
             return result
@@ -2948,10 +3054,11 @@ class ModelIdentifier:
                 raise ValueError(f'不支持的本机 CLI：{cli_agent}')
 
         t0 = time.perf_counter()
-        opencode_session_id = PB._new_opencode_session_id() if (mode == 'http' and PB._is_opencode_url(endpoint)) else None
+        needs_session = mode == 'http' and PB._is_opencode_url(endpoint)
         jobs = [(p, rep) for rep in range(samples_n) for p in random.sample(probes, len(probes))]
         observations = [dict(cell=p['id'],repeat=r+1,status='missing') for p,r in jobs]
-        tok_est = 12 if (mode == 'http' and include_tokenizer) else 0
+        metadata=[{} for _ in jobs]
+        tok_est = TOKENIZER_MODEL["maximumProbes"]+4 if (mode == 'http' and include_tokenizer) else 0
         total_steps = len(jobs) + tok_est
         done_steps = 0
         step_lock = threading.Lock()
@@ -2973,7 +3080,7 @@ class ModelIdentifier:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError('用户已取消本次盲测')
             if mode == 'http':
-                resp = PB._http_call(
+                resp = FB.send(PB._http_call, '行为 · '+probe['id'],
                     protocol=protocol,
                     endpoint=endpoint,
                     model=claimed_model,
@@ -2983,10 +3090,10 @@ class ModelIdentifier:
                     max_tokens=512,
                     temperature=1.0,
                     timeout=45.0,
-                    **({'session_id': opencode_session_id} if opencode_session_id else {}),
+                    **({'session_id': PB._new_opencode_session_id()} if needs_session else {}),
                 )
             else:
-                resp = PB._cli_call(
+                resp = FB.send(PB._cli_call,'CLI 行为',
                     cli_agent=cli_agent,
                     model=claimed_model,
                     prompt=cli_pamela_prompt(probe),
@@ -2995,8 +3102,8 @@ class ModelIdentifier:
                 )
             norm = normalize_pamela_answer(resp.get('text') or '', probe)
             return {
-                'probeId': probe['id'],
-                'ok': not resp.get('truncated') and norm['answerClass'] == 'valid' and bool(norm['answer']),
+                'probeId': probe['id'], 'metadata':FE.transport_info(resp,claimed_model),
+                'ok': not resp.get('failure') and not resp.get('truncated') and norm['answerClass'] == 'valid' and bool(norm['answer']),
                 'attempts': resp.get('attempts',1), 'elapsedMs':resp.get('elapsedMs'),
                 'answer': norm['answer'],
                 'answerClass': 'truncated' if resp.get('truncated') else norm['answerClass'],
@@ -3015,6 +3122,7 @@ class ModelIdentifier:
                     break
                 try:
                     r = fut.result()
+                    metadata[futs[fut]]=r['metadata']
                     observations[futs[fut]].update(status=r['answerClass'],responseModel=r['responseModel'],
                         elapsedMs=r.get('elapsedMs'),attempts=r.get('attempts'),
                         answerDigest=SC.digest(r['answer']) if r['ok'] else None)
@@ -3053,7 +3161,7 @@ class ModelIdentifier:
                     api_key=api_key,
                     claimed_model=claimed_model,
                     on_step=on_tok_step,
-                    **({'session_id': opencode_session_id} if opencode_session_id else {}),
+                    **({'session_id': PB._new_opencode_session_id()} if needs_session else {}),
                 )
                 for rm in tok_report.get('responseModels') or []:
                     if rm:
@@ -3149,8 +3257,10 @@ class ModelIdentifier:
         }
         result['protocol']=protocol if mode=='http' else mode
         result['observations'] = SC.public_observations(observations)
+        result['collectionQuality']=FE.collection_quality(metadata)
         self._attach_group_context(result, payload)
         SC.finish(self,result)
+        self._bind_legacy(result,payload)
         if record:
             self._record_run(result)
         return result
@@ -3166,6 +3276,7 @@ class ModelIdentifier:
         simulated: bool = False,
         note: str = '',
         record: bool = True,
+        source: str = '', session_code: str = '',
     ) -> dict[str, Any]:
         """Score externally collected Pamela cell counts (Desktop Harvest / Paste / MCP)."""
         probes = [p for p in PAMELA_PROBES if p['id'] in observed_cells and sum((observed_cells.get(p['id']) or {}).values()) > 0]
@@ -3238,7 +3349,7 @@ class ModelIdentifier:
             'profileLabel': f'桌面端回采 ({cells_n} 组 · {total_valid} 样本)',
             'target': target,
             'claimedModel': claimed_model,
-            'responseModels': [claimed_model] if claimed_model else [],
+            'responseModels': [],
             'simulated': simulated,
             'simScenario': '',
             'cellsRequested': cells_n,
@@ -3265,7 +3376,9 @@ class ModelIdentifier:
             'tokenizer': tok_report,
             'errors': [],
         }
+        result.update(source=source, sessionCode=session_code)
         SC.finish(self,result)
+        self._bind_legacy(result,{})
         if record:
             self._record_run(result)
         return result
@@ -3314,8 +3427,10 @@ class ModelIdentifier:
             'groupName': str(run.get('groupName') or ''),
             'groupModelId': mid,
             'groupModelName': str(run.get('groupModelName') or ''),
-            'comparisonKey': SC.digest({k:run.get(k) for k in
-                    ('engine','mode','profile','protocol','simulated','referenceDigest','samplesRequested','setupDigest')}),
+            'context': dict(run.get('context') or {}),
+            'tier': 'demo' if run.get('simulated') else 'observation' if run.get('context') else 'pending',
+            'comparisonKey': SC.digest([run.get('context'), {k:run.get(k) for k in
+                    ('engine','mode','profile','protocol','simulated','referenceDigest','samplesRequested','setupDigest')}]),
             'runId': str(run.get('id') or ''),
             'timestamp': str(run.get('timestamp') or ''),
             'engine': str(run.get('engine') or ('dubias' if run.get('metricMode') == 'prob' else 'pamela')),
@@ -3344,7 +3459,7 @@ class ModelIdentifier:
         }
 
     def _compute_drift_compare(self, run: dict[str, Any]) -> dict[str, Any] | None:
-        if run.get('canSnapshot') is False:
+        if not run.get('context') or any(d.get('issues') for d in run.get('challengeEvidence',[])):
             return None
         cur = self._extract_snapshot_summary(run)
         ck = cur['channelKey']
@@ -3456,52 +3571,40 @@ class ModelIdentifier:
             run = next((r for r in self.ident_runs if r.get('id') == run_id), None)
             if not run:
                 raise ValueError('未找到对应的盲测识别记录')
-            if run.get('canSnapshot') is False:
+            if run.get('canSnapshot') is not True or SC.digest(SC.evidence(run))!=run.get('evidenceDigest'):
                 raise ValueError('本次盲测结果不能设为信道快照')
 
             gid = str(group_id or run.get('groupId') or '').strip()
             mid = str(group_model_id or run.get('groupModelId') or '').strip()
-            req_ch = self.normalize_channel(channel) if str(channel or '').strip() else ''
-            if gid or mid:
-                grp = next((g for g in self.groups if g.get('id') == gid), None)
-                mdl = next((m for m in ((grp or {}).get('models') or []) if m.get('id') == mid), None)
-                if not grp or not mdl:
-                    raise ValueError('找不到目标分组或模型，请先新建或选择分组下的模型')
-                grp_ch = self.normalize_channel(grp.get('channel'))
-                if req_ch and grp_ch != req_ch:
-                    raise ValueError('目标分组不属于当前渠道，请重新选择或创建分组')
-                run['channel'] = grp_ch
-                run['groupChannel'] = grp_ch
-                run['groupId'] = grp['id']
-                run['groupName'] = grp['name']
-                run['groupModelId'] = mdl['id']
-                run['groupModelName'] = mdl['name']
-                snap = self._extract_snapshot_summary(run)
-                snap['savedAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
-                ck = snap['channelKey']
-                mdl['snapshot'] = json.loads(json.dumps(snap, ensure_ascii=False))
-                hist = [s for s in (mdl.get('snapshots') or []) if s.get('runId') != snap['runId']]
-                hist.insert(0, json.loads(json.dumps(snap, ensure_ascii=False)))
-                mdl['snapshots'] = hist[:10]
-                self._save_groups()
+            tier = FE.check_link(self,run,gid,mid,channel)
+            snap = self._extract_snapshot_summary(run)
+            snap.update(savedAt=time.strftime('%Y-%m-%d %H:%M:%S'), tier=tier, evidenceDigest=run['evidenceDigest'])
+            ck = snap['channelKey']
+            if gid:
+                grp = next(g for g in self.groups if g['id']==gid)
+                mdl = next(m for m in grp['models'] if m['id']==mid)
+                old = dict(mdl)
+                if (mdl.get('snapshot') or {}).get('tier') not in (None,'pending',tier):
+                    raise ValueError('演示与正式快照必须分组保存')
+                hist = [s for s in mdl.get('snapshots',[]) if s.get('runId')!=run_id]
+                mdl.update(snapshot=snap,snapshots=[snap,*hist[:9]])
+                try:
+                    self._save_groups()
+                except Exception:
+                    mdl.update(old)
+                    raise
+                self.ident_snapshots[ck] = snap
             else:
-                snap = self._extract_snapshot_summary(run)
-                snap['savedAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
-                ck = snap['channelKey']
-
-            run['channelKey'] = ck
-            self.ident_snapshots[ck] = snap
-            self._save_snapshots()
-            # Re-evaluate driftCompare on other runs sharing this channel
-            for r in self.ident_runs:
-                r_ck = r.get('channelKey') or self._channel_key(
-                    str(r.get('mode') or 'http'), str(r.get('target') or ''), str(r.get('claimedModel') or ''),
-                    group_id=str(r.get('groupId') or ''), group_model_id=str(r.get('groupModelId') or ''),
-                )
-                r['channelKey'] = r_ck
-                if r_ck == ck:
-                    r['driftCompare'] = self._compute_drift_compare(r)
-            self._save_runs()
+                previous = dict(self.ident_snapshots)
+                if self.ident_snapshots.get(ck,{}).get('tier') not in (None,'pending',tier):
+                    raise ValueError('演示与正式快照必须分组保存')
+                self.ident_snapshots[ck] = snap
+                try:
+                    self._save_snapshots()
+                except Exception:
+                    self.ident_snapshots=previous
+                    raise
+            snap=json.loads(json.dumps(snap))
             return snap
 
     def _record_run(self, run: dict[str, Any]) -> None:
@@ -3515,9 +3618,13 @@ class ModelIdentifier:
                 group_model_id=str(run.get('groupModelId') or ''),
             )
             run['driftCompare'] = self._compute_drift_compare(run)
-            self.ident_runs.insert(0, run)
-            del self.ident_runs[20:]
-            self._save_runs()
+            previous=self.ident_runs
+            self.ident_runs=[run,*previous[:19]]
+            try:
+                self._save_runs()
+            except Exception:
+                self.ident_runs=previous
+                raise
 
     def enroll_from_run(
         self,
@@ -3532,12 +3639,13 @@ class ModelIdentifier:
             run = next((r for r in self.ident_runs if r.get('id') == run_id), None)
             if not run:
                 raise ValueError('未找到对应的盲测识别记录')
-            if run.get('canSnapshot') is False:
-                raise ValueError('本次盲测结果不能收录为参考指纹')
+            if (not run.get('context') or run.get('source') not in ('http','simulation')
+                    or not run.get('canEnroll') or run.get('threshold') is None or run.get('engine')!='pamela'):
+                raise ValueError('来源不明、样本不完整或不可收录为参考指纹')
             observed = run.get('observedCells') or {}
             usable = {pid: cnt for pid, cnt in observed.items() if isinstance(cnt, dict) and sum(cnt.values()) > 0}
             if len(usable) < 4:
-                raise ValueError('有效采样单元格不足 4 组，无法收录为官方参考指纹')
+                raise ValueError('有效采样单元格不足 4 组，不能收录为本机参考')
 
             raw_id = str(model_id or run.get('claimedModel') or '').strip()
             if not raw_id:
@@ -3568,15 +3676,26 @@ class ModelIdentifier:
             }
             entry['referenceOnly'] = True
             entry['simulated'] = bool(run.get('simulated'))
-            self.custom_models[canonical_id] = entry
-            self._save_custom_bank()
+            if canonical_id in self.pamela['models'] or canonical_id in self.custom_models:
+                raise ValueError('参考标识已存在，不允许覆盖')
+            entry['channelId']=run['context']['channelId']
+            self.custom_models[canonical_id]=entry
+            try:
+                self._save_custom_bank()
+            except Exception:
+                self.custom_models.pop(canonical_id,None)
+                raise
             return entry
 
     def delete_custom_model(self, model_id: str) -> bool:
         with self._lock:
             if model_id in self.custom_models:
-                del self.custom_models[model_id]
-                self._save_custom_bank()
+                old=self.custom_models.pop(model_id)
+                try:
+                    self._save_custom_bank()
+                except Exception:
+                    self.custom_models[model_id]=old
+                    raise
                 return True
             return False
 
@@ -3622,6 +3741,7 @@ class ModelIdentifier:
             r_ds1214['groupModelId'] = 'mdl-demo-ds1214'
             r_ds1214['groupModelName'] = 'deepseek-v4.1-flash-1214'
             r_ds1214['channelKey'] = self._channel_key('http', '', '', group_id='grp-demo-default', group_model_id='mdl-demo-ds1214')
+            self._bind_legacy(r_ds1214, r_ds1214)
             SC.seal(r_ds1214)
             snap = self._extract_snapshot_summary(r_ds1214)
             snap['savedAt'] = '2026-12-14 21:30:00'
@@ -3662,6 +3782,7 @@ class ModelIdentifier:
             r_ds1214['driftCompare'] = None
             r_ds_stale['driftCompare'] = self._compute_drift_compare(r_ds_stale)
             SC.finish(self,r_swap)
+            self._bind_legacy( r_swap, r_swap)
             self.ident_runs = [r_ds1214, r_ds_stale, r_swap]
             self._save_runs()
             if not self.specific_runs:
@@ -3683,9 +3804,12 @@ class ModelIdentifier:
 
     def build_payload(self) -> dict[str, Any]:
         with self._lock:
+            bank = self.bank_summary()
             return {
-                'bank': self.bank_summary(),
-                'bankStatus': self.dubias_bank_status(),
+                'bank': bank,
+                'historyWarnings': ['旧记录损坏或不支持，原文件已保留，相关写入已停用：'+p.name
+                                    for p in sorted(self._files.blocked)],
+                'bankStatus': dict(bank['dubiasStatus']),
                 'snapshots': dict(self.ident_snapshots),
                 'groups': self.list_groups(),
                 'profiles': [

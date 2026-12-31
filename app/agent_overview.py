@@ -759,7 +759,7 @@ def build_desktop_overview(source, sessions, window_key, now):
         'speed': {
             'tokens_per_second': live_value,
             'available': live_value is not None,
-            'estimated': False,
+            'estimated': bool(live_value is not None),
             'basis': 'live' if live_value is not None else 'none',
             'axis': 'time',
             'series': speed_series,

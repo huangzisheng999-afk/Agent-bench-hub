@@ -396,18 +396,17 @@ def evaluate_session_degradation(
     score = 0.0
 
     # 1. Model Identity / Silent Route Drift (passive)
+    from fingerprint_evidence import same_model
     identity_mismatch = (
         bool(req_model) and bool(observed_model)
         and observed_model != '—'
-        and req_model.lower().split('/')[-1].split(':')[-1] != observed_model.lower().split('/')[-1].split(':')[-1]
+        and not same_model(req_model, observed_model)
     )
     session_override = (
         not identity_mismatch
         and bool(cfg_default) and bool(observed_model)
         and observed_model != '—'
-        and cfg_default.lower() != observed_model.lower()
-        and cfg_default.lower() not in observed_model.lower()
-        and observed_model.lower() not in cfg_default.lower()
+        and not same_model(cfg_default, observed_model)
     )
     if identity_mismatch:
         signals.append({

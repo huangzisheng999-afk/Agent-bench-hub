@@ -12,7 +12,10 @@ STRICT SAFETY CONTRACT:
 from __future__ import annotations
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+import fingerprint_budget as FB
+from fingerprint_evidence import is_loopback_url as _is_loopback_url
+from fingerprint_budget import Pool as ThreadPoolExecutor
 import itertools
 import hashlib
 import http.client
@@ -23,6 +26,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -209,14 +213,6 @@ def _redact(text: str, secret: str = '') -> str:
     return out[:280]
 
 
-def _is_loopback_url(url: str) -> bool:
-    try:
-        parsed = urllib.parse.urlparse(url)
-        return parsed.scheme in ('http', 'https') and parsed.hostname in ('127.0.0.1', 'localhost', '::1')
-    except ValueError:
-        return False
-
-
 def _is_opencode_url(url: str) -> bool:
     try:
         host = (urllib.parse.urlparse(str(url or '').strip()).hostname or '').lower()
@@ -238,6 +234,11 @@ def _validate_http_url(url: str, *, protocol: str = '', model: str = '') -> str:
         raise ValueError('地址或端口无效（端口范围 1–65535）')
     if parsed.username is not None or parsed.password is not None:
         raise ValueError('地址中不能包含凭据')
+    # Collapse only repeated identical API-version segments, never a gateway prefix.
+    path = re.sub(r'(/v1(?:beta)?)(?:\1)+(?=/|$)', r'\1', parsed.path)
+    if path != parsed.path:
+        parsed = parsed._replace(path=path)
+        clean = parsed.geturl()
     proto = str(protocol or '').strip().lower()
     if proto == 'gemini':
         # Never embed API keys in Gemini URL queries; always strip query and pass x-goog-api-key header.
@@ -451,7 +452,7 @@ def upload_temp_file(
         headers['Authorization'] = f'Bearer {api_key}'
     req = _provider_request(files_url, headers, data=body, method='POST')
     try:
-        with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
+        with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen, single_attempt=True) as resp:
             raw = _response_bytes(resp, time.monotonic() + timeout)
     except TLS.TlsCertificateError as exc:
         raise ProbeTlsError(_redact(str(exc), api_key)) from None
@@ -470,8 +471,8 @@ def upload_temp_file(
         parsed = json.loads(raw)
     except ValueError:
         raise ProbeProtocolError('Files API 返回非 JSON 载荷') from None
-    file_id = str((parsed or {}).get('id') or '').strip() if isinstance(parsed, dict) else ''
-    if not file_id:
+    file_id = parsed.get('id') if isinstance(parsed, dict) else None
+    if not isinstance(file_id,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,255}',file_id):
         raise ProbeProtocolError('Files API 未返回有效 file_id')
     return file_id
 
@@ -484,8 +485,8 @@ def delete_temp_file(
     timeout: float = 15.0,
 ) -> bool:
     """Delete a temporary file previously uploaded via upload_temp_file."""
-    fid = str(file_id or '').strip()
-    if not fid:
+    fid = file_id
+    if not isinstance(fid,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,255}',fid):
         return False
     files_url = _resolve_files_url(endpoint).rstrip('/') + '/' + urllib.parse.quote(fid, safe='')
     headers = {'User-Agent': 'AgentBench-Probe/1.0'}
@@ -493,9 +494,14 @@ def delete_temp_file(
         headers['Authorization'] = f'Bearer {api_key}'
     req = _provider_request(files_url, headers, method='DELETE')
     try:
-        with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
-            _ = resp.read(2048)
-            return 200 <= getattr(resp, 'status', 200) < 300
+        with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen, single_attempt=True) as resp:
+            status=getattr(resp,'status',None)
+            if status==204:
+                return True
+            if status!=200:
+                return False
+            receipt=json.loads(resp.read(8192))
+            return isinstance(receipt,dict) and receipt.get('deleted') is True and receipt.get('id')==fid
     except Exception:
         return False
 
@@ -507,6 +513,7 @@ def fetch_endpoint_models(
     api_key: str = '',
     allow_network: bool = False,
     timeout: float = 4.0,
+    single_attempt: bool = False,
 ) -> dict[str, Any]:
     """Fetch available model IDs via GET /v1/models (or /v1beta/models for Gemini)."""
     proto = str(protocol or 'openai').strip().lower()
@@ -526,6 +533,7 @@ def fetch_endpoint_models(
                 'anthropic/claude-opus-4.6',
                 'qwen/qwen3.5-35b-a3b',
             ],
+            'modelMetadata': {},
             'modelsUrl': demo_url,
             'count': 7,
             'simulated': True,
@@ -545,11 +553,14 @@ def fetch_endpoint_models(
             headers['Authorization'] = f'Bearer {api_key}'
 
     raw = ''
-    deadline = time.monotonic() + 2*timeout + 0.5
-    for attempt in range(2):
+    deadline = time.monotonic() + (timeout if single_attempt else 2*timeout + 0.5)
+    attempts=0
+    for attempt in range(1 if single_attempt else 2):
+        attempts+=1
         req = _provider_request(models_url, headers, method='GET')
         try:
-            with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
+            with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen,
+                                    single_attempt=single_attempt) as resp:
                 raw = _response_bytes(resp, deadline)
                 break
         except TLS.TlsCertificateError as exc:
@@ -561,18 +572,19 @@ def fetch_endpoint_models(
                     err_body = exc.read(1024).decode('utf-8', errors='replace')
             except Exception:
                 pass
-            if exc.code in (429, 502, 503, 504) and attempt == 0:
+            if (not single_attempt and attempt == 0 and exc.code in (502, 503, 504)
+                    and not (exc.headers and exc.headers.get('Retry-After'))):
                 time.sleep(0.5)
                 continue
             raise ProbeHttpError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}', status_code=exc.code) from None
         except http.client.IncompleteRead as exc:
+            if single_attempt:
+                raise ProbeProtocolError('目录响应不完整，未自动重试') from None
             try:
+                attempts+=1
                 raw = _curl_get_text(models_url, headers, timeout=timeout, api_key=api_key)
                 break
             except _CurlHttpStatusError as http_exc:
-                if http_exc.code in (429, 502, 503, 504) and attempt == 0:
-                    time.sleep(0.5)
-                    continue
                 raise ProbeHttpError(str(http_exc), status_code=http_exc.code) from None
             except Exception:
                 if attempt == 0:
@@ -582,7 +594,7 @@ def fetch_endpoint_models(
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             if TLS.is_tls_cert_error(exc):
                 raise ProbeTlsError(_redact(TLS.format_tls_error(exc), api_key)) from None
-            if attempt == 0:
+            if not single_attempt and attempt == 0:
                 time.sleep(0.5)
                 continue
             if isinstance(exc, TimeoutError) or isinstance(getattr(exc, 'reason', None), TimeoutError):
@@ -597,32 +609,137 @@ def fetch_endpoint_models(
     except ValueError:
         raise ProbeProtocolError('模型列表接口返回非 JSON 载荷') from None
 
-    items = []
+    items = parsed
     if isinstance(parsed, dict):
-        items = parsed.get('data') or parsed.get('models') or []
-    elif isinstance(parsed, list):
-        items = parsed
+        if parsed.get('error') or parsed.get('success') is False:
+            raise ProbeProtocolError('模型列表返回错误对象，不能认定渠道或型号可用')
+        items = parsed.get('data', parsed.get('models'))
+    if not isinstance(items, list):
+        raise ProbeProtocolError('未找到有效的模型列表，可手动输入完整型号')
 
     seen: set[str] = set()
     models: list[str] = []
+    model_metadata: dict[str, dict[str, Any]] = {}
     for item in items:
         mid = ''
         if isinstance(item, str):
             mid = item.strip()
         elif isinstance(item, dict):
-            mid = str(item.get('id') or item.get('name') or item.get('model') or '').strip()
+            value = item.get('id') or item.get('name') or item.get('model')
+            mid = value.strip() if isinstance(value, str) else ''
         if proto == 'gemini' and mid.startswith('models/'):
             mid = mid[len('models/'):]
         if mid and mid not in seen:
             seen.add(mid)
             models.append(mid)
+            if isinstance(item, dict):
+                extracted = _extract_endpoint_model_metadata(item, proto)
+                if extracted:
+                    model_metadata[mid] = extracted
+    if items and not models:
+        raise ProbeProtocolError('模型列表未包含有效的型号 ID')
     models.sort(key=lambda s: s.lower())
     return {
         'models': models,
+        'modelMetadata': model_metadata,
         'modelsUrl': models_url,
+        'attempts':attempts,'inference':0,
         'count': len(models),
         'simulated': False,
     }
+
+
+def _extract_endpoint_model_metadata(item: dict[str, Any], proto: str) -> dict[str, Any]:
+    """Extract strictly typed, sanitized capability & limit metadata from a /models entry."""
+    meta: dict[str, Any] = {}
+    lim = item.get('limit') if isinstance(item.get('limit'), dict) else {}
+    top_prov = item.get('top_provider') if isinstance(item.get('top_provider'), dict) else {}
+
+    for raw_ctx in (
+        item.get('inputTokenLimit'),
+        item.get('context_length'),
+        item.get('max_context_length'),
+        item.get('max_model_len'),
+        item.get('context_window'),
+        item.get('contextWindow'),
+        item.get('max_input_tokens'),
+        lim.get('context'),
+        top_prov.get('context_length'),
+    ):
+        cnt = _token_count(raw_ctx)
+        if cnt is not None and cnt >= 1024:
+            meta['contextWindow'] = cnt
+            break
+
+    for raw_out in (
+        item.get('outputTokenLimit'),
+        item.get('max_output_tokens'),
+        item.get('max_completion_tokens'),
+        item.get('maxOutputTokens'),
+        lim.get('output'),
+        top_prov.get('max_completion_tokens'),
+    ):
+        cnt = _token_count(raw_out)
+        if cnt is not None and cnt >= 1:
+            meta['maxOutputTokens'] = cnt
+            break
+
+    allowed_mods = {'text', 'image', 'audio', 'video', 'pdf', 'file'}
+    in_mods: list[str] = []
+
+    def _add_mod(val: Any) -> None:
+        tok = str(val or '').strip().lower()
+        if tok == 'vision':
+            tok = 'image'
+        if tok in allowed_mods and tok not in in_mods:
+            in_mods.append(tok)
+
+    arch = item.get('architecture') if isinstance(item.get('architecture'), dict) else {}
+    mods_obj = item.get('modalities') if isinstance(item.get('modalities'), dict) else {}
+    for seq in (arch.get('input_modalities'), mods_obj.get('input'), item.get('input_modalities')):
+        if isinstance(seq, list):
+            for entry in seq:
+                _add_mod(entry)
+
+    caps_out: dict[str, bool] = {}
+    raw_caps = item.get('capabilities')
+    if isinstance(raw_caps, dict):
+        for src_k, dst_k in (
+            ('vision', 'image'), ('image', 'image'), ('audio', 'audio'),
+            ('video', 'video'), ('pdf', 'pdf'),
+            ('reasoning', 'reasoning'), ('thinking', 'reasoning'),
+            ('tools', 'tools'), ('tool_use', 'tools'), ('function_calling', 'tools'),
+            ('structured_output', 'structured_output'),
+        ):
+            if isinstance(raw_caps.get(src_k), bool):
+                caps_out[dst_k] = raw_caps[src_k]
+                if raw_caps[src_k] and dst_k in allowed_mods:
+                    _add_mod(dst_k)
+        cap_in = raw_caps.get('input')
+        if isinstance(cap_in, dict):
+            for k in ('image', 'audio', 'video', 'pdf', 'text'):
+                if isinstance(cap_in.get(k), bool):
+                    caps_out[k] = cap_in[k]
+                    if cap_in[k]:
+                        _add_mod(k)
+
+    sup_params = item.get('supported_parameters')
+    if isinstance(sup_params, list):
+        p_set = {str(x).strip().lower() for x in sup_params if isinstance(x, str)}
+        if 'tools' in p_set or 'tool_choice' in p_set:
+            caps_out.setdefault('tools', True)
+        if 'reasoning' in p_set or 'include_reasoning' in p_set or 'reasoning_effort' in p_set:
+            caps_out.setdefault('reasoning', True)
+        if 'structured_outputs' in p_set or 'response_format' in p_set:
+            caps_out.setdefault('structured_output', True)
+
+    if in_mods:
+        meta['inputModalities'] = in_mods
+    if caps_out:
+        meta['capabilities'] = caps_out
+    if meta:
+        meta['source'] = 'endpoint'
+    return meta
 
 
 def _normalize_single_token(text: str) -> str:
@@ -695,6 +812,7 @@ class ProbeHttpError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.detail_code = FB.http_detail(status_code, message)
 
 
 class ProbeProtocolError(RuntimeError):
@@ -702,7 +820,11 @@ class ProbeProtocolError(RuntimeError):
 
 
 class ProbeInvalidResponseError(RuntimeError):
-    """Upstream returned HTTP 200 with empty choices/output or blank content."""
+    pass
+
+
+class ProbeEmptyResponse(ProbeInvalidResponseError):
+    pass
 
 
 def _response_bytes(response, deadline):
@@ -718,6 +840,8 @@ def _response_bytes(response, deadline):
                 raise TimeoutError('采样预算耗尽')
             chunk = read_one(65536)
             if not chunk:
+                if getattr(response, 'length', None) and isinstance(response, http.client.HTTPResponse):
+                    raise http.client.IncompleteRead(b'', response.length)
                 break
             chunks.extend(chunk)
     if deadline is not None and time.monotonic() >= deadline:
@@ -821,6 +945,12 @@ def _encode_content_parts(
     return wire, wire_format
 
 
+def _retry_wait(delay, deadline):
+    if deadline is not None and time.monotonic() + delay >= deadline:
+        raise TimeoutError('剩余时间不足以等待下一次尝试')
+    time.sleep(delay)
+
+
 def _http_call(
     *,
     protocol: str,
@@ -843,6 +973,7 @@ def _http_call(
     capture_unrequested_tools: bool = False,
     single_attempt: bool = False,
     session_id: str | None = None,
+    d2_arm: str | None = None,
 ) -> dict[str, Any]:
     """Execute one OpenAI-compatible, Responses, Anthropic Messages, or Gemini Native HTTP call."""
     protocol = probe_protocol(protocol, endpoint)
@@ -968,6 +1099,13 @@ def _http_call(
         elif temperature is not None:
             body['temperature'] = temperature
 
+    if d2_arm is not None:
+        if protocol!='openai' or not single_attempt or system or messages or tools or extra_tools or content_parts:
+            raise ValueError('D2 requires isolated OpenAI Chat text turns')
+        import deepseek_d2 as D2
+        D2.transport(body, d2_arm, urllib.parse.urlsplit(url).hostname)
+    if protocol=='openai' and wire_variant=='completion_tokens':
+        body['max_completion_tokens']=body.pop('max_tokens')
     if tools and protocol != 'gemini':
         if protocol == 'anthropic':
             body['tools'] = [dict(name=t['name'], description=t['description'], input_schema=t['parameters']) for t in tools]
@@ -984,6 +1122,7 @@ def _http_call(
     raw = ''
     elapsed_ms = 0.0
     resp_headers: dict[str, str] = {}
+    http_status = None
     max_attempts = 1 if single_attempt else 3
     compat_adapted = False
     for attempt in range(max_attempts):
@@ -995,9 +1134,10 @@ def _http_call(
         req = _provider_request(url, headers, data=data, method='POST')
         t0 = time.perf_counter()
         try:
-            with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen) as resp:
+            with TLS.urlopen_secure(req, timeout=timeout, urlopen_fn=urllib.request.urlopen, single_attempt=single_attempt) as resp:
                 raw = _response_bytes(resp, deadline)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                http_status = getattr(resp, 'status', None)
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 break
         except TLS.TlsCertificateError as exc:
@@ -1005,7 +1145,7 @@ def _http_call(
         except urllib.error.HTTPError as exc:
             err_body = ''
             try:
-                err_body = exc.read().decode('utf-8', errors='replace')
+                err_body = exc.read(4096).decode('utf-8', errors='replace')
             except Exception:
                 pass
             # Auto-adapt once for OpenAI reasoning models rejecting `max_tokens` or `temperature`
@@ -1025,8 +1165,9 @@ def _http_call(
                     compat_adapted = True
                     data = json.dumps(body, ensure_ascii=False).encode('utf-8')
                     continue
-            if replay_transient and exc.code in (429, 502, 503, 504) and attempt < max_attempts - 1:
-                time.sleep(0.6 * (attempt + 1))
+            if (replay_transient and exc.code in (502, 503, 504) and attempt < max_attempts - 1
+                    and not (exc.headers and exc.headers.get('Retry-After'))):
+                _retry_wait(.6 * (attempt + 1), deadline)
                 continue
             raise ProbeHttpError(f'HTTP {exc.code}: {_redact(err_body or exc.reason, api_key)}', status_code=exc.code) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
@@ -1035,8 +1176,12 @@ def _http_call(
             if (deadline is not None and time.monotonic() >= deadline) or isinstance(getattr(exc, 'reason', exc), TimeoutError):
                 raise TimeoutError('探针请求超时') from None
             if replay_transient and attempt < max_attempts - 1:
-                time.sleep(0.5 * (attempt + 1))
+                _retry_wait(.5 * (attempt + 1), deadline)
                 continue
+            if isinstance(getattr(exc, 'reason', exc), socket.gaierror):
+                error = ProbeTransportError('域名解析失败')
+                error.detail_code = 'dns'
+                raise error from None
             raise ProbeTransportError('网络连接中断') from None
 
     ctype = str(resp_headers.get('content-type') or '').lower()
@@ -1069,6 +1214,8 @@ def _http_call(
         limit_field = 'maxOutputTokens'
         output_limit = body['generationConfig']['maxOutputTokens']
         reported_output = _token_count(usage.get('candidatesTokenCount'))
+        if reported_output is not None:
+            reported_output += _token_count(usage.get('thoughtsTokenCount')) or 0
     else:
         limit_field = next(k for k in ('max_output_tokens', 'max_completion_tokens', 'max_tokens') if k in body)
         output_limit = body[limit_field]
@@ -1123,7 +1270,10 @@ def _http_call(
     elif protocol == 'anthropic':
         truncated = parsed.get('stop_reason') == 'max_tokens'
         blocks = _parts(parsed.get('content'))
-        text_parts = [str(b.get('text') or '') for b in blocks if isinstance(b, dict) and b.get('type') == 'text']
+        if parsed.get('role','assistant')!='assistant' or any(b.get('type')=='text'
+                and not isinstance(b.get('text'),str) for b in blocks):
+            raise ProbeProtocolError('Messages 回答角色或文本结构不符')
+        text_parts = [b['text'] for b in blocks if b.get('type') == 'text']
         thinking_blocks_raw = [b for b in blocks if isinstance(b, dict) and b.get('type') in ('thinking', 'reasoning')]
         if thinking_blocks_raw:
             thinking_meta = {
@@ -1163,10 +1313,15 @@ def _http_call(
             if not isinstance(raw_msg, dict):
                 raise ProbeProtocolError('消息结构异常')
             msg = raw_msg
+            if msg.get('role','assistant')!='assistant':
+                raise ProbeProtocolError('Chat 回答角色不符')
             raw_content = msg.get('content')
             if raw_content is not None and not isinstance(raw_content, (str, list)):
                 raise ProbeProtocolError('回答内容结构异常')
             if isinstance(raw_content, list):
+                if any(not isinstance(part,dict) or (part.get('type') in (None,'text','output_text')
+                       and not isinstance(part.get('text'),str)) for part in raw_content):
+                    raise ProbeProtocolError('Chat 文本块结构异常')
                 text = '\n'.join(
                     str(part.get('text') or '')
                     for part in raw_content
@@ -1202,10 +1357,76 @@ def _http_call(
                     args = None
             calls.append(dict(name=call.get('name'), args=args))
 
-    has_valid_tool_call = bool((tools or capture_unrequested_tools) and any(isinstance(c, dict) and c.get('name') for c in calls))
-    if not text and not has_valid_tool_call and not truncated:
-        raise ProbeInvalidResponseError('HTTP 200 但返回内容为空或仅包含空白字符')
+    finish=''
+    refused = False
+    pending = False
+    if protocol=='gemini':
+        finish=str(cand0.get('finishReason') or '').lower()
+        refused=finish in ('safety','recitation','blocklist','prohibited_content','spii','image_safety','image_prohibited_content')
+        pending=finish=='continuation' or bool(any('functionCall' in p for p in gemini_parts) and not calls)
+        if finish not in ('','stop','max_tokens','continuation') and not refused:
+            raise ProbeProtocolError('Gemini 未正常生成')
+    elif protocol=='responses' or ('output' in parsed and not msg and not blocks):
+        finish=str(parsed.get('status') or '')
+        items=_parts(parsed.get('output'))
+        reason=(parsed.get('incomplete_details') or {})
+        refused=(isinstance(reason,dict) and reason.get('reason')=='content_filter') or any(
+            x.get('type')=='refusal' for item in items for x in _parts(item.get('content')))
+        truncated=not refused and (finish=='incomplete' or any(i.get('status')=='incomplete' for i in items))
+        pending=any(i.get('status') in ('in_progress','queued') or (i.get('type')=='function_call' and not calls)
+                    for i in items)
+        if finish not in ('','completed','incomplete'):
+            raise ProbeProtocolError('Responses 未完成，不能判卷')
+    elif protocol=='anthropic':
+        finish=str(parsed.get('stop_reason') or '')
+        refused=finish=='refusal'
+        truncated=finish in ('max_tokens','model_context_window_exceeded')
+        pending=finish=='pause_turn' or (finish=='tool_use' and not calls)
+        if finish not in ('','end_turn','stop_sequence','max_tokens','model_context_window_exceeded','pause_turn','tool_use','refusal'):
+            raise ProbeProtocolError('Messages 停止原因未知')
+    else:
+        finish=str(choices[0].get('finish_reason') or '')
+        refused=bool(msg.get('refusal')) or finish=='content_filter'
+        pending=bool((finish in ('tool_calls','function_call') or msg.get('tool_calls')) and not calls)
+        if finish not in ('','stop','length','content_filter','tool_calls','function_call'):
+            raise ProbeProtocolError('Chat 停止原因未知')
+    # Only a closed diagnostic enum leaves this adapter, never chain-of-thought.
+    cause = None
+    if refused:
+        cause = 'filtered'
+    elif truncated:
+        if finish == 'model_context_window_exceeded':
+            cause = 'context_window'
+        elif finish == 'incomplete' and not (isinstance(reason,dict) and reason.get('reason') == 'max_output_tokens'):
+            cause = 'incomplete_unknown'
+        elif not text and (reasoning_text or reasoning_tokens):
+            cause = 'reasoning_limit'
+        else:
+            cause = 'output_limit'
+    elif not text and not calls and not pending:
+        error = ProbeEmptyResponse('HTTP 200 但返回内容为空或仅包含空白字符')
+        error.end_cause = 'reasoning_only' if reasoning_text or reasoning_tokens else 'empty_final'
+        error.metrics = dict(promptTokens=prompt_tokens, completionTokens=reported_output,
+                             cacheReadTokens=cache_read, cacheWriteTokens=cache_write)
+        raise error
+    elif single_attempt and re.search(r'</?(?:think|thinking|reasoning)>', text, re.I):
+        cause = 'unseparated_reasoning'
+        text, calls = '', []
+    # A provider-issued request identity must be a non-empty scalar ID.
+    # Do not silently mint IDs for absent, malformed or intermediate responses.
+    wire_id = parsed.get('responseId' if protocol=='gemini' else 'id')
+    reply_id = wire_id.strip() if isinstance(wire_id,str) and len(wire_id)<=1024 else ''
     return {
+        **({'d2Gaps': D2.likelihoods(parsed)} if d2_arm=='long' else {}),
+        'finish':finish, 'truncated':truncated, 'refusal':refused, 'toolPending':pending,
+        **({'endCause':cause} if cause else {}),
+        **({'failure':'ungradable'} if cause=='unseparated_reasoning' else {}),
+        **({'httpStatus':http_status} if type(http_status) is int else {}),
+        'terminalUnreported':not bool(finish),
+        # A compatible text fallback is displayable, not interchangeable with
+        # a response obtained under the declared sampling protocol.
+        'protocolMismatch':protocol in ('openai','anthropic') and 'output' in parsed and not msg and not blocks,
+        **({'failure':'refusal'} if refused else {'failure':'tool_pending'} if pending else {}),
         **({'toolCalls': calls} if tools else {}),
         **({'unrequestedToolCalls': calls} if (capture_unrequested_tools and not tools and calls) else {}),
         **({'serverToolCalls': server_tool_calls} if server_tool_calls else {}),
@@ -1215,9 +1436,10 @@ def _http_call(
         'text': text,
         'reasoningText': reasoning_text,
         'responseModel': response_model,
+        'replyIdDigest': hashlib.sha256(reply_id.encode()).hexdigest() if reply_id else None,
         'systemFingerprint': str(parsed.get('system_fingerprint') or ''),
-        'promptTokens': prompt_tokens or 0,
-        'promptTokensEstimated': not prompt_tokens,
+        'promptTokens': prompt_tokens,
+        'promptTokensEstimated': prompt_tokens is None,
         'cacheWriteTokens': cache_write,
         'effortSent': bool(
             body.get('reasoning_effort')
@@ -1225,12 +1447,11 @@ def _http_call(
             or (protocol == 'anthropic' and reasoning_effort)
             or (protocol == 'gemini' and reasoning_effort)
         ),
-        'truncated': truncated,
         'limitField': limit_field,
         'outputLimit': output_limit,
         'reportedOutput': reported_output,
         'attempts': attempt + 1,
-        'completionTokens': completion_tokens,
+        'completionTokens': reported_output,
         'cacheReadTokens': cache_read,
         'reasoningTokens': reasoning_tokens,
         'elapsedMs': round(elapsed_ms, 1),
@@ -1313,6 +1534,8 @@ def _cli_call(
     prompt: str,
     timeout: float = 35.0,
     reasoning_effort: str | None = None,
+    cancel_event=None,
+    on_launch=None,
 ) -> dict[str, Any]:
     """Execute one controlled single-shot probe via an installed local CLI."""
     if cli_agent not in allowed_cli_agents():
@@ -1386,27 +1609,16 @@ def _cli_call(
 
     t0 = time.perf_counter()
     try:
-        run_env = ({**os.environ, **extra_env} if extra_env else None)
-        proc = subprocess.run(
-            cmd,
-            shell=False,
-            env=run_env,
-            input=(prompt if use_stdin else None),
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=timeout,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        from fingerprint_cli import run
+        proc = run(cmd,prompt if use_stdin else None,timeout,cancel_event,extra_env,on_launch=on_launch)
     except subprocess.TimeoutExpired:
         raise ProbeTimeout(f'{cli_agent} CLI 探针超时（>{int(timeout)}s）') from None
     except OSError as exc:
         raise RuntimeError(f'启动 {cli_agent} CLI 失败：{exc}') from None
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if proc.returncode != 0 and not proc.stdout.strip():
-        raise RuntimeError(f'{cli_agent} CLI 返回错误码 {proc.returncode}：{_redact(proc.stderr)}')
+    if proc.returncode != 0:
+        raise RuntimeError(f'{cli_agent} CLI 返回错误码 {proc.returncode}')
 
     raw = proc.stdout.strip()
     text = raw
@@ -1491,6 +1703,7 @@ def _cli_call(
             text = collected_text[-1].strip()
 
     prompt_tokens_estimated = (prompt_tokens <= 0)
+    completion_estimated = (completion_tokens <= 0)
     if prompt_tokens == 0:
         prompt_tokens = max(1, len(prompt) // 3)
     if completion_tokens == 0:
@@ -1503,6 +1716,7 @@ def _cli_call(
         'systemFingerprint': f'cli:{cli_agent}',
         'promptTokens': prompt_tokens or 0,
         'promptTokensEstimated': prompt_tokens_estimated,
+        'completionTokensEstimated': completion_estimated,
         'completionTokens': completion_tokens,
         'cacheReadTokens': cache_read,
         'reasoningTokens': reasoning_tokens,
@@ -1643,6 +1857,7 @@ def estimate_probe_eta(
     }
 
 
+@FB.guarded('probe', estimate_probe_eta)
 def run_probe_suite(
     *,
     mode: str,
@@ -1658,6 +1873,7 @@ def run_probe_suite(
     baseline: dict[str, Any] | None = None,
     allow_network: bool = False,
     simulate_scenario: str | None = None,
+    limits: dict | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -1732,7 +1948,8 @@ def run_probe_suite(
                 tasks=tasks,
             )
         elif mode == 'http':
-            res = _http_call(
+            res = FB.send(_http_call, '能力探针',
+                wire_variant='completion_tokens' if protocol=='openai' and re.match(r'^(?:gpt-[5-9]|o[1-9])',declared_model) else 'default',
                 deadline=deadline, replay_transient=False,
                 timeout=35.0,
                 protocol=protocol,
@@ -1747,7 +1964,7 @@ def run_probe_suite(
                 **({'session_id': opencode_session_id} if opencode_session_id else {}),
             )
         else:
-            res = _cli_call(
+            res = FB.send(_cli_call,'CLI 能力探针',
                 timeout=min(35, max(.01, deadline-time.monotonic())) if deadline else 35,
                 cli_agent=cli_agent,
                 model=declared_model,
@@ -1856,7 +2073,9 @@ def run_probe_suite(
                                attempts=res.get('attempts',1)))
         if res.get('elapsedMs'):
             latencies.append(float(res['elapsedMs']))
-            if res.get('completionTokens') and res['elapsedMs'] > 0:
+            if (res.get('completionTokens')
+                    and not res.get('completionTokensEstimated')
+                    and res['elapsedMs'] > 0):
                 tps_samples.append(res['completionTokens'] / (res['elapsedMs'] / 1000.0))
         if res.get('responseModel'):
             resp_models.append(str(res['responseModel']))
@@ -1885,7 +2104,7 @@ def run_probe_suite(
                 track(r)
                 if r.get('promptTokensEstimated'):
                     any_tok_estimated = True
-                vec.append(int(r['promptTokens']))
+                vec.append(int(r.get('promptTokens') or 0))
             tok_vectors.append(vec)
         primary_vec = [] if any_tok_estimated else tok_vectors[0]
         tok_stable = (not any_tok_estimated) and (len({tuple(v) for v in tok_vectors}) == 1)

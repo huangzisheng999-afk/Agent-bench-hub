@@ -766,8 +766,49 @@ def resolve_agent_invocation(
     )
 
 
+_TOOL_ENV_DATA_ROOTS = {
+    'codex': (('CODEX_HOME', ''),),
+    'claude': (('CLAUDE_CONFIG_DIR', ''),),
+    'pi': (('PI_CODING_AGENT_DIR', ''),),
+    'opencode': (('OPENCODE_DATA_DIR', ''), ('XDG_DATA_HOME', 'opencode')),
+    'kimi': (('KIMI_SHARE_DIR', ''),),
+    'dsh': (('DSH_HOME', ''),),
+    'gemini': (('GEMINI_CLI_HOME', '.gemini'),),
+    'copilot': (('COPILOT_HOME', ''),),
+    'goose': (('GOOSE_CONFIG_DIR', ''), ('XDG_CONFIG_HOME', 'goose')),
+    'amp': (('XDG_CONFIG_HOME', 'amp'),),
+    'crush': (('XDG_CONFIG_HOME', 'crush'),),
+    'openclaw': (('OPENCLAW_STATE_DIR', ''),),
+    'doubao': (('DOUBAO_USER_DATA_DIR', ''),),
+}
+
+
+def _expand_env_path(raw: str) -> pathlib.Path:
+    text = os.path.expandvars(str(raw or '').strip().strip('"').strip("'"))
+    if text.startswith('~/') or text.startswith('~\\'):
+        return USER_HOME / text[2:]
+    return pathlib.Path(text)
+
+
 def resolve_agent_data_root(agent: str) -> pathlib.Path:
-    """Resolve the agent's persistent config/session data root (independent of executable overrides)."""
+    """Resolve the agent's persistent config/session data root (respecting standard tool env vars)."""
+    bench_env = os.environ.get('AGENT_BENCH_' + str(agent).upper().replace('-', '_') + '_ROOT', '').strip()
+    if bench_env:
+        base = _expand_env_path(bench_env)
+        if agent == 'pi' and (base / 'agent').is_dir() and not (base / 'models.json').is_file():
+            return base / 'agent'
+        return base
+    for env_name, suffix in _TOOL_ENV_DATA_ROOTS.get(agent, ()):
+        raw = os.environ.get(env_name, '').strip()
+        if not raw:
+            continue
+        base = _expand_env_path(raw)
+        if suffix:
+            sub = base / suffix
+            return (sub if sub.is_dir() else base) if env_name == 'GEMINI_CLI_HOME' else sub
+        if agent == 'pi' and (base / 'agent').is_dir() and not (base / 'models.json').is_file():
+            return base / 'agent'
+        return base
     data_roots = {
         'codex': USER_HOME / '.codex',
         'claude': USER_HOME / '.claude',
@@ -1328,14 +1369,144 @@ def skill_info(agent):
 def _catalog_entry(model_id):
     if not model_id:
         return {}
-    catalog = read_json(APP_HOME / 'data/model-catalog.json', {})
     needle = str(model_id).strip().lower()
     tail = needle.split('/', 1)[-1].split(':', 1)[-1]
-    for m in catalog.get('data', []):
-        ident = str(m.get('id') or '').lower()
-        if ident in (needle, tail):
-            return m
+    seen = set()
+    for cat_path in (APP_HOME / 'data/model-catalog.json', pathlib.Path(__file__).resolve().parent / 'data/model-catalog.json'):
+        key = str(cat_path.resolve())
+        if key in seen or not cat_path.is_file():
+            continue
+        seen.add(key)
+        catalog = read_json(cat_path, {})
+        for m in catalog.get('data', []):
+            ident = str(m.get('id') or '').lower()
+            if ident in (needle, tail):
+                return m
     return {}
+
+
+def _parse_int_ctx(raw):
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        return None
+    return val if val >= 1024 else None
+
+
+def _parse_env_ctx(raw, base_window=None):
+    text = str(raw or '').strip().lower()
+    if not text:
+        return None
+    m_pct = re.fullmatch(r'(\d+(?:\.\d+)?)\s*%', text)
+    if m_pct and base_window:
+        pct = float(m_pct.group(1))
+        if 5.0 <= pct <= 100.0:
+            return int(round(base_window * pct / 100.0))
+    m_num = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([km])?', text)
+    if m_num:
+        num = float(m_num.group(1))
+        unit = m_num.group(2)
+        mult = 1_048_576 if unit == 'm' else (1_024 if unit == 'k' else 1)
+        val = int(round(num * mult))
+        if val >= 1024:
+            return val
+    return None
+
+
+def _ollama_local_context(home, model_id):
+    if not model_id:
+        return None
+    raw = str(model_id).strip()
+    repo, tag = raw.rsplit(':', 1) if ':' in raw else (raw, 'latest')
+    parts = repo.split('/')
+    rel_candidates = (
+        (pathlib.Path('registry.ollama.ai') / 'library' / repo / tag, pathlib.Path(repo) / tag)
+        if '/' not in repo
+        else (pathlib.Path('registry.ollama.ai').joinpath(*parts, tag), pathlib.Path(*parts, tag))
+    )
+    manifests = pathlib.Path(home) / 'models/manifests'
+    blobs = pathlib.Path(home) / 'models/blobs'
+    for rel in rel_candidates:
+        mp = manifests / rel
+        if not mp.is_file():
+            continue
+        manifest = read_json(mp, {})
+        if not isinstance(manifest, dict):
+            continue
+        for layer in manifest.get('layers') or []:
+            if isinstance(layer, dict) and str(layer.get('mediaType') or '') == 'application/vnd.ollama.image.params':
+                digest = str(layer.get('digest') or '').replace(':', '-')
+                blob = blobs / digest if digest else None
+                if blob and blob.is_file():
+                    params = read_json(blob, {})
+                    raw_ctx = params.get('num_ctx') if isinstance(params, dict) else None
+                    if isinstance(raw_ctx, list) and raw_ctx:
+                        raw_ctx = raw_ctx[-1]
+                    val = _parse_int_ctx(raw_ctx)
+                    if val:
+                        return val
+        cfg_obj = manifest.get('config')
+        if isinstance(cfg_obj, dict) and cfg_obj.get('digest'):
+            blob = blobs / str(cfg_obj['digest']).replace(':', '-')
+            if blob.is_file():
+                cfg = read_json(blob, {})
+                if isinstance(cfg, dict):
+                    for k in ('context_length', 'contextWindow', 'num_ctx'):
+                        val = _parse_int_ctx(cfg.get(k))
+                        if val:
+                            return val
+    return None
+
+
+def _opencode_config_limits(cfg, prov_key, req_model):
+    if not isinstance(cfg, dict):
+        return None, None
+    needle = _strip_model_prefix(req_model).lower() if req_model else ''
+    raw_needle = str(req_model or '').strip().lower()
+    provs = cfg.get('provider') or cfg.get('providers') or {}
+    if isinstance(provs, dict):
+        ordered = []
+        if prov_key and isinstance(provs.get(prov_key), dict):
+            ordered.append((prov_key, provs[prov_key]))
+        for pk, pv in provs.items():
+            if pk != prov_key and isinstance(pv, dict):
+                ordered.append((pk, pv))
+        for pk, prov in ordered:
+            models_obj = prov.get('models')
+            if isinstance(models_obj, dict):
+                for mid, mcfg in models_obj.items():
+                    if not isinstance(mcfg, dict):
+                        continue
+                    mid_l = str(mid).lower()
+                    if needle and mid_l not in (needle, raw_needle) and _strip_model_prefix(mid).lower() != needle:
+                        continue
+                    lim = mcfg.get('limit') if isinstance(mcfg.get('limit'), dict) else {}
+                    ctx = _parse_int_ctx(lim.get('context') or mcfg.get('contextWindow') or mcfg.get('context_window'))
+                    out = _parse_int_ctx(lim.get('output') or mcfg.get('maxOutputTokens') or mcfg.get('max_output_tokens'))
+                    if ctx or out:
+                        return ctx, out
+            elif isinstance(models_obj, list):
+                for mcfg in models_obj:
+                    if not isinstance(mcfg, dict):
+                        continue
+                    mid = str(mcfg.get('id') or mcfg.get('model') or '').strip()
+                    if needle and mid.lower() not in (needle, raw_needle) and _strip_model_prefix(mid).lower() != needle:
+                        continue
+                    lim = mcfg.get('limit') if isinstance(mcfg.get('limit'), dict) else {}
+                    ctx = _parse_int_ctx(lim.get('context') or mcfg.get('contextWindow') or mcfg.get('context_window'))
+                    out = _parse_int_ctx(lim.get('output') or mcfg.get('maxOutputTokens') or mcfg.get('max_output_tokens'))
+                    if ctx or out:
+                        return ctx, out
+    lim = cfg.get('limit') if isinstance(cfg.get('limit'), dict) else {}
+    return (
+        _parse_int_ctx(lim.get('context') or cfg.get('contextWindow') or cfg.get('context_window')),
+        _parse_int_ctx(lim.get('output') or cfg.get('maxOutputTokens') or cfg.get('max_output_tokens')),
+    )
+
+
+import context_window_store as _CWS
+
+_CTX_SOURCE_RANK = dict(_CWS.SOURCE_RANK)
 
 
 def _strip_model_prefix(raw):
@@ -1368,6 +1539,7 @@ def model_snapshot(agent, with_hash=True):
     selected = ''
     req_model = ''
     context = None
+    context_source = 'unknown'
     output = None
     effort = None
     thinking_mode = None
@@ -1385,18 +1557,20 @@ def model_snapshot(agent, with_hash=True):
             provider_name = cfg.get('model_provider') or 'OpenAI'
             protocol = 'OpenAI Responses'
         effort = cfg.get('model_reasoning_effort') or cfg.get('reasoning_effort')
-        if cfg.get('model_context_window'):
-            try:
-                context = int(cfg['model_context_window']) or None
-            except (TypeError, ValueError):
-                pass
+        cfg_ctx = _parse_int_ctx(cfg.get('model_context_window') or cfg.get('model_auto_compact_token_limit'))
+        if cfg_ctx:
+            context = cfg_ctx
+            context_source = 'config'
+        env_ctx = _parse_env_ctx(os.environ.get('CODEX_MODEL_CONTEXT_WINDOW'), context)
+        if env_ctx:
+            context = env_ctx
+            context_source = 'env'
         if cfg.get('service_tier'):
             runtime_params['service_tier'] = cfg['service_tier']
         if cfg.get('approval_policy'):
             runtime_params['approval'] = cfg['approval_policy']
         if cfg.get('sandbox_mode'):
             runtime_params['sandbox'] = cfg['sandbox_mode']
-        capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'codebuddy':
         settings_path = home / 'settings.json'
         models_path = home / 'models.json'
@@ -1413,19 +1587,29 @@ def model_snapshot(agent, with_hash=True):
         if has_config or req_model:
             protocol = 'OpenAI Chat Completions'
             provider_name = model.get('vendor') or ('OpenCode Go' if 'opencode.ai' in str(endpoint or '') else ('Custom' if req_model else ''))
-        context, output = model.get('maxInputTokens'), model.get('maxOutputTokens')
+        context = _parse_int_ctx(model.get('maxInputTokens') or model.get('contextWindow') or settings.get('autoCompactWindow'))
+        if context:
+            context_source = 'config'
+        output = _parse_int_ctx(model.get('maxOutputTokens'))
         effort = settings.get('reasoningEffort') or (model.get('reasoning') or {}).get('defaultEffort')
         if model.get('supportsReasoning'):
             thinking_mode = 'enabled'
-        capabilities = {
-            'tools': bool(model.get('supportsToolCall', True)),
-            'reasoning': bool(model.get('supportsReasoning', True)),
-            'structured_output': True,
-        }
+        if model:
+            capabilities = {
+                'tools': bool(model['supportsToolCall']) if 'supportsToolCall' in model else None,
+                'reasoning': bool(model['supportsReasoning']) if 'supportsReasoning' in model else None,
+            }
     elif agent == 'claude':
         source = home / 'settings.json'
-        has_config = source.is_file()
-        settings = read_json(source, {}) if has_config else {}
+        local_source = home / 'settings.local.json'
+        has_config = source.is_file() or local_source.is_file()
+        settings = read_json(source, {}) if source.is_file() else {}
+        local_settings = read_json(local_source, {}) if local_source.is_file() else {}
+        if isinstance(local_settings, dict) and local_settings:
+            merged_env = dict(settings.get('env') or {})
+            if isinstance(local_settings.get('env'), dict):
+                merged_env.update(local_settings['env'])
+            settings = {**settings, **local_settings, 'env': merged_env}
         env = settings.get('env') or {}
         req_model = str(settings.get('model') or env.get('ANTHROPIC_MODEL') or '').strip()
         selected = req_model
@@ -1433,22 +1617,27 @@ def model_snapshot(agent, with_hash=True):
         if has_config or req_model:
             protocol = 'Anthropic Messages'
             provider_name = 'OpenCode Go' if 'opencode.ai' in str(endpoint or '') else 'Anthropic'
-        try:
-            context = int(env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS') or 0) or None
-        except (TypeError, ValueError):
-            context = None
-        if has_config or req_model:
-            try:
-                output = int(env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS') or 64000) or None
-            except (TypeError, ValueError):
-                output = 64000
+        m_br = re.search(r'\[(\d+(?:\.\d+)?)\s*([km])\]', req_model.lower())
+        if m_br:
+            context = int(round(float(m_br.group(1)) * (1_000_000 if m_br.group(2) == 'm' else 1_000)))
+            context_source = 'config'
+        cfg_ctx = _parse_int_ctx(env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS') or settings.get('autoCompactWindow') or settings.get('maxContextTokens'))
+        if cfg_ctx and not context:
+            context = cfg_ctx
+            context_source = 'config'
+        env_ctx = _parse_env_ctx(os.environ.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS'), context)
+        if env_ctx:
+            context = env_ctx
+            context_source = 'env'
+        output = _parse_int_ctx(env.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS') or os.environ.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS'))
         effort = settings.get('effortLevel') or env.get('CLAUDE_CODE_EFFORT_LEVEL')
         if settings.get('alwaysThinkingEnabled'):
             thinking_mode = 'always'
             runtime_params['thinking'] = 'always'
-        capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'antigravity':
-        source = USER_HOME / '.gemini/config/config.json'
+        source = home.parent / 'config/config.json'
+        if not source.is_file():
+            source = USER_HOME / '.gemini/config/config.json'
         has_config = source.is_file()
         cfg = read_json(source, {}) if has_config else {}
         user_settings = cfg.get('userSettings') or {}
@@ -1457,12 +1646,23 @@ def model_snapshot(agent, with_hash=True):
         if has_config or req_model:
             provider_name = 'Google Antigravity'
             protocol = 'Gemini Agent RPC'
-            if req_model:
-                effort = 'high' if 'high' in req_model.lower() else 'auto'
-                thinking_mode = 'adaptive'
+            low_m = req_model.lower()
+            for eff_k in ('xhigh', 'high', 'medium', 'low'):
+                if low_m.endswith('-' + eff_k) or f'({eff_k})' in low_m:
+                    effort = eff_k
+                    break
+        for ctx_key in ('contextWindow', 'maxContextTokens', 'autoCompactWindow', 'autoCompactLimit', 'modelContextWindow'):
+            val = _parse_int_ctx(user_settings.get(ctx_key) or cfg.get(ctx_key))
+            if val:
+                context = val
+                context_source = 'config'
+                break
+        env_ctx = _parse_env_ctx(os.environ.get('AGY_CLI_AUTO_COMPACT_OVERRIDE'), context)
+        if env_ctx:
+            context = env_ctx
+            context_source = 'env'
         if user_settings.get('autoExecutionPolicy'):
             runtime_params['auto_exec'] = str(user_settings['autoExecutionPolicy']).rsplit('_', 1)[-1].lower()
-        capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'qoder':
         source = home / 'settings.json'
         has_config = source.is_file()
@@ -1479,11 +1679,12 @@ def model_snapshot(agent, with_hash=True):
         if has_config or req_model:
             protocol = provider.get('protocol') or ('OpenAI Chat Completions' if (req_model or provider) else '')
             provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else (prov_key or ('OpenCode Go' if provider else ''))
-        context = model.get('contextWindow')
-        output = model.get('maxOutputTokens')
+        context = _parse_int_ctx(model.get('contextWindow') or model.get('maxInputTokens'))
+        if context:
+            context_source = 'config'
+        output = _parse_int_ctx(model.get('maxOutputTokens'))
         prefs = (model_cfg.get('preferences') or {}).get(selected) or {} if selected else {}
-        effort = ((prefs.get('reasoning') or {}).get('effort')
-                  or ('max' if provider and req_model else None))
+        effort = (prefs.get('reasoning') or {}).get('effort')
         if (prefs.get('reasoning') or {}).get('enabled') is True:
             thinking_mode = 'enabled'
     elif agent in ('workbuddy', 'workbuddy-ai'):
@@ -1499,16 +1700,18 @@ def model_snapshot(agent, with_hash=True):
         if has_config or req_model:
             protocol = 'OpenAI Chat Completions' if endpoint else 'WorkBuddy Cloud'
             provider_name = model.get('vendor') or ('WorkBuddy 云端' if agent == 'workbuddy' else 'WorkBuddy AI Cloud')
-        context = model.get('maxInputTokens')
-        output = model.get('maxOutputTokens')
+        context = _parse_int_ctx(model.get('maxInputTokens') or model.get('contextWindow') or settings.get('autoCompactWindow'))
+        if context:
+            context_source = 'config'
+        output = _parse_int_ctx(model.get('maxOutputTokens'))
         effort = (model.get('reasoning') or {}).get('defaultEffort')
         if model.get('supportsReasoning'):
             thinking_mode = 'enabled'
-        capabilities = {
-            'tools': bool(model.get('supportsToolCall', True)),
-            'reasoning': bool(model.get('supportsReasoning', True)),
-            'structured_output': True,
-        }
+        if model:
+            capabilities = {
+                'tools': bool(model['supportsToolCall']) if 'supportsToolCall' in model else None,
+                'reasoning': bool(model['supportsReasoning']) if 'supportsReasoning' in model else None,
+            }
     elif agent == 'pi':
         models_path = home / 'models.json'
         settings_path = home / 'settings.json'
@@ -1524,8 +1727,10 @@ def model_snapshot(agent, with_hash=True):
         if has_config or req_model:
             protocol = provider.get('api') or model.get('api') or ('openai-completions' if req_model else '')
             provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else prov_key
-        context = model.get('contextWindow')
-        output = model.get('maxTokens')
+        context = _parse_int_ctx(model.get('contextWindow'))
+        if context:
+            context_source = 'config'
+        output = _parse_int_ctx(model.get('maxTokens'))
         effort = (settings.get('modelThinkingLevels') or {}).get(selected) or settings.get('defaultThinkingLevel')
         if isinstance(model.get('samplingParams'), dict):
             for k, v in model['samplingParams'].items():
@@ -1534,7 +1739,9 @@ def model_snapshot(agent, with_hash=True):
         if model.get('reasoning'):
             thinking_mode = 'enabled'
     elif agent == 'opencode':
-        cfg_file = USER_HOME / '.config/opencode/opencode.json'
+        cfg_file = home / 'opencode.json'
+        if not cfg_file.is_file():
+            cfg_file = USER_HOME / '.config/opencode/opencode.json'
         has_cfg_file = cfg_file.is_file()
         cfg = read_json(cfg_file, {}) if has_cfg_file else {}
         meta = _opencode_latest_session_meta(home)
@@ -1546,10 +1753,15 @@ def model_snapshot(agent, with_hash=True):
         if has_config or req_model:
             provider_name = 'OpenCode Go' if prov_key == 'opencode-go' else (prov_key or 'OpenCode')
             protocol = 'OpenCode Agent SDK'
+        oc_ctx, oc_out = _opencode_config_limits(cfg, prov_key, req_model or meta.get('model'))
+        if oc_ctx:
+            context = oc_ctx
+            context_source = 'config'
+        if oc_out:
+            output = oc_out
         effort = meta.get('effort') or None
         if meta.get('agent_mode'):
             runtime_params['agent_mode'] = meta['agent_mode']
-        capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'dsh':
         dsh_def, source = _read_dsh_default_model(home)
         has_config = bool(source and pathlib.Path(source).is_file())
@@ -1558,9 +1770,12 @@ def model_snapshot(agent, with_hash=True):
             provider_name = dsh_def.get('provider') or 'DeepSeek Official'
             protocol = 'DeepSeek Harness'
         selected = f'{provider_name}/{req_model}' if (provider_name and req_model) else req_model
+        context = _parse_int_ctx(dsh_def.get('contextWindow') or dsh_def.get('context_window') or dsh_def.get('maxContextTokens'))
+        if context:
+            context_source = 'config'
+        output = _parse_int_ctx(dsh_def.get('maxOutputTokens') or dsh_def.get('maxTokens'))
         effort = dsh_def.get('reasoningEffort')
         thinking_mode = 'enabled' if effort and effort not in ('none', 'off') else None
-        capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'zcode':
         source = home / 'v2/provider_config.json'
         has_config = source.is_file()
@@ -1572,7 +1787,6 @@ def model_snapshot(agent, with_hash=True):
             protocol = 'ZCode Agent API'
         selected = f'{provider_name}/{req_model}' if (provider_name and req_model) else req_model
         thinking_mode = 'enabled' if read_json(home / 'v2/setting.json', {}).get('messageStreamShowReasoning') else None
-        capabilities = {'tools': True, 'reasoning': True, 'structured_output': True}
     elif agent == 'trae-cn':
         source = USER_HOME / 'AppData/Roaming/Trae CN/User/settings.json'
         has_config = source.is_file()
@@ -1585,7 +1799,6 @@ def model_snapshot(agent, with_hash=True):
             protocol = 'Trae IDE Agent'
         if manifest.get('channel'):
             runtime_params['channel'] = manifest['channel']
-        capabilities = {'tools': True, 'reasoning': True}
     elif agent == 'ollama':
         source = home / 'models/manifests'
         local_models = _ollama_local_models(home)
@@ -1593,11 +1806,22 @@ def model_snapshot(agent, with_hash=True):
         if has_config:
             provider_name = 'Ollama Local'
             protocol = 'Ollama REST / OpenAI'
-            endpoint = 'http://127.0.0.1:11434'
+            ollama_host = os.environ.get('OLLAMA_HOST', '').strip()
+            if ollama_host:
+                endpoint = ollama_host if '://' in ollama_host else f'http://{ollama_host}'
+            else:
+                endpoint = 'http://127.0.0.1:11434'
         req_model = local_models[0] if local_models else ''
         selected = req_model
+        local_ctx = _ollama_local_context(home, req_model) if req_model else None
+        if local_ctx:
+            context = local_ctx
+            context_source = 'config'
+        env_ctx = _parse_env_ctx(os.environ.get('OLLAMA_CONTEXT_LENGTH'), context)
+        if env_ctx:
+            context = env_ctx
+            context_source = 'env'
         runtime_params['local_models'] = len(local_models)
-        capabilities = {'tools': True, 'reasoning': False}
     else:
         gen_spec = _generic_agent_spec(agent)
         if gen_spec is not None:
@@ -1634,16 +1858,22 @@ def model_snapshot(agent, with_hash=True):
                     ef = cfg_data.get('reasoning_effort') or cfg_data.get('reasoningEffort')
                     if isinstance(ef, str) and ef.strip():
                         effort = ef.strip()
-                    if not context and isinstance(cfg_data.get('context_window'), int):
-                        context = cfg_data['context_window']
+                    if not context:
+                        c_val = _parse_int_ctx(cfg_data.get('context_window') or cfg_data.get('contextWindow'))
+                        if c_val:
+                            context = c_val
+                            context_source = 'config'
                     if not output and isinstance(cfg_data.get('max_output_tokens'), int):
                         output = cfg_data['max_output_tokens']
                     # Rich TOML [models."<id>"] metadata (e.g. Kimi Code config.toml)
                     models_tbl = cfg_data.get('models')
                     if req_model and isinstance(models_tbl, dict) and isinstance(models_tbl.get(req_model), dict):
                         mt = models_tbl[req_model]
-                        if not context and isinstance(mt.get('max_context_size'), int):
-                            context = mt['max_context_size']
+                        if not context:
+                            c_val = _parse_int_ctx(mt.get('max_context_size') or mt.get('context_window') or mt.get('contextWindow'))
+                            if c_val:
+                                context = c_val
+                                context_source = 'config'
                         if not effort and isinstance(mt.get('default_effort'), str):
                             effort = mt['default_effort']
                 if req_model:
@@ -1653,13 +1883,13 @@ def model_snapshot(agent, with_hash=True):
                 protocol = protocol or gen_spec.protocol or 'Generic CLI'
             selected = req_model
             runtime_params['discovery_source'] = gen_spec.source
-            capabilities = {'tools': True, 'reasoning': True}
 
     offered = _catalog_entry(req_model)
     if offered:
         limits = offered.get('limit') or {}
         if not context and limits.get('context'):
             context = limits['context']
+            context_source = 'endpoint'
         if not output and limits.get('output'):
             output = limits['output']
         if capabilities is None:
@@ -1691,6 +1921,7 @@ def model_snapshot(agent, with_hash=True):
         'canonical_id': offered.get('canonical_id'),
         'endpoint': endpoint,
         'context_window': context,
+        'context_window_source': context_source,
         'max_output_tokens': output,
         'reasoning_effort': effort,
         'thinking_mode': thinking_mode,
@@ -1715,7 +1946,7 @@ def model_snapshot(agent, with_hash=True):
     return snapshot
 
 
-def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=None):
+def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=None, ctx_store=None):
     """Overlay live runtime model parameters onto a default agent config snapshot.
 
     When the agent is actively running (via a Bench CLI run or a live host
@@ -1796,6 +2027,16 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
     base['has_history'] = bool(all_sessions)
     process_running = bool(source and source.get('running'))
     if not process_running and not running_sessions:
+        if ctx_store is not None and default_model:
+            s_win, s_src, s_meta = ctx_store.resolve_stored(
+                agent, default_model, endpoint_url=base.get('endpoint'), current_input=0,
+            )
+            if s_meta.get('peakInputTokens'):
+                base['observed_peak_input'] = int(s_meta['peakInputTokens'])
+            cur_rank = _CTX_SOURCE_RANK.get(base.get('context_window_source') or 'unknown', 0)
+            if s_win and (_CTX_SOURCE_RANK.get(s_src, 0) > cur_rank or not base.get('context_window')):
+                base['context_window'] = s_win
+                base['context_window_source'] = s_src
         base['runtime_params'] = params
         return base
 
@@ -1824,6 +2065,18 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
         base['live_tps'] = (live_item.get('model_last_tps')
                             if live_item.get('model_last_tps') is not None
                             else live_item.get('model_tps'))
+        base_ctx_src = str(base.get('context_window_source') or '').strip() or (
+            'config' if base.get('context_window') else 'unknown'
+        )
+        model_switched = (
+            has_live_model
+            and bool(default_model)
+            and _strip_model_prefix(raw_model).lower() != _strip_model_prefix(default_model).lower()
+        )
+        live_ctx = live_item.get('context_window')
+        live_ctx_src = str(live_item.get('context_window_source') or '').strip() or (
+            'reported' if live_ctx else 'unknown'
+        )
         if has_live_model:
             base['model_source'] = 'live'
             base['observed_model'] = raw_model
@@ -1832,16 +2085,51 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
             offered = _catalog_entry(raw_model)
             if offered:
                 limits = offered.get('limit') or {}
-                if not live_item.get('context_window') and limits.get('context'):
+                if not live_ctx and (not base.get('context_window') or model_switched) and limits.get('context'):
                     base['context_window'] = limits['context']
+                    base['context_window_source'] = 'endpoint'
+                    base_ctx_src = 'endpoint'
                 if not live_params.get('max_output_tokens') and limits.get('output'):
                     base['max_output_tokens'] = limits['output']
-        if live_item.get('context_window'):
-            base['context_window'] = live_item['context_window']
-        if live_item.get('context_ratio') is not None:
-            base['context_ratio'] = live_item['context_ratio']
+        if live_ctx:
+            if (not base.get('context_window')
+                    or model_switched
+                    or _CTX_SOURCE_RANK.get(live_ctx_src, 0) >= _CTX_SOURCE_RANK.get(base_ctx_src, 0)):
+                base['context_window'] = live_ctx
+                base['context_window_source'] = live_ctx_src
+        elif model_switched and base_ctx_src != 'endpoint':
+            base['context_window'] = None
+            base['context_window_source'] = 'unknown'
+        else:
+            base['context_window_source'] = base_ctx_src
+        if ctx_store is not None and base.get('active_model'):
+            s_win, s_src, s_meta = ctx_store.resolve_stored(
+                agent, base['active_model'], endpoint_url=base.get('endpoint'),
+                current_input=int(live_item.get('last_input_tokens') or 0),
+            )
+            if s_meta.get('peakInputTokens'):
+                base['observed_peak_input'] = max(
+                    int(base.get('observed_peak_input') or 0),
+                    int(s_meta['peakInputTokens']),
+                )
+            cur_rank = _CTX_SOURCE_RANK.get(base.get('context_window_source') or 'unknown', 0)
+            if s_win and (_CTX_SOURCE_RANK.get(s_src, 0) > cur_rank or not base.get('context_window')):
+                base['context_window'] = s_win
+                base['context_window_source'] = s_src
+        if live_item.get('observed_peak_input'):
+            base['observed_peak_input'] = max(
+                int(base.get('observed_peak_input') or 0),
+                int(live_item['observed_peak_input']),
+            )
         if live_item.get('last_input_tokens'):
             base['last_input_tokens'] = live_item['last_input_tokens']
+        if base.get('context_window') and base.get('last_input_tokens'):
+            if live_item.get('context_ratio') is not None and base.get('context_window') == live_ctx:
+                base['context_ratio'] = live_item['context_ratio']
+            else:
+                base['context_ratio'] = float(base['last_input_tokens']) / float(base['context_window'])
+        elif live_item.get('context_ratio') is not None and base.get('context_window') == live_ctx:
+            base['context_ratio'] = live_item['context_ratio']
         if live_item.get('effort'):
             base['reasoning_effort'] = live_item['effort']
         if live_params.get('provider'):
@@ -2105,8 +2393,9 @@ def count_input_images(content):
 
 
 class UsageRelay:
-    def __init__(self, key, session, agent, emit=lambda *_: None):
+    def __init__(self, key, session, agent, emit=lambda *_: None, expected_model=None):
         self.key, self.session, self.agent, self.emit = key, session, agent, emit
+        self.expected_model = str(expected_model or '').strip() or None
         self.token = uuid.uuid4().hex
         self.records = []
         self.lock = threading.Lock()
@@ -2155,8 +2444,8 @@ class UsageRelay:
                                   output_config=payload.get('output_config'),
                                   protocol='Anthropic Messages' if anthropic else 'OpenAI Chat Completions',
                                   tools_count=len(payload.get('tools', [])))
-                    if payload.get('model') != MODEL:
-                        raise ValueError('模型与本轮固定模型不一致，已停止转发：' + str(payload.get('model')))
+                    if owner.expected_model and payload.get('model') != owner.expected_model:
+                        raise ValueError('模型与当前配置模型不一致，已停止转发：' + str(payload.get('model')))
                     if payload.get('stream') and not anthropic:
                         payload.setdefault('stream_options', {})['include_usage'] = True
                         body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -2344,10 +2633,15 @@ def link_directory(source, destination):
         destination.symlink_to(source, target_is_directory=True)
 
 
-def prepare_config(agent, folder, relay, isolated=False):
+def prepare_config(agent, folder, relay, isolated=False, model_info=None):
     _, home = paths(agent)
     folder.mkdir(parents=True, exist_ok=True)
     settings = read_json(home / 'settings.json', {})
+    snap = model_info if isinstance(model_info, dict) else model_snapshot(agent, with_hash=False)
+    target_model = str(snap.get('request_model') or '').strip() or MODEL
+    target_ctx = _parse_int_ctx(snap.get('context_window'))
+    target_out = _parse_int_ctx(snap.get('max_output_tokens'))
+    target_effort = str(snap.get('reasoning_effort') or '').strip() or None
     if not isolated:
         for filename in ('CLAUDE.md', 'CODEBUDDY.md', 'AGENTS.md', 'SYSTEM.md', 'APPEND_SYSTEM.md'):
             if (home / filename).exists(): shutil.copy2(home / filename, folder / filename)
@@ -2358,39 +2652,54 @@ def prepare_config(agent, folder, relay, isolated=False):
     for key in ('maxTurns', 'max_turns', 'maxSteps', 'max_steps'):
         settings.pop(key, None)
     if agent == 'claude':
-        # A run-local config uses a disposable relay token, never the upstream credential.
-        settings['env'] = {
+        # A run-local config uses a disposable relay token, never the upstream credential,
+        # while preserving the user's real configured model, context, output and effort settings.
+        env_map = dict(settings.get('env') or {})
+        env_map.update({
             'ANTHROPIC_BASE_URL': relay.base.removesuffix('/v1'),
             'ANTHROPIC_AUTH_TOKEN': relay.token,
-            'ANTHROPIC_MODEL': MODEL, 'ANTHROPIC_SMALL_FAST_MODEL': MODEL,
-            'ANTHROPIC_DEFAULT_OPUS_MODEL': MODEL, 'ANTHROPIC_DEFAULT_SONNET_MODEL': MODEL,
-            'ANTHROPIC_DEFAULT_HAIKU_MODEL': MODEL,
-            'CLAUDE_CODE_MAX_CONTEXT_TOKENS': '1000000',
-            'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '64000',
-            'CLAUDE_CODE_EFFORT_LEVEL': 'max',
-            'ANTHROPIC_CUSTOM_MODEL_OPTION': MODEL,
-            'ANTHROPIC_CUSTOM_MODEL_OPTION_SUPPORTED_CAPABILITIES': 'effort,max_effort,thinking,adaptive_thinking',
+            'ANTHROPIC_MODEL': target_model,
             'NO_PROXY': 'localhost,127.0.0.1,opencode.ai',
             'no_proxy': 'localhost,127.0.0.1,opencode.ai',
-        }
-        settings.update(model=MODEL, effortLevel='max', alwaysThinkingEnabled=True)
+        })
+        if target_ctx:
+            env_map['CLAUDE_CODE_MAX_CONTEXT_TOKENS'] = str(target_ctx)
+        if target_out:
+            env_map['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] = str(target_out)
+        if target_effort:
+            env_map['CLAUDE_CODE_EFFORT_LEVEL'] = target_effort
+        settings['env'] = env_map
+        settings['model'] = target_model
+        if target_effort:
+            settings['effortLevel'] = target_effort
     elif agent == 'codebuddy':
         data = read_json(home / 'models.json', {})
         models = data.get('models', []) if isinstance(data, dict) else data
-        model = copy.deepcopy(next(m for m in models if m.get('id') == MODEL))
+        model = copy.deepcopy(_pick_custom_model_list(models, target_model))
+        if not model:
+            raise RuntimeError('未找到可用的 CodeBuddy 模型配置，请先检查 models.json。')
+        chosen_id = str(model.get('id') or target_model).strip()
         model.update(url=relay.base + '/chat/completions', apiKey=relay.token)
-        settings.update(model='custom-local:' + MODEL, reasoningEffort='max', autoCompactWindow=1000000)
-        write_json(folder / 'models.json', {'models': [model], 'availableModels': [MODEL]})
+        settings['model'] = 'custom-local:' + chosen_id
+        if target_effort:
+            settings['reasoningEffort'] = target_effort
+        if target_ctx:
+            settings['autoCompactWindow'] = target_ctx
+        write_json(folder / 'models.json', {'models': [model], 'availableModels': [chosen_id]})
     elif agent == 'pi':
         data = read_json(home / 'models.json', {})
-        provider = copy.deepcopy(data['providers']['opencode-go'])
+        providers = data.get('providers') or {}
+        prov_key = str(settings.get('defaultProvider') or ('opencode-go' if 'opencode-go' in providers else next(iter(providers), '')))
+        provider = copy.deepcopy(providers[prov_key])
         provider.update(baseUrl=relay.base, apiKey=relay.token)
-        write_json(folder / 'models.json', {'providers': {'opencode-go': provider}})
-        write_json(folder / 'auth.json', {'opencode-go': {'type': 'api_key', 'key': relay.token}})
+        write_json(folder / 'models.json', {'providers': {prov_key: provider}})
+        write_json(folder / 'auth.json', {prov_key: {'type': 'api_key', 'key': relay.token}})
     else:
-        provider = copy.deepcopy(settings['providers']['opencode-go'])
+        providers = settings.get('providers') or {}
+        prov_key = 'opencode-go' if 'opencode-go' in providers else next(iter(providers), '')
+        provider = copy.deepcopy(providers[prov_key])
         provider.update(baseUrl=relay.base, apiKey=relay.token)
-        write_json(folder / 'provider.json', {'providers': {'opencode-go': provider}, 'model': settings['model']})
+        write_json(folder / 'provider.json', {'providers': {prov_key: provider}, 'model': settings['model']})
         return
     write_json(folder / 'settings.json', settings)
 
@@ -2424,19 +2733,42 @@ def command_for(agent, config, prompt_path, session, no_tools):
         for key in list(env):
             if key.startswith(('ANTHROPIC_', 'CLAUDE_CODE_')) or key in ('CLAUDE_CONFIG_DIR', 'CLAUDECODE'):
                 env.pop(key, None)
-        env.update(read_json(config / 'settings.json', {}).get('env', {}))
+        cfg_settings = read_json(pathlib.Path(config) / 'settings.json', {})
+        cfg_env = cfg_settings.get('env') if isinstance(cfg_settings.get('env'), dict) else {}
+        env.update(cfg_env)
         env['CLAUDE_CONFIG_DIR'] = str(config)
-        args = [str(program), '-p', prompt, '--model', MODEL, '--effort', 'max',
-                '--autocompact', '1000000', '--session-id', session,
-                '--settings', str(config / 'settings.json'), '--setting-sources', '',
-                '--permission-mode', 'auto', '--output-format', 'stream-json', '--verbose']
+        run_model = str(cfg_settings.get('model') or cfg_env.get('ANTHROPIC_MODEL') or '').strip()
+        run_effort = str(cfg_settings.get('effortLevel') or cfg_env.get('CLAUDE_CODE_EFFORT_LEVEL') or '').strip()
+        run_ctx = _parse_int_ctx(cfg_env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS') or cfg_settings.get('autoCompactWindow'))
+        args = [str(program), '-p', prompt]
+        if run_model:
+            args += ['--model', run_model]
+        if run_effort:
+            args += ['--effort', run_effort]
+        if run_ctx:
+            args += ['--autocompact', str(run_ctx)]
+        args += ['--session-id', session,
+                 '--settings', str(pathlib.Path(config) / 'settings.json'), '--setting-sources', '',
+                 '--permission-mode', 'auto', '--output-format', 'stream-json', '--verbose']
         if no_tools: args += ['--tools', '']
     elif agent == 'codebuddy':
-        env.update(CODEBUDDY_CONFIG_DIR=str(config), CODEBUDDY_SMALL_FAST_MODEL='custom-local:' + MODEL,
-                   CODEBUDDY_BIG_SLOW_MODEL='custom-local:' + MODEL)
-        args = [str(program), '-p', prompt, '--model', 'custom-local:' + MODEL, '--effort', 'max',
-                '--autocompact', '1000000', '--session-id', session, '--permission-mode', 'auto',
-                '--output-format', 'stream-json', '--verbose', '-H', 'x-opencode-session:' + session]
+        cfg_settings = read_json(pathlib.Path(config) / 'settings.json', {})
+        run_model = str(cfg_settings.get('model') or '').strip()
+        run_effort = str(cfg_settings.get('reasoningEffort') or '').strip()
+        run_ctx = _parse_int_ctx(cfg_settings.get('autoCompactWindow'))
+        env['CODEBUDDY_CONFIG_DIR'] = str(config)
+        if run_model:
+            env['CODEBUDDY_SMALL_FAST_MODEL'] = run_model
+            env['CODEBUDDY_BIG_SLOW_MODEL'] = run_model
+        args = [str(program), '-p', prompt]
+        if run_model:
+            args += ['--model', run_model]
+        if run_effort:
+            args += ['--effort', run_effort]
+        if run_ctx:
+            args += ['--autocompact', str(run_ctx)]
+        args += ['--session-id', session, '--permission-mode', 'auto',
+                 '--output-format', 'stream-json', '--verbose', '-H', 'x-opencode-session:' + session]
         if no_tools: args += ['--tools', '']
     elif agent == 'qoder':
         env['ELECTRON_RUN_AS_NODE'] = '1'
@@ -2654,10 +2986,6 @@ class Runner:
             generic_spec = _generic_agent_spec(agent)
             run['model'] = model_snapshot(agent)
             if not run['model']['installed']: raise RuntimeError('未找到 CLI 可执行文件。')
-            if generic_spec is None:
-                if (run['model'].get('context_window') != 1000000 or
-                        (agent != 'claude' and run['model'].get('max_output_tokens') != 384000)):
-                    raise RuntimeError('当前模型额度与已确认配置不一致（上下文须为 1M），请先检查模型配置。')
             if spec.get('source'):
                 shutil.copytree(spec['source'], workspace)
             else: workspace.mkdir()
@@ -2668,13 +2996,15 @@ class Runner:
             secrets = ()
             if generic_spec is None:
                 key = credential()
+                expected_model = str(run['model'].get('request_model') or '').strip() or None
                 relay = UsageRelay(key, run['id'], agent,
-                                   lambda typ, value: self._relay_emit(run['id'], typ, value))
+                                   lambda typ, value: self._relay_emit(run['id'], typ, value),
+                                   expected_model=expected_model)
                 secrets = (key, relay.token)
                 run['transport'] = {'local_endpoint': relay.base, 'upstream_endpoint': CLAUDE_UPSTREAM if agent == 'claude' else UPSTREAM,
                                     'request_adjustment': 'none' if agent == 'claude' else 'stream_options.include_usage=true',
                                     'note': '原生 Anthropic Messages 流及 usage。' if agent == 'claude' else '生成参数不变；仅要求服务端在流中返回 usage。'}
-                prepare_config(agent, config, relay)
+                prepare_config(agent, config, relay, model_info=run['model'])
             else:
                 config.mkdir(parents=True, exist_ok=True)
                 run['transport'] = {'mode': 'generic_cli', 'source': generic_spec.source,

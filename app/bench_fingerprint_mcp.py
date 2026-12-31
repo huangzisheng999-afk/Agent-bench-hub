@@ -134,6 +134,8 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             'properties': {
                 'kind': {'type': 'string', 'enum': ['image', 'audio', 'video_av_sync', 'pdf', 'c5_canary']},
                 'seed': {'type': 'integer'},
+                'pack_id': {'type': 'string'},
+                'revision': {'type': 'integer'},
                 'reply_text': {'type': 'string'},
                 'claimed_model': {'type': 'string', 'default': ''},
             },
@@ -202,25 +204,22 @@ def handle_rpc_request(
                 raw_outputs = args.get('outputs')
                 if not isinstance(raw_outputs, list) or not raw_outputs:
                     raise ValueError('outputs must be a non-empty array of strings or {text, expected_count}')
-                norm_outputs = []
-                for item in raw_outputs:
-                    if isinstance(item, str):
-                        norm_outputs.append({'text': item})
-                    elif isinstance(item, dict):
-                        norm_outputs.append({'text': str(item.get('text') or ''), 'expected_count': item.get('expected_count')})
-                if not norm_outputs:
-                    raise ValueError('outputs contained no valid entries')
+                from fingerprint_desktop import parse_packet, admit
+                norm_outputs = parse_packet(json.dumps(raw_outputs))
+                admit([], norm_outputs)
                 report = ident.score_dubias_outputs(
                     norm_outputs,
                     claimed_model=str(args.get('claimed_model') or ''),
                     source_mode='mcp',
                     target='mcp:desktop-session',
                     simulated=False,
-                    note=f'通过 MCP 工具回传的 Dubias 2026-12（{len(identifier.dubias.model_ids)} 旗舰）数值序列回答。',
+                    note=f'通过 MCP 工具回传的 Dubias 2026-12（{len(ident.dubias.model_ids)} 旗舰）数值序列回答。',
                     record=False,
                 )
                 out = {
                     'engine': 'dubias-2026-12',
+                    'source': report['source'], 'samples':report.get('samples',[]),
+                    'canSaveTrustedBaseline':False, 'context':report['context'],
                     'verdict': report['verdict'],
                     'verdictLabel': report['verdictLabel'],
                     'summary': report['summary'],
@@ -264,7 +263,9 @@ def handle_rpc_request(
                         for ans, cnt in val.items():
                             norm = MI.normalize_pamela_answer(ans, probe)
                             if norm['answerClass'] == 'valid' and norm['answer']:
-                                bucket[norm['answer']] = bucket.get(norm['answer'], 0) + max(1, int(cnt))
+                                if type(cnt) is not int or not 1<=cnt<=15:
+                                    raise ValueError('invalid per-cell count')
+                                bucket[norm['answer']] = bucket.get(norm['answer'], 0) + cnt
                     elif isinstance(val, str):
                         norm = MI.normalize_pamela_answer(val, probe)
                         if norm['answerClass'] == 'valid' and norm['answer']:
@@ -307,6 +308,10 @@ def handle_rpc_request(
                 mods_raw = args.get('modalities')
                 mods = tuple(str(x) for x in mods_raw) if isinstance(mods_raw, list) and mods_raw else ('image', 'audio', 'video_av_sync', 'pdf')
                 pack = SP.build_desktop_specific_pack(claimed_model=claimed, include_modalities=mods)
+                with ident._lock:
+                    if not hasattr(ident,'_issued_packs'):
+                        ident._issued_packs={}
+                    ident._issued_packs[pack['seed']]=(pack,{})
                 out = {k: v for k, v in pack.items() if k != 'answerKey'}
                 out['profile'] = MP.resolve_profile(claimed)
             elif name == 'grade_model_specific_reply':
@@ -314,22 +319,25 @@ def handle_rpc_request(
                 seed_val = int(args['seed'])
                 reply_txt = str(args.get('reply_text') or '')
                 claimed = str(args.get('claimed_model') or '').strip()
-                if kind == 'c5_canary':
-                    import random as _rnd
-                    rng = _rnd.Random(seed_val ^ 0xC505)
-                    canary = 'CN' + ''.join(rng.choice('ABCDEFGHJKLMNPQRSTUVWXYZ23456789') for _ in range(6))
-                    exp = {'canary': canary}
-                else:
-                    import media_oracles as MO
-                    order = ('image', 'audio', 'video_av_sync', 'pdf')
-                    idx = order.index(kind) if kind in order else 0
-                    exp = MO.generate_oracle(kind, seed_val + (idx + 1) * 97)['expected']
-                out = SP.grade_desktop_specific_reply(
-                    kind=kind,
-                    reply_text=reply_txt,
-                    expected=exp,
-                    claimed_model=claimed,
-                )
+                with ident._lock:
+                    issued=getattr(ident,'_issued_packs',{}).get(seed_val)
+                    if not issued or not SP.owned_pack(issued[0]):
+                        raise ValueError('请使用当前 MCP 会话签发且未变更的测试包')
+                    pack,versions=issued
+                    revision=versions.get(kind,0)
+                    if (kind not in pack['answerKey'] or claimed and claimed!=pack['claimedModel']
+                        or args.get('pack_id',pack['packId'])!=pack['packId'] or args.get('revision',0)!=revision):
+                        raise ValueError('媒体包、题目、声明或提交版本不符')
+                    exp=pack['answerKey'][kind]
+                    validated=SP.parse_desktop_specific_submission(kind=kind,reply_text=reply_txt,
+                        available_kinds={kind},claimed_model=pack['claimedModel'],
+                        canary_code=exp.get('canary',''))
+                    if len(validated)!=1 or validated[0][0]!=kind:
+                        raise ValueError('请按原题提交')
+                    out=SP.grade_desktop_specific_reply(kind=kind,reply_text=validated[0][1],
+                        expected=exp,claimed_model=pack['claimedModel'],explicit_unsupported=validated[0][2])
+                    versions[kind]=revision+1
+                    out.update(packId=pack['packId'],revision=revision+1,source='mcp',canSaveTrustedBaseline=False)
             else:
                 return err(-32601, f'Unknown tool: {name}')
 

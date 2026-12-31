@@ -783,6 +783,56 @@ def open_release_page(url: str | None = None) -> str:
     return destination
 
 
+def user_home() -> Path:
+    """Return the launcher's persistent home without resolving away junctions."""
+    configured = os.environ.get('AGENT_BENCH_HOME', '').strip()
+    home = Path(configured).expanduser() if configured else (
+        Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'AgentBench')
+    return Path(os.path.abspath(home))
+
+
+_SETTINGS = ('appearance.json', 'custom_providers.json')
+
+
+def prepare_user_data(root: Path, home: Path, *, installed: bool) -> None:
+    """Keep packaged preferences outside the removable application tree.
+
+    Seed only missing files from this installation, never replace a newer
+    persistent file, import a different installation or read the keychain.
+    """
+    data = home / 'data'
+    _ensure_path_chain_no_reparse(data)
+    if installed and (root / 'install-info.json').is_file() and _paths_overlap(root, data):
+        raise ValueError('安装目录与用户数据目录重叠，请指定独立的 AGENT_BENCH_HOME。')
+    data.mkdir(parents=True, exist_ok=True)
+    if not installed:
+        return
+    for name in _SETTINGS:
+        if name == 'custom_providers.json' and os.environ.get('AGENT_BENCH_PROVIDERS_FILE', '').strip():
+            continue
+        source, dest = root / name, data / name
+        _ensure_path_chain_no_reparse(dest)
+        if dest.exists() or not _is_regular_file_no_reparse(source):
+            continue
+        _ensure_path_chain_no_reparse(source)
+        raw = source.read_bytes()
+        # A concurrent first launch must not observe half-written settings.
+        with tempfile.NamedTemporaryFile(dir=data, delete=False) as handle:
+            tmp = Path(handle.name)
+            handle.write(raw)
+        try:
+            try:
+                # Windows rename is exclusive, also on volumes without hard links.
+                if os.name == 'nt':
+                    tmp.rename(dest)
+                else:
+                    os.link(tmp, dest)
+            except FileExistsError:
+                pass
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def _is_safe_removable_dir(path: Path) -> bool:
     try:
         resolved = Path(os.path.abspath(os.path.expandvars(os.fspath(path))))
@@ -811,6 +861,40 @@ def _read_install_info_json(base: Path) -> dict[str, object] | None:
         return None
 
 
+def _checked_data_dir(base: Path, data_dir: Path | None) -> Path | None:
+    if data_dir is None:
+        return None
+    path = Path(os.path.abspath(data_dir))
+    if (path != user_home() / 'data' or _paths_overlap(path, base)
+            or os.path.expandvars(str(path)) != str(path)
+            or not _is_normal_dir(path) or not _is_safe_removable_dir(path)
+            or not _is_regular_file_no_reparse(path / 'bench.sqlite3')):
+        return None
+    return path
+
+
+def _managed_data_files(data: Path) -> list[Path]:
+    """Only the app's own files. Never recursively remove a shared data tree."""
+    paths = [data / name for name in (*_SETTINGS, 'custom_providers.json.lock',
+                                      'model-catalog.json', 'fingerprint-state.json')]
+    for db in ('bench.sqlite3', 'version-audit.sqlite3', 'service-audit.sqlite3'):
+        paths.extend(data / (db + suffix) for suffix in ('', '-journal', '-wal', '-shm'))
+    for directory in (data, data / 'fingerprint-local-v1'):
+        _ensure_path_chain_no_reparse(directory)
+        paths.extend(directory / name for name in (
+            'ident-runs.json', 'specific-runs.json', 'ident-snapshots.json',
+            'custom-fingerprint-bank.json', 'fingerprint-groups.json', 'model-profile-overrides.json'))
+        banks = directory / 'bank-updates'
+        _ensure_path_chain_no_reparse(banks)
+        if _is_normal_dir(banks):
+            paths.extend(p for p in banks.iterdir() if re.fullmatch(
+                r'state\.json|shared_detector-[a-f0-9]{12}\.bin|tokenizer_bank-[a-f0-9]{12}\.json', p.name))
+    for path in paths:
+        if os.path.lexists(path) and not _is_regular_file_no_reparse(path):
+            raise ValueError('检测到数据链接或异常文件，已中止清除，请先核对数据目录。')
+    return [p for p in paths if p.is_file()]
+
+
 def uninstall_info(root: Path | None = None,
                    data_dir: Path | None = None) -> dict[str, object]:
     base = _app_root(root)
@@ -823,15 +907,22 @@ def uninstall_info(root: Path | None = None,
     elif info is None:
         can_uninstall = False
         reason = '当前目录未检测到安装记录（install-info.json），不支持自动卸载。'
-    elif not _is_safe_removable_dir(base):
+    elif (info.get('app') != APP_NAME or not isinstance(info.get('installDir'), str)
+          or Path(info['installDir']) != base or not _is_regular_file_no_reparse(base / 'run_demo.py')
+          or not _is_safe_removable_dir(base)):
         can_uninstall = False
         reason = '当前安装目录不满足安全卸载校验条件，已中止卸载。'
+    elif _paths_overlap(base, user_home() / 'data') or (
+            data_dir is not None and _paths_overlap(base, data_dir)):
+        can_uninstall = False
+        reason = '安装目录和用户数据重叠，不能保证保留数据，已中止卸载。'
 
     shortcut_path = ''
     shortcut_exists = False
     if info and isinstance(info.get('shortcut'), str) and info['shortcut'].strip():
         candidate = Path(os.path.abspath(os.path.expandvars(info['shortcut'].strip())))
-        if candidate.suffix.lower() == '.lnk':
+        if (candidate.suffix.lower() == '.lnk' and can_uninstall
+                and _shortcut_matches_spec(candidate, launcher_command(base))):
             shortcut_path = str(candidate)
             shortcut_exists = os.path.lexists(candidate)
     if not shortcut_exists:
@@ -843,14 +934,10 @@ def uninstall_info(root: Path | None = None,
         except Exception:
             pass
 
-    data_path_str = ''
-    data_exists = False
-    if data_dir is not None:
-        resolved_data = Path(os.path.abspath(os.path.expandvars(os.fspath(data_dir))))
-        if (os.path.normcase(str(resolved_data)) != os.path.normcase(str(base))
-                and _is_safe_removable_dir(resolved_data)):
-            data_path_str = str(resolved_data)
-            data_exists = resolved_data.exists()
+    resolved_data = _checked_data_dir(base, data_dir)
+    if can_uninstall and resolved_data is None:
+        can_uninstall = False
+        reason = '无法确认持久数据目录，已中止卸载。'
 
     return {
         'ok': True,
@@ -859,8 +946,8 @@ def uninstall_info(root: Path | None = None,
         'installDir': str(base),
         'shortcutPath': shortcut_path,
         'shortcutExists': shortcut_exists,
-        'dataDir': data_path_str,
-        'dataDirExists': data_exists,
+        'dataDir': str(resolved_data) if resolved_data else '',
+        'dataDirExists': resolved_data is not None,
     }
 
 
@@ -873,42 +960,45 @@ def trigger_uninstall(root: Path | None = None,
                       remove_data: bool = False) -> dict[str, object]:
     if sys.platform != 'win32':
         raise RuntimeError('自动卸载仅支持 Windows 平台。')
+    if type(remove_data) is not bool:
+        raise ValueError('需要明确确认是否清除数据。')
     details = uninstall_info(root, data_dir)
     if not details.get('canUninstall'):
         raise ValueError(str(details.get('reason') or '当前实例不支持自动卸载。'))
 
     install_dir = Path(str(details['installDir']))
-    removed_shortcut = ''
-    shortcut_raw = str(details.get('shortcutPath') or '').strip()
-    if shortcut_raw:
-        sc = Path(shortcut_raw)
-        try:
-            if sc.suffix.lower() == '.lnk' and os.path.lexists(sc) and not sc.is_dir():
-                sc.unlink()
-                removed_shortcut = str(sc)
-        except OSError:
-            pass
-
-    target_data_dir = ''
-    if remove_data and details.get('dataDir'):
-        candidate_data = Path(str(details['dataDir']))
-        if _is_safe_removable_dir(candidate_data):
-            target_data_dir = str(candidate_data)
+    data = _checked_data_dir(install_dir, data_dir)
+    if data is None:
+        raise ValueError('无法确认数据目录，已中止卸载。')
+    if not remove_data:
+        prepare_user_data(install_dir, data.parent, installed=True)
+    target_data_dir = str(data) if remove_data else ''
+    files = _managed_data_files(data) if remove_data else []
 
     install_prefix = str(install_dir).rstrip('\\/') + '\\'
     pid = os.getpid()
-    script_path = Path(tempfile.gettempdir()) / f'agent-bench-uninstall-{pid}.ps1'
+    script_path = Path(tempfile.gettempdir()) / f'agent-bench-uninstall-{uuid.uuid4().hex}.ps1'
     ps_lines = [
         '$ErrorActionPreference = "SilentlyContinue"',
         f'$backendPid = {pid}',
         f'$installDir = {_ps_single_quote(str(install_dir))}',
         f'$installPrefix = {_ps_single_quote(install_prefix)}',
         f'$dataDir = {_ps_single_quote(target_data_dir)}',
+        '$dataFiles = @(' + ','.join(_ps_single_quote(str(p)) for p in files) + ')',
+        'function Test-PlainPath([string]$path) {',
+        '  while ($path) {',
+        '    $entry = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue',
+        '    if (!$entry -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }',
+        '    $path = [IO.Path]::GetDirectoryName($entry.FullName)',
+        '  }',
+        '  return $true',
+        '}',
         'for ($i = 0; $i -lt 40; $i++) {',
         '  $alive = Get-Process -Id $backendPid -ErrorAction SilentlyContinue',
         '  if (-not $alive) { break }',
         '  Start-Sleep -Milliseconds 250',
         '}',
+        'if ($alive -or !(Test-PlainPath $installDir)) { exit 1 }',
         '$hosts = Get-Process -Name "BenchWebViewHost" -ErrorAction SilentlyContinue',
         'foreach ($h in $hosts) {',
         '  try {',
@@ -924,16 +1014,21 @@ def trigger_uninstall(root: Path | None = None,
         '  if (-not (Test-Path -LiteralPath $installDir)) { break }',
         '  Start-Sleep -Milliseconds 500',
         '}',
-        'if ($dataDir -and (Test-Path -LiteralPath $dataDir)) {',
-        '  for ($d = 0; $d -lt 10; $d++) {',
-        '    Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue',
-        '    if (-not (Test-Path -LiteralPath $dataDir)) { break }',
-        '    Start-Sleep -Milliseconds 400',
+        'if ($dataDir -and (Test-PlainPath $dataDir) -and !(Test-Path -LiteralPath $installDir)) {',
+        '  foreach ($file in $dataFiles) {',
+        '    if ((Test-PlainPath $file) -and [IO.File]::Exists($file)) {',
+        '      Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue',
+        '    }',
+        '  }',
+        '  foreach ($suffix in @("fingerprint-local-v1/bank-updates","fingerprint-local-v1","bank-updates","")) {',
+        '    $dir = [IO.Path]::Combine($dataDir, $suffix)',
+        '    if (Test-PlainPath $dir) { try { [IO.Directory]::Delete($dir, $false) } catch {} }',
         '  }',
         '}',
         'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue',
     ]
-    script_path.write_text('\r\n'.join(ps_lines) + '\r\n', encoding='utf-8-sig')
+    with script_path.open('x', encoding='utf-8-sig', newline='') as script:
+        script.write('\r\n'.join(ps_lines) + '\r\n')
 
     ps_candidate = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
     powershell_exe = str(ps_candidate) if ps_candidate.is_file() else 'powershell.exe'
@@ -950,6 +1045,15 @@ def trigger_uninstall(root: Path | None = None,
         close_fds=True,
         creationflags=creation_flags,
     )
+    removed_shortcut = ''
+    if details.get('shortcutPath'):
+        sc = Path(str(details['shortcutPath']))
+        if _shortcut_matches_spec(sc, launcher_command(install_dir)):
+            try:
+                sc.unlink()
+                removed_shortcut = str(sc)
+            except OSError:
+                pass
     return {
         'ok': True,
         'installDir': str(install_dir),

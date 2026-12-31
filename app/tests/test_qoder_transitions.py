@@ -303,6 +303,7 @@ with (patch.object(app_mod, 'APP_HOME', tmp_home),
             app.update()
             time.sleep(0.01)
         assert app._startup_overlay.active is False
+        assert app.winfo_exists(), 'smoke watchdog destroyed the window during remount'
         print('OK')
     finally:
         app.close()

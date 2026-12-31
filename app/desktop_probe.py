@@ -7,7 +7,7 @@ UI automation, or modifying client configs.
 
 Two complementary paths:
 1. Auto-Harvest from local read-only desktop session logs already observed by Bench
-   (matches Bench marker `[BENCH-FP:<code>]` or Pamela cell labels in recent assistant messages).
+   (requires the immediately preceding matching user turn).
 2. Direct Paste Analysis (parses JSON, numbered lines, or `cell_id: answer` replies)
    with multi-turn accumulation into the exact 161-model Pamela + custom reference comparator.
 """
@@ -25,6 +25,8 @@ import uuid
 from typing import Any
 
 import dubias_detector as DD
+import fingerprint_desktop as packet
+import fingerprint_evidence as FE
 import model_identifier as MI
 import specific_probes as SP
 
@@ -142,7 +144,7 @@ def parse_desktop_reply(
 
     def add_ans(cell_id: str, candidate: str) -> None:
         probe = _PROBE_BY_ID.get(cell_id)
-        if not probe:
+        if not probe or probe not in probes:
             return
         norm = MI.normalize_pamela_answer(candidate, probe)
         if norm['answerClass'] == 'valid' and norm['answer']:
@@ -172,10 +174,7 @@ def parse_desktop_reply(
                         add_ans(cid, str(item))
                 elif isinstance(v, dict):
                     for word, cnt in v.items():
-                        try:
-                            n = max(1, min(15, int(cnt)))
-                        except (ValueError, TypeError):
-                            n = 1
+                        n = cnt if type(cnt) is int and 1 <= cnt <= 15 else 0
                         for _ in range(n):
                             add_ans(cid, str(word))
                 elif isinstance(v, (str, int, float)):
@@ -293,7 +292,7 @@ def _extract_texts_from_jsonl(path: Path, *, max_bytes: int = 262_144) -> list[t
         text = '\n'.join(chunks).strip()
         if not text:
             continue
-        if any(k in role for k in ('assistant', 'model', 'agent_message', 'response')):
+        if role in ('assistant','model','agent_message'):
             messages.append(('assistant', text))
         elif any(k in role for k in ('user', 'human', 'prompt')):
             messages.append(('user', text))
@@ -326,7 +325,9 @@ def harvest_from_local_journals(
     # Sort newest first
     journals.sort(key=lambda p: p.stat().st_mtime if p.is_file() else 0.0, reverse=True)
 
-    marker = f'[BENCH-FP:{session_code}]' if session_code else '[BENCH-FP:'
+    if not session_code:
+        raise ValueError('缺少采样会话号')
+    marker = f'[BENCH-FP:{session_code}]'
     found_cells: dict[str, list[str]] = {}
     dubias_texts: list[str] = []
     matched_files: list[str] = []
@@ -339,16 +340,12 @@ def harvest_from_local_journals(
         for idx, (role, text) in enumerate(msgs):
             if role != 'assistant':
                 continue
-            prev_has_marker = any(
-                msgs[k][0] == 'user' and marker in msgs[k][1]
-                for k in range(max(0, idx - 3), idx)
-            )
-            has_cell_key = 'animal-random|en' in text.lower() or 'word-random|en' in text.lower()
-            nums = DD.parse_numbers(text) if prev_has_marker else []
-            if not prev_has_marker and not has_cell_key:
+            if not idx or msgs[idx-1][0]!='user' or marker not in msgs[idx-1][1]:
                 continue
-
-            h = hashlib.sha256(f'{jpath}:{text}'.encode('utf-8', errors='replace')).hexdigest()[:16]
+            if re.findall(r'\[BENCH-FP:([^\]]+)\]', msgs[idx-1][1]) != [session_code]:
+                continue
+            nums = DD.parse_numbers(text)
+            h = FE.sha(session_code+':'+text.strip())
             if h in seen_hashes:
                 continue
             if len(nums) >= 80:
@@ -404,6 +401,7 @@ class DesktopHarvestManager:
             'promptPack': pack,
             'observedCells': {cid: {} for cid in pack['cellIds']},
             'dubiasOutputs': [],
+            'source': '', 'engine': '', 'bank': self.identifier.dubias,
             'roundsHarvested': 0,
             'totalSamples': 0,
             'sources': [],
@@ -486,6 +484,7 @@ class DesktopHarvestManager:
                 'promptPack': s['promptPack'],
                 'observedCells': {k: dict(v) for k, v in s['observedCells'].items()},
                 'dubiasCollected': len(s.get('dubiasOutputs') or []),
+                'source': s['source'], 'engine': s['engine'],
                 'roundsHarvested': s['roundsHarvested'],
                 'totalSamples': s['totalSamples'],
                 'sources': list(s['sources'][-6:]),
@@ -499,6 +498,42 @@ class DesktopHarvestManager:
             self._seen_hashes.clear()
             self._session = self._new_session(client or 'antigravity', profile or 'quick', claimed_model or '')
             return self.snapshot()
+
+    def _bind(self, source, client='', model='', profile='', engine='', session=''):
+        s = self._session
+        client = str(client or s['client']).strip().lower()
+        model = str(model or s['claimedModel']).strip()
+        profile = 'standard' if (profile or s['profile']) in ('deep','standard') else 'quick'
+        changed = (client!=s['client'] or model!=s['claimedModel'] or profile!=s['profile']
+                   or (s['source'] and s['source']!=source)
+                   or (s['engine'] and engine and s['engine']!=engine)
+                   or s['bank'] is not self.identifier.dubias)
+        if session and (session!=s['sessionCode'] or changed):
+            raise ValueError('会话、来源或检测对象已变化，请刷新挑战')
+        if changed:
+            self.reset(client=client, profile=profile, claimed_model=model)
+        self._session['source']=source
+        if engine:
+            self._session['engine']=engine
+
+    def _numbers(self, values, *, auto_score=True):
+        s=self._session
+        previous=s['dubiasOutputs']
+        outputs=packet.admit(previous, values)
+        if len(outputs)>3:
+            raise ValueError('当前会话已满，请重置后再采样')
+        run=None
+        if auto_score:
+            run=self.identifier.score_dubias_outputs(outputs, claimed_model=s['claimedModel'],
+                source_mode='desktop', target='desktop:'+s['client'], source=s['source'],
+                session_code=s['sessionCode'], simulated=s['source']=='simulation')
+        added=sum(len(DD.parse_numbers(o['text'])) for o in values)
+        s['dubiasOutputs']=outputs
+        s['lastResult']=run
+        s['roundsHarvested']+=len(values)
+        s['totalSamples']+=added
+        s['sources'].append(f"{time.strftime('%H:%M:%S')} · {s['source']} · {len(outputs)}/3")
+        return dict(added=added, parsedCells=len(values),engine='dubias',run=run,desktop=self.snapshot())
 
     def _merge_extracted(self, extracted: dict[str, list[str]], source_label: str) -> int:
         added = 0
@@ -523,41 +558,29 @@ class DesktopHarvestManager:
         claimed_model: str = '',
         profile: str = '',
         auto_score: bool = True,
+        session_code: str = '',
     ) -> dict[str, Any]:
         with self._lock:
-            if client:
-                self._session['client'] = client
-            if claimed_model is not None and claimed_model != '':
-                self._session['claimedModel'] = claimed_model.strip()
-            eff_profile = profile or self._session['profile']
-            # Auto-detect Dubias 2026-12 integer-sequence reply (>=80 valid integers in 1..355)
-            dubias_nums = DD.parse_numbers(text)
-            if len(dubias_nums) >= 80:
-                d_list = self._session.setdefault('dubiasOutputs', [])
-                challenges = (self._session.get('promptPack') or {}).get('dubiasChallenges') or []
-                idx = min(len(d_list), max(0, len(challenges) - 1))
-                exp_cnt = int(challenges[idx]['expected_count']) if challenges else len(dubias_nums)
-                if len(d_list) >= 3:
-                    d_list.pop(0)
-                d_list.append({'text': text, 'expected_count': exp_cnt})
-                self._session['roundsHarvested'] += 1
-                self._session['totalSamples'] += len(dubias_nums)
-                self._session['sources'].append(f'{time.strftime("%H:%M:%S")} · Dubias 数值粘贴 ({len(d_list)}/3)')
-                run = self.identifier.score_dubias_outputs(
-                    list(d_list),
-                    claimed_model=self._session['claimedModel'],
-                    source_mode='desktop',
-                    target=f'desktop:{self._session["client"]}',
-                    simulated=False,
-                    note=f'桌面端 Dubias 2026-12 数值序列回采（已收集 {len(d_list)}/3 条回答，覆盖 ds1214 / 6.3-astra 等 {len(self.identifier.dubias.model_ids)} 最新旗舰）。',
-                    record=True,
-                )
-                self._session['lastResult'] = run
-                return {'added': len(dubias_nums), 'parsedCells': len(d_list), 'engine': 'dubias', 'run': run, 'desktop': self.snapshot()}
-
+            numeric = len(re.findall(r'\d+',text))>=80 and not any(k in text for k in _CELL_ID_SET)
+            engine = 'dubias' if numeric else 'pamela'
+            self._bind('manual',client,claimed_model,profile,engine,session_code)
+            s=self._session
+            eff_profile=s['profile']
+            if numeric:
+                values=packet.parse_packet(text,session=s['sessionCode'],
+                    challenges=s['promptPack']['dubiasChallenges'],offset=len(s['dubiasOutputs']))
+                if not values:
+                    raise ValueError('没有可识别的数值回答')
+                return self._numbers(values,auto_score=auto_score)
+            if any(code!=s['sessionCode'] for code in re.findall(r'\[BENCH-FP:([^\]]+)\]',text)):
+                raise ValueError('回复属于另一会话')
             parsed = parse_desktop_reply(text, profile=eff_profile)
             if not parsed:
                 raise ValueError('未能从粘贴内容中解析出有效答案；请粘贴 Dubias 整数序列（≥80 个 1..355 整数）或 Pamela 编号/JSON 答案')
+            token=FE.digest(parsed)
+            if token in self._seen_hashes:
+                raise ValueError('相同回采包已提交，未累计')
+            self._seen_hashes.add(token)
             added = self._merge_extracted(parsed, '手动粘贴')
             run = None
             if auto_score and self._session['totalSamples'] >= 4:
@@ -574,10 +597,7 @@ class DesktopHarvestManager:
         sim_model: str = '',
     ) -> dict[str, Any]:
         with self._lock:
-            if client:
-                self._session['client'] = client
-            if claimed_model:
-                self._session['claimedModel'] = claimed_model.strip()
+            self._bind('journal' if allow_live_host else 'simulation', client, claimed_model)
             cli = self._session['client']
             prof = self._session['profile']
 
@@ -591,16 +611,17 @@ class DesktopHarvestManager:
                 if cli in demo_dubias_map and demo_dubias_map[cli] in self.identifier._dubias_demo_samples:
                     target_mid = sim_model if sim_model in self.identifier._dubias_demo_samples else demo_dubias_map[cli]
                     bundle = self.identifier._dubias_demo_samples[target_mid]
+                    self._bind('simulation',engine='dubias')
                     self._session['dubiasOutputs'] = list(bundle['outputs'])
                     self._session['roundsHarvested'] += 1
-                    self._session['totalSamples'] += sum(len(DD.parse_numbers(o['text'])) for o in bundle['outputs'])
+                    self._session['totalSamples'] = sum(len(DD.parse_numbers(o['text'])) for o in bundle['outputs'])
                     self._session['sources'].append(f'{time.strftime("%H:%M:%S")} · {cli} Dubias 演示回采 (3/3)')
                     run = self.identifier.score_dubias_outputs(
                         bundle['outputs'],
                         claimed_model=self._session['claimedModel'] or target_mid,
                         source_mode='desktop',
                         target=f'desktop:{cli}',
-                        simulated=True,
+                        simulated=True, session_code=self._session['sessionCode'],
                         note=f'桌面端 {cli} Dubias 2026-12 回采演示（3/3 条真样本，覆盖 ds1214 / 6.3-astra / Gemini 4）。',
                         record=True,
                     )
@@ -625,6 +646,7 @@ class DesktopHarvestManager:
                     pool = [w for w, c in sorted(counts.items()) for _ in range(int(c))]
                     if pool:
                         extracted[cid] = [rng.choice(pool) for _ in range(5)]
+                self._bind('simulation',engine='pamela')
                 added = self._merge_extracted(extracted, f'{cli} 演示日志回采')
                 run = self._score_locked(simulated=True)
                 return {
@@ -637,49 +659,34 @@ class DesktopHarvestManager:
                     'desktop': self.snapshot(),
                 }
 
+            seen=set(self._seen_hashes)
             res = harvest_from_local_journals(
                 client=cli,
                 live_snapshot=live_snapshot,
                 session_code=self._session['sessionCode'],
                 profile=prof,
-                seen_hashes=self._seen_hashes,
+                seen_hashes=seen,
             )
             if res.get('dubiasTexts'):
-                d_list = self._session.setdefault('dubiasOutputs', [])
-                challenges = (self._session.get('promptPack') or {}).get('dubiasChallenges') or []
-                added_nums = 0
-                for txt in res['dubiasTexts']:
-                    idx = min(len(d_list), max(0, len(challenges) - 1))
-                    exp_cnt = int(challenges[idx]['expected_count']) if challenges else len(DD.parse_numbers(txt))
-                    if len(d_list) >= 3:
-                        d_list.pop(0)
-                    d_list.append({'text': txt, 'expected_count': exp_cnt})
-                    added_nums += len(DD.parse_numbers(txt))
-                self._session['roundsHarvested'] += len(res['dubiasTexts'])
-                self._session['totalSamples'] += added_nums
-                self._session['sources'].append(f'{time.strftime("%H:%M:%S")} · {cli} Dubias 日志回采 ({len(d_list)}/3)')
-                run = self.identifier.score_dubias_outputs(
-                    list(d_list),
-                    claimed_model=self._session['claimedModel'],
-                    source_mode='desktop',
-                    target=f'desktop:{cli}',
-                    simulated=False,
-                    note=f'桌面端 {cli} 本地日志自动回采（Dubias 2026-12，已收集 {len(d_list)}/3 条）。',
-                    record=True,
-                )
-                self._session['lastResult'] = run
-                return {
-                    'added': len(res['dubiasTexts']),
-                    'journalsChecked': res['journalsChecked'],
-                    'newTurns': res['newTurns'],
-                    'matchedFiles': res['matchedFiles'],
-                    'engine': 'dubias',
-                    'run': run,
-                    'desktop': self.snapshot(),
-                }
-
+                if res['extracted'] or self._session['engine']=='pamela':
+                    raise ValueError('日志包含不同采样设计，请分开采集')
+                self._bind('journal',engine='dubias')
+                s=self._session
+                values=[]
+                for text in res['dubiasTexts']:
+                    values.extend(packet.parse_packet(text,session=s['sessionCode'],
+                        challenges=s['promptPack']['dubiasChallenges'],
+                        offset=len(s['dubiasOutputs'])+len(values)))
+                ans=self._numbers(values)
+                self._seen_hashes=seen
+                return dict(ans,added=len(values),**{k:res[k] for k in ('journalsChecked','newTurns','matchedFiles')})
+            if res['extracted']:
+                if self._session['engine']=='dubias':
+                    raise ValueError('不同采样设计不能混用')
+                self._bind('journal',engine='pamela')
+            self._seen_hashes=seen
             added = self._merge_extracted(res['extracted'], f'{cli} 本地日志回采')
-            run = self._score_locked(simulated=False) if self._session['totalSamples'] >= 4 else None
+            run = self._score_locked(simulated=False) if added and self._session['totalSamples'] >= 4 else None
             return {
                 'added': added,
                 'journalsChecked': res['journalsChecked'],
@@ -692,9 +699,19 @@ class DesktopHarvestManager:
 
     def score_session(self, *, claimed_model: str = '') -> dict[str, Any]:
         with self._lock:
-            if claimed_model:
-                self._session['claimedModel'] = claimed_model.strip()
-            run = self._score_locked(simulated=False)
+            s=self._session
+            if claimed_model and claimed_model.strip()!=s['claimedModel']:
+                self.reset(client=s['client'],profile=s['profile'],claimed_model=claimed_model.strip())
+                raise ValueError('检测对象已切换，请重新采集')
+            if s['bank'] is not self.identifier.dubias:
+                raise ValueError('参考库变化，请重置会话')
+            if s['dubiasOutputs']:
+                run=self.identifier.score_dubias_outputs(list(s['dubiasOutputs']),claimed_model=s['claimedModel'],
+                    target='desktop:'+s['client'], simulated=s['source']=='simulation',source=s['source'],
+                    session_code=s['sessionCode'])
+                s['lastResult']=run
+            else:
+                run = self._score_locked(simulated=s['source']=='simulation')
             return {'run': run, 'desktop': self.snapshot()}
 
     def create_specific_pack(
@@ -705,8 +722,9 @@ class DesktopHarvestManager:
         include_modalities: tuple[str, ...] = ('image', 'audio', 'video_av_sync', 'pdf'),
     ) -> dict[str, Any]:
         with self._lock:
-            # Cleanly destroy any previously active Desktop Black Hole pack before creating a new one
-            if self._specific_pack and not self._specific_destroyed:
+            # Preserve partially graded material for later user review. Unused legacy
+            # scratch packs remain disposable; the workbench uses explicit confirmation.
+            if self._specific_pack and not self._specific_destroyed and not self._specific_grades:
                 SP.destroy_desktop_specific_pack(
                     self._specific_pack.get('packDir') or '',
                     expected_code=str(self._specific_pack.get('sessionCode') or ''),
@@ -733,10 +751,11 @@ class DesktopHarvestManager:
             if not self._specific_pack:
                 return {'destroyed': False, 'desktop': self.snapshot()}
             if not self._specific_destroyed:
-                SP.destroy_desktop_specific_pack(
+                if not SP.destroy_desktop_specific_pack(
                     self._specific_pack.get('packDir') or '',
                     expected_code=str(self._specific_pack.get('sessionCode') or ''),
-                )
+                ):
+                    return dict(destroyed=False,reason='not_owned_or_changed',desktop=self.snapshot())
                 self._specific_pack['answerKey'] = {}
                 self._specific_destroyed = True
                 self._specific_destroyed_reason = reason
@@ -747,14 +766,12 @@ class DesktopHarvestManager:
         """Stop folder watcher and cleanly self-destruct any leftover Desktop Black Hole pack on exit."""
         with self._lock:
             self._pack_watch_stop.set()
-            if self._specific_pack and not self._specific_destroyed:
-                try:
-                    SP.destroy_desktop_specific_pack(
-                        self._specific_pack.get('packDir') or '',
-                        expected_code=str(self._specific_pack.get('sessionCode') or ''),
-                    )
-                except Exception:
-                    pass
+            if self._specific_pack and not self._specific_destroyed and not self._specific_grades:
+                if not SP.destroy_desktop_specific_pack(
+                    self._specific_pack.get('packDir') or '',
+                    expected_code=str(self._specific_pack.get('sessionCode') or ''),
+                ):
+                    return
                 self._specific_pack['answerKey'] = {}
                 self._specific_destroyed = True
                 self._specific_destroyed_reason = 'app_shutdown'
@@ -773,6 +790,8 @@ class DesktopHarvestManager:
             self._sync_pack_presence_locked()
             if self._specific_destroyed:
                 raise ValueError('当前黑洞测试包已销毁或已从桌面删除，请重新生成测试包')
+            if not SP.owned_pack(self._specific_pack):
+                raise ValueError('媒体包文件已变化，保留原件，请重新生成')
             ans_map = self._specific_pack.get('answerKey') or {}
             canary_code = str((ans_map.get('c5_canary') or {}).get('canary') or '')
             eff_model = claimed_model or self._specific_pack.get('claimedModel') or ''
@@ -795,7 +814,10 @@ class DesktopHarvestManager:
                     claimed_model=eff_model,
                     explicit_unsupported=explicit_unsupported,
                 )
-                self._specific_grades[mk] = g
+                if eff_model==self._specific_pack.get('claimedModel'):
+                    self._specific_grades[mk] = g
+                else:
+                    g.update(exploratory=True,canSaveTrustedBaseline=False)
                 graded_items.append(g)
 
             # Auto-destroy Desktop Black Hole pack once all generated media probes are graded
@@ -810,15 +832,15 @@ class DesktopHarvestManager:
             auto_destroyed = False
             if all_req_graded and has_effective_model_grade:
                 self._pack_watch_stop.set()
-                SP.destroy_desktop_specific_pack(
+                if SP.destroy_desktop_specific_pack(
                     self._specific_pack.get('packDir') or '',
                     expected_code=str(self._specific_pack.get('sessionCode') or ''),
-                )
-                self._specific_pack['answerKey'] = {}
-                self._specific_destroyed = True
-                self._specific_destroyed_reason = 'graded_complete'
-                self._specific_destroyed_at = time.strftime('%H:%M:%S')
-                auto_destroyed = True
+                ):
+                    self._specific_pack['answerKey'] = {}
+                    self._specific_destroyed = True
+                    self._specific_destroyed_reason = 'graded_complete'
+                    self._specific_destroyed_at = time.strftime('%H:%M:%S')
+                    auto_destroyed = True
             return {
                 'grade': graded_items[-1],
                 'gradedItems': graded_items,
@@ -837,7 +859,7 @@ class DesktopHarvestManager:
             source_mode='desktop',
             target=f'desktop:{s["client"]}',
             profile_key=s['profile'],
-            simulated=simulated,
+            simulated=simulated, source=s['source'],session_code=s['sessionCode'],
             note=f'桌面端回采模式（{s["client"]} · 累计 {s["roundsHarvested"]} 轮 / {s["totalSamples"]} 条行为样本）。',
             record=True,
         )

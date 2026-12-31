@@ -11,7 +11,14 @@ or self-signed certificates.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+import http.client
+import socket
 import ssl
+import io
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +50,170 @@ _MISSING_ISSUER_MARKERS = (
     'cert_e_chaining',
     'certificate verify failed',
 )
+
+
+class ProbeCancelled(RuntimeError):
+    pass
+
+
+_ACTIVE = ContextVar('bench_http_boundary', default=None)
+
+
+class _Boundary:
+    """One attempt, one owner. No process-wide socket hooks or detached requests."""
+
+    def __init__(self, deadline, cancel):
+        self.deadline, self.cancel = deadline, cancel
+        self.status = None
+        self.wire = 'not_started'
+
+    def remaining(self):
+        if self.cancel and self.cancel.is_set():
+            raise ProbeCancelled('已取消')
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('请求已截止')
+        return left
+
+    def connect(self, address, timeout, source_address):
+        # Check again after synchronous system DNS and before each address.
+        # TCP and the native TLS handshake each get only the remaining time.
+        self.wire = 'connecting'
+        self.remaining()
+        records = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+        error = OSError('无可用地址')
+        for family, kind, proto, _, addr in records:
+            left = self.remaining()
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(min(timeout, left))
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(addr)
+                sock.settimeout(min(timeout, self.remaining()))
+                return sock
+            except OSError as exc:
+                error = exc
+                sock.close()
+            except BaseException:
+                sock.close()
+                raise
+        raise error
+
+class _TimedReader(io.RawIOBase):
+    """Bound every recv, including HTTP headers, chunk framing and error bodies.
+
+    Retain the original file for socket lifetime only. A timeout poisons the
+    standard makefile reader, so perform the interruptible reads on the socket.
+    """
+
+    def __init__(self, sock, owner, guard):
+        self.sock, self.owner, self.guard = sock, owner, guard
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        prev = self.sock.gettimeout()
+        try:
+            while True:
+                left = self.guard.remaining()
+                self.sock.settimeout(min(.05, left) if self.guard.cancel else left)
+                try:
+                    return self.sock.recv_into(buffer)
+                except TimeoutError:
+                    self.guard.remaining()
+        finally:
+            try:
+                self.sock.settimeout(prev)
+            except OSError:
+                pass
+
+    def close(self):
+        try:
+            self.owner.close()
+        finally:
+            super().close()
+
+
+@contextmanager
+def attempt_boundary(deadline, cancel=None):
+    guard = _Boundary(deadline, cancel)
+    token = _ACTIVE.set(guard)
+    try:
+        try:
+            yield guard
+        except Exception as exc:
+            # Preserve rate/permission decisions even when the error body stalls.
+            if not getattr(exc, 'status_code', None):
+                guard.remaining()
+            raise
+        if guard.wire != 'not_started':
+            guard.remaining()
+    finally:
+        _ACTIVE.reset(token)
+
+
+def _handlers(guard, context):
+    class Response(http.client.HTTPResponse):
+        def __init__(self, sock, *args, **kwargs):
+            super().__init__(sock, *args, **kwargs)
+            self.fp = io.BufferedReader(_TimedReader(sock, self.fp, guard))
+
+    class Bound:
+        response_class = Response
+
+        def connect(self):
+            self._create_connection = guard.connect
+            super().connect()
+            guard.remaining()
+
+        def _tunnel(self):
+            self._tunneling = True
+            try:
+                super()._tunnel()
+            finally:
+                self._tunneling = False
+            if self.sock is not None:
+                left = guard.remaining()
+                timeout = self.timeout
+                if timeout is not None and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    left = min(timeout, left)
+                self.sock.settimeout(left)
+
+        def send(self, data):
+            if self.sock is None:
+                self.connect()
+            self.sock.settimeout(guard.remaining())
+            if not getattr(self, '_tunneling', False):
+                guard.wire = 'writing'
+            return super().send(data)
+
+        def request(self, *args, **kwargs):
+            guard.remaining()
+            super().request(*args, **kwargs)
+            guard.wire = 'sent'
+
+        def getresponse(self):
+            response = super().getresponse()
+            guard.status = response.status
+            return response
+
+    class HTTP(Bound, http.client.HTTPConnection):
+        pass
+
+    class HTTPS(Bound, http.client.HTTPSConnection):
+        pass
+
+    class Plain(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(HTTP, req)
+
+    class Secure(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(HTTPS, req, context=self._context)
+
+    return Plain(), Secure(context=context)
 
 
 class TlsCertificateError(RuntimeError):
@@ -125,18 +296,32 @@ def _build_certifi_context() -> ssl.SSLContext | None:
         return None
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_SSL_CTX_CACHE: tuple[tuple[Any, Any], tuple[ssl.SSLContext, str]] | None = None
+
+
 def build_ssl_context() -> tuple[ssl.SSLContext, str]:
     """Build the primary strict SSLContext and return ``(context, backend_name)``."""
+    global _SSL_CTX_CACHE
+    builders = (_build_truststore_context, _build_certifi_context)
+    with _SSL_CTX_LOCK:
+        if _SSL_CTX_CACHE is not None and _SSL_CTX_CACHE[0] == builders:
+            return _SSL_CTX_CACHE[1]
     ctx = _build_truststore_context()
     if ctx is not None:
-        return ctx, 'truststore'
-    ctx = _build_certifi_context()
-    if ctx is not None:
-        return ctx, 'certifi'
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    return ctx, 'stdlib'
+        result = (ctx, 'truststore')
+    else:
+        ctx = _build_certifi_context()
+        if ctx is not None:
+            result = (ctx, 'certifi')
+        else:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            result = (ctx, 'stdlib')
+    with _SSL_CTX_LOCK:
+        _SSL_CTX_CACHE = (builders, result)
+    return result
 
 
 def _request_url(req: Any) -> str:
@@ -169,11 +354,24 @@ def urlopen_secure(
     *,
     timeout: float = 25.0,
     urlopen_fn: Callable[..., Any] | None = None,
+    single_attempt: bool = False,
 ) -> Any:
     """Open an HTTP/HTTPS request with strict TLS verification and clear TLS errors."""
     fn = urllib.request.urlopen if urlopen_fn is None else urlopen_fn
     url = _request_url(req)
     scheme = urllib.parse.urlparse(url).scheme.lower()
+    if single_attempt and fn is _ORIG_URLOPEN:
+        # Never resubmit or follow a redirect outside a metered operation.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        def fn(request, *, timeout, context=None):
+            guard = _ACTIVE.get()
+            handlers = _handlers(guard, context) if guard else (urllib.request.HTTPSHandler(context=context),)
+            opener = urllib.request.build_opener(NoRedirect(), *handlers)
+            if guard:
+                timeout = min(timeout, guard.remaining())
+            return opener.open(request,timeout=timeout)
     if scheme != 'https':
         return _call_urlopen(fn, req, timeout=timeout, context=None)
 
@@ -183,7 +381,7 @@ def urlopen_secure(
     except Exception as exc:
         if not is_tls_cert_error(exc):
             raise
-        if backend != 'certifi' and _is_missing_root_error(exc):
+        if not single_attempt and backend != 'certifi' and _is_missing_root_error(exc):
             certifi_ctx = _build_certifi_context()
             if certifi_ctx is not None:
                 try:

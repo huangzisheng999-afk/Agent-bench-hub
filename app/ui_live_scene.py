@@ -1055,7 +1055,7 @@ class LiveScene(tk.Canvas):
                 and RM.is_number(generating_seconds)):
             status_text = f'生成中 {generating_seconds:.0f}s'
         elif available and model_basis:
-            status_text = '实测'
+            status_text = '采样' if view.get('source') == 'desktop' else '实测'
         elif available:
             status_text = '吞吐'
         else:
@@ -1089,9 +1089,36 @@ class LiveScene(tk.Canvas):
         ))
         ratio = tokens.get('context_ratio')
         window = tokens.get('context_window')
+        ctx_source = str(tokens.get('context_window_source') or '').strip()
         used = tokens.get('last_input')
         percent = ratio * 100.0 if RM.is_number(ratio) else None
         fraction = max(0.0, min(1.0, ratio)) if percent is not None else 0.0
+        ctx_badge_map = {
+            'log': '日志上报',
+            'runtime': '运行态',
+            'config': '配置',
+            'env': '环境变量',
+            'error_limit': '报错提取',
+            'probed': '主动实测',
+            'user_override': '手动校准',
+            'endpoint': '目录',
+            'compaction': '压缩观测',
+            'derived_ratio': '占比反推',
+            'reported': '实测',
+        }
+        ctx_status_map = {
+            'log': '日志上报上限',
+            'runtime': '按运行态实读',
+            'config': '按客户端配置',
+            'env': '按环境变量设置',
+            'error_limit': '按超限报错提取',
+            'probed': '按主动实测上限',
+            'user_override': '按手动校准上限',
+            'endpoint': '按接口目录上限',
+            'compaction': '按压缩观测上限',
+            'derived_ratio': '按占比反推上限',
+            'reported': '最近一次请求',
+        }
         # Same progress ink as the speed dial: only the warning threshold may
         # change the hue, so the two instruments read as one system.
         warning = percent is not None and percent >= 80
@@ -1107,15 +1134,15 @@ class LiveScene(tk.Canvas):
                                 else '窗口未知'),
                     unit='上下文占用',
                     status=('高占用 · ≥80%' if warning else
-                            ('实时实际占用' if (running and percent is not None)
-                             else '最近一次请求' if percent is not None else '')),
+                            (ctx_status_map.get(ctx_source, '最近一次请求')
+                             if percent is not None else '未获取上限配置')),
                     value_color=(PALETTE['warning'] if warning else None))
         if warning:
             self._badge(right_x + card_w - pad, right_y + 22,
                         '高占用', tone='warning', bg=PALETTE['warning_wash'])
         else:
             self._badge(right_x + card_w - pad, right_y + 22,
-                        '实测' if percent is not None else '—')
+                        ctx_badge_map.get(ctx_source, '已获取') if percent is not None else '—')
         if card_w >= 430 and percent is not None:
             c_pts = list(self._ctx_history.get(agent_key) or ())
             if len(c_pts) >= 2:

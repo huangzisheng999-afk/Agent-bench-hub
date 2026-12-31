@@ -455,7 +455,7 @@ input.ui-select-search:focus-visible {
   }
 
   /* Tier 1: Primary, regular & pill buttons */
-  :root:not(.keyboard) button:enabled:not(.win-ctrl-btn,[aria-disabled=true],.mini-round-btn,.drawer-close-btn,.fp-modal-close,.search-clear,.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option,.fp-spec-model-opt,.theme-card,.disc-tab,.disc-chan-btn).is-pressing,
+  :root:not(.keyboard) button:enabled:not(.win-ctrl-btn,[aria-disabled=true],.mini-round-btn,.sidebar-update-download,.drawer-close-btn,.fp-modal-close,.search-clear,.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option,.fp-spec-model-opt,.theme-card,.disc-tab,.disc-chan-btn).is-pressing,
   :root:not(.keyboard) a.sidebar-btn.is-pressing,
   :root:not(.keyboard) .session-picker:not([data-disabled="true"]).is-pressing {
     scale: 0.968;
@@ -466,9 +466,25 @@ input.ui-select-search:focus-visible {
     scale: 0.90;
     transition-duration: 55ms;
   }
-  :root:not(.keyboard) button.mini-round-btn:enabled.is-pressing {
+  :root:not(.keyboard) button:is(.mini-round-btn,.sidebar-update-download):enabled.is-pressing {
     scale: 0.94;
     transition-duration: 55ms;
+  }
+  button.mini-round-btn.sidebar-uninstall-btn .trash-lid,
+  button.sidebar-btn.sidebar-update-download .dl-arrow {
+    transition: transform 200ms var(--qoder-tabs-ease);
+  }
+  :root:not(.keyboard) button.mini-round-btn.sidebar-uninstall-btn:enabled:hover .trash-lid {
+    transform: translateY(-0.5px) rotate(-10deg);
+  }
+  :root:not(.keyboard) button.mini-round-btn.sidebar-uninstall-btn:enabled.is-pressing .trash-lid {
+    transform: translateY(-0.8px) rotate(-14deg);
+  }
+  :root:not(.keyboard) button.sidebar-btn.sidebar-update-download:enabled:hover .dl-arrow {
+    transform: translateY(1.25px);
+  }
+  :root:not(.keyboard) button.sidebar-btn.sidebar-update-download:enabled.is-pressing .dl-arrow {
+    transform: translateY(1.9px);
   }
   /* Tier 3: Nav items, segmented buttons & option chips (sliding pills stay untouched) */
   :root:not(.keyboard) button:is(.nav-item,.rail-tab,.fp-seg-btn,.fp-set-tab,.fp-hist-chip,.ui-select-option,.fp-spec-model-opt,.disc-tab,.disc-chan-btn):enabled.is-pressing {

@@ -89,9 +89,9 @@ button svg,.status-dot,.brand-badge,.nav-item svg {flex:none}
   .hero-theme-title {font-size:17px}
 }
 @media(max-width:1000px){
- .sidebar-status span#sidebar-status-text {display:block;font-size:13px}
+ .sidebar-status span#sidebar-status-text {display:block;font-size:12px;white-space:normal;text-align:center;text-wrap:balance;line-height:1.35}
  .sidebar-status .status-dot {display:none}
- .sidebar-status {white-space:nowrap}
+ .sidebar-status {white-space:normal}
  #topbar-clock {white-space:nowrap}
  .gauge-card .foot-metric .foot-value {font-size:15px}
  .foot-label {white-space:nowrap}

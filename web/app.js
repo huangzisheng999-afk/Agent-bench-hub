@@ -742,9 +742,16 @@
     const elapsed = Number.isFinite(seconds) && seconds>=0 ? ' '+Math.floor(seconds)+'s' : '';
     const speedStatus = !spdAvail ? (spd.generating ? '等待输出' : '暂无采样') :
       sessionRate ? '会话估算' : spd.generating ? '生成中'+elapsed : '最近一次采样';
+    const speedSeriesMax = Array.isArray(mon.speedSeries)
+      ? mon.speedSeries.reduce((acc, v) => Math.max(acc, Number(Array.isArray(v) ? v[1] : v) || 0), 0)
+      : 0;
+    const speedCeiling = window.BenchGauges?.niceSpeedMax
+      ? window.BenchGauges.niceSpeedMax(Math.max(spdVal || 0, Number(mon.speedPeak) || 0, speedSeriesMax), 200)
+      : 200;
     dials.monSpeed.setData({
       statusText:speedStatus,
-      fraction: spdVal / 200,
+      fraction: spdVal / speedCeiling,
+      maxValue: speedCeiling,
       valueText: spdAvail ? spdVal.toFixed(1) : '—',
       unitText: 'token/s',
       active:Boolean(spd.generating),
@@ -754,33 +761,107 @@
 
     const ctxAvail = tok.context_ratio != null && Number.isFinite(Number(tok.context_ratio));
     const ctxRatio = ctxAvail ? Number(tok.context_ratio) : 0;
+    const ctxSrc = String(tok.context_window_source || '').trim();
+    const ctxSemantic = String(tok.context_window_semantic || '').trim();
+    const usedTok = (tok.last_input != null && Number.isFinite(Number(tok.last_input))) ? Number(tok.last_input) : 0;
+    const peakTok = (tok.observed_peak_input != null && Number.isFinite(Number(tok.observed_peak_input)))
+      ? Math.max(Number(tok.observed_peak_input), usedTok)
+      : (usedTok > 0 ? usedTok : 0);
+    const fmtCompactTok = (n) => {
+      const v = Number(n);
+      if (!Number.isFinite(v) || v <= 0) return '—';
+      if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2)}M`;
+      if (v >= 10_000) return `${(v / 1_000).toFixed(1)}K`;
+      if (v >= 1_000) return `${(v / 1_000).toFixed(2)}K`;
+      return String(Math.round(v));
+    };
+    const ctxBadgeMap = {
+      log: '日志上报',
+      runtime: '运行态',
+      config: '配置',
+      env: '环境变量',
+      error_limit: '报错提取',
+      probed: '主动实测',
+      user_override: '手动校准',
+      endpoint: '目录',
+      compaction: '压缩观测',
+      derived_ratio: '占比反推',
+      reported: '实测',
+    };
+    const ctxStatusMap = {
+      log: '日志上报上限',
+      runtime: '按运行态实读',
+      config: '按客户端配置',
+      env: '按环境变量设置',
+      error_limit: '按超限报错提取',
+      probed: '按主动实测上限',
+      user_override: '按手动校准上限',
+      endpoint: '按接口目录上限',
+      compaction: '按压缩观测上限',
+      derived_ratio: '按占比反推上限',
+      reported: '最近一次请求',
+    };
+    const unboundedMode = !ctxAvail && !tok.context_window && usedTok > 0;
     dials.monCtx.setData({
-      statusText:!ctxAvail ? '暂无采样' : ctxRatio>=.8 ? '高占用 · ≥80%' : '最近一次请求',
+      statusText: ctxAvail
+        ? (ctxRatio >= .8 ? '高占用 · ≥80%' : (ctxStatusMap[ctxSrc] || '最近一次请求'))
+        : (tok.context_window
+          ? '暂无采样'
+          : (unboundedMode
+            ? (peakTok > usedTok ? `上限未上报 · 本机 ≥ ${fmtCompactTok(peakTok)}` : '上限未上报 · 点击下方校准')
+            : '未获取上限配置')),
       fraction: ctxRatio,
-      valueText: ctxAvail ? `${(ctxRatio * 100).toFixed(1)}%` : '—',
-      unitText: '上下文占用',
+      valueText: ctxAvail
+        ? `${(ctxRatio * 100).toFixed(1)}%`
+        : (tok.context_window ? '—' : (unboundedMode ? fmtCompactTok(usedTok) : '窗口未知')),
+      unitText: unboundedMode ? '已用 Token' : '上下文占用',
 
       available: ctxAvail,
+      hasReading: unboundedMode,
       warning: ctxAvail && ctxRatio >= 0.8,
     });
 
     $('speed-caption').textContent = sessionRate ? '会话平均 Token 速率' : '每秒生成的 Token 数';
     $('speed-heading').title = spd.source || '';
     $('speed-heading').textContent = sessionRate ? '会话吞吐' : '模型输出速度';
-    $('mon-speed-peak').textContent = sessionRate ? '估算' : spdAvail && mon.speedPeak!=null ? '峰值 ' + mon.speedPeak : '';
+    $('mon-speed-peak').textContent = sessionRate ? '估算' : (spdAvail && mon.speedPeak != null && Number(mon.speedPeak) > 0) ? '峰值 ' + mon.speedPeak : '';
     $('speed-badge').textContent = sessionRate ? '估算' : spdAvail ? (spd.generating ? '生成中' : '采样') : '无数据';
-    $('ctx-badge').textContent = ctxAvail ? (ctxRatio >= .8 ? '告警' : '实测') : '无数据';
-    $('ctx-badge').className = 'soft-pill ' + (ctxRatio >= .8 ? 'warning' : 'subtle');
+    if ($('ctx-trend-caption')) {
+      $('ctx-trend-caption').textContent = ctxSemantic === 'compaction' ? '压缩线 80%' : (unboundedMode ? '等待上限校准' : '告警线 80%');
+    }
+    $('ctx-badge').textContent = ctxAvail
+      ? (ctxRatio >= .8 ? '告警' : (ctxBadgeMap[ctxSrc] || '已获取'))
+      : (unboundedMode ? '待校准' : '无数据');
+    $('ctx-badge').title = (ctxStatusMap[ctxSrc] || '当前客户端未上报或未配置上下文上限') + ' · 点击查看来源或校准';
+    $('ctx-badge').className = 'soft-pill ctx-calib-trigger ' + (ctxRatio >= .8 ? 'warning' : 'subtle');
     $('gauge-speed').setAttribute('aria-label', spdAvail ? spdVal.toFixed(1)+' token/s' : '无速度采样');
     $('gauge-speed').setAttribute('aria-description',speedStatus);
     $('gauge-context').dataset.warning=String(ctxAvail && ctxRatio>=.8);
-    $('gauge-context').setAttribute('aria-label', ctxAvail ? '占用 '+(ctxRatio*100).toFixed(1)+'%'+(ctxRatio>=.8?'，高占用':'') : '无占用采样');
+    $('gauge-context').setAttribute('aria-label', ctxAvail
+      ? '占用 '+(ctxRatio*100).toFixed(1)+'%'+(ctxRatio>=.8?'，高占用':'')
+      : (unboundedMode ? `已用 ${fmtInt(usedTok)} token，上下文上限未上报` : '无占用采样'));
     setSwappedText($('mon-out-tokens'), fmtInt(tok.output_tokens ?? tok.output));
     setSwappedText($('mon-cache-tokens'), fmtInt(tok.cached ?? tok.cache_read_tokens ?? tok.cache_read));
     setSwappedText($('mon-ctx-used'), fmtInt(tok.last_input));
-    setSwappedText($('mon-ctx-cap'), fmtInt(tok.context_window));
+    setSwappedText($('mon-ctx-cap'), tok.context_window ? fmtInt(tok.context_window) : (unboundedMode ? '未上报' : '未设置'));
+    if ($('mon-ctx-calib-hint')) {
+      $('mon-ctx-calib-hint').textContent = tok.context_window ? '来源' : '校准';
+    }
     const leftTok = (tok.context_window && tok.last_input != null) ? Math.max(0, tok.context_window - tok.last_input) : null;
-    setSwappedText($('mon-ctx-left'), fmtInt(leftTok));
+    if ($('mon-ctx-left-label')) {
+      $('mon-ctx-left-label').textContent = (!tok.context_window && peakTok > 0) ? '本机峰值' : '剩余';
+    }
+    if (!tok.context_window && peakTok > 0) {
+      setSwappedText($('mon-ctx-left'), `≥ ${fmtInt(peakTok)}`);
+      if ($('mon-ctx-left')?.parentElement) {
+        $('mon-ctx-left').parentElement.title = '同模型在本机历史会话中已实测达到的最大安全输入（可作为真实窗口下界参考）';
+      }
+    } else {
+      setSwappedText($('mon-ctx-left'), fmtInt(leftTok));
+      if ($('mon-ctx-left')?.parentElement) {
+        $('mon-ctx-left').parentElement.title = '';
+      }
+    }
 
     const lastCacheRate = tok.last_cache_rate;
     const avgCacheRate = tok.avg_cache_rate ?? (
@@ -822,10 +903,14 @@
     if (!theme) return;
     if (state.page === 'monitor' && state.monitor?.view) {
       const pair = dials.monSpeed.theme?.instrument?.style;
+      const ctxWarn = Number(state.monitor.view?.tokens?.context_ratio) >= 0.8;
+      const ctxSparkColor = ctxWarn
+        ? theme.warning
+        : (pair?.context.progress.color || theme.accent);
       window.BenchGauges.drawSparkline($('spark-speed'), state.monitor.speedSeries, pair?.speed.progress.color || theme.gaugePrimary);
       window.BenchGauges.drawSparkline($('spark-ctx'), state.monitor.ctxSeries,
-        isSnowChristmas() ? (theme.berry || theme.accent) : (pair?.context.progress.color || theme.accent),
-        { min: 0, max: 100, refLine: 80,warning:theme.warning });
+        ctxSparkColor,
+        { min: 0, max: 100, refLine: 80, warning: theme.warning });
     }
     if (state.page === 'agent' && state.agentMonitor?.overview && !$('agent-overview').classList.contains('hidden')) {
       const ov = state.agentMonitor.overview;
@@ -1457,7 +1542,7 @@
             <div class="agent-kv-row"><span class="agent-kv-k">${isLive ? '运行模型' : '默认模型'}</span><span class="agent-kv-v ${isLive ? 'live' : ''}">${escHtml(c.activeModel)}</span></div>
             <div class="agent-kv-row"><span class="agent-kv-k">上游</span><span class="agent-kv-v">${escHtml(c.provider)}</span></div>
             <div class="agent-kv-row"><span class="agent-kv-k">接口协议</span><span class="agent-kv-v">${escHtml(c.protocol)}</span></div>
-            <div class="agent-kv-row"><span class="agent-kv-k">上下文窗口</span><span class="agent-kv-v num">${fmtInt(c.contextWindow)}${c.contextRatio != null ? ` · ${(Number(c.contextRatio) * 100).toFixed(1)}%` : ''}</span></div>
+            <div class="agent-kv-row"><span class="agent-kv-k">上下文窗口</span><span class="agent-kv-v num">${c.contextWindow ? `${fmtInt(c.contextWindow)}${({log:' · 日志',runtime:' · 运行态',config:' · 配置',env:' · 环境变量',error_limit:' · 报错提取',probed:' · 实测',user_override:' · 手动校准',endpoint:' · 目录',compaction:' · 压缩观测',derived_ratio:' · 占比反推'})[c.contextWindowSource] || ''}` : (c.observedPeakInput ? `未上报 · 峰值 ≥ ${fmtInt(c.observedPeakInput)}` : '未设置')}${c.contextRatio != null ? ` · ${(Number(c.contextRatio) * 100).toFixed(1)}%` : ''}</span></div>
             <div class="agent-kv-row"><span class="agent-kv-k">推理 / 思考</span><span class="agent-kv-v">${escHtml(c.reasoningEffort)}${c.liveTps != null ? ` · ${Number(c.liveTps).toFixed(1)} tok/s` : ''}</span></div>`}
           </div>
           <div class="agent-card-foot">
@@ -1663,18 +1748,18 @@
       card.addEventListener('click', () => applyManualTheme(state.season, card.dataset.weather));
     });
 
-    // Fingerprint 5D visualization preference cards
+    // Fingerprint evidence coverage visualization preference
     const fpVizGrid = $('pers-fp-viz-grid');
     if (fpVizGrid) {
       const fpVizOptions = [
         {
           key: 'radar',
-          title: '五维雷达图 · 轮廓总览',
+          title: '覆盖雷达图 · 按计划展示',
           preview: '<img class="fp-viz-thumb fp-viz-thumb-radar" src="/static/fp-radar-preview.png" alt="" aria-hidden="true" draggable="false" />',
         },
         {
           key: 'bars',
-          title: '特征条形图 · 极简清晰',
+          title: '覆盖条形图 · 原始计数',
           preview: `<svg class="fp-viz-thumb" viewBox="0 0 48 48" fill="none" aria-hidden="true">
             <rect x="6" y="8" width="36" height="4.5" rx="2.25" fill="var(--border)"/>
             <rect x="6" y="8" width="29" height="4.5" rx="2.25" fill="var(--accent-text)"/>
@@ -2759,6 +2844,167 @@
     $('btn-geo-sync').onclick=()=>setGeo(true,true);
     $('btn-geo-toggle').onclick=()=>setGeo(!state.autoWeather);
 
+    // Context window provenance & calibration modal
+    let ctxCalibState = null;
+    function setCtxCalibFeedback(msg, isError = false) {
+      const el = $('ctx-calib-feedback');
+      if (!el) return;
+      el.textContent = msg || '';
+      el.classList.toggle('is-error', Boolean(isError));
+    }
+    function closeCtxCalibModal() {
+      const modal = $('ctx-calib-modal');
+      if (modal) modal.hidden = true;
+    }
+    function renderCtxCalibModal(prov) {
+      ctxCalibState = prov;
+      const sum = $('ctx-calib-summary');
+      const layersEl = $('ctx-calib-layers');
+      const inputEl = $('ctx-calib-input');
+      const noteEl = $('ctx-calib-note');
+      const clearBtn = $('ctx-calib-clear-btn');
+      const detectBtn = $('ctx-calib-detect-btn');
+      if (!prov || !sum || !layersEl) return;
+      const curCap = prov.resolvedWindow
+        ? `${fmtInt(prov.resolvedWindow)} · ${prov.resolvedLabel || prov.resolvedSource}`
+        : '未上报';
+      const peakTxt = prov.observedPeakInput ? `≥ ${fmtInt(prov.observedPeakInput)}` : '暂无';
+      sum.innerHTML = `
+        <div class="ctx-calib-stat"><span class="ctx-calib-stat-k">Agent / 模型</span><span class="ctx-calib-stat-v" title="${escHtml((prov.agentLabel || prov.agent || '—') + ' · ' + (prov.model || '—'))}">${escHtml(prov.agentLabel || prov.agent || '—')} · ${escHtml(prov.model || '—')}</span></div>
+        <div class="ctx-calib-stat"><span class="ctx-calib-stat-k">当前生效上限</span><span class="ctx-calib-stat-v num">${escHtml(curCap)}</span></div>
+        <div class="ctx-calib-stat"><span class="ctx-calib-stat-k">本机历史实测峰值</span><span class="ctx-calib-stat-v num">${escHtml(peakTxt)}</span></div>
+      `;
+      layersEl.innerHTML = (prov.layers || []).map((layer) => `
+        <div class="ctx-calib-layer${layer.active ? ' is-active' : ''}">
+          <span class="ctx-calib-layer-name">${escHtml(layer.label)}</span>
+          <span class="ctx-calib-layer-detail">${escHtml(layer.detail || '')}</span>
+          <span class="ctx-calib-layer-val num${layer.matched ? '' : ' muted'}">${layer.matched ? (fmtInt(layer.value) + (layer.active ? ' · 生效' : '')) : '未命中'}</span>
+        </div>
+      `).join('');
+      if (inputEl) inputEl.value = prov.overrideWindow ? String(prov.overrideWindow) : '';
+      if (noteEl) noteEl.value = prov.overrideNote || '';
+      if (clearBtn) clearBtn.disabled = !prov.overrideWindow;
+      if (detectBtn) {
+        detectBtn.disabled = !prov.agent;
+        detectBtn.title = prov.canFetchEndpoint
+          ? '扫描历史会话压缩/超限记录、检查本地运行态并尝试拉取接口 /models 元数据（0 推理费用）'
+          : '扫描历史会话压缩/超限记录并检查本机运行态参数（0 费用）';
+      }
+    }
+    async function openCtxCalibModal() {
+      const modal = $('ctx-calib-modal');
+      if (!modal) return;
+      const view = state.monitor?.view;
+      if (!view || !view.agent) {
+        showToast('当前没有选中的活跃会话');
+        return;
+      }
+      modal.hidden = false;
+      setCtxCalibFeedback('正在读取各层来源…');
+      const params = new URLSearchParams();
+      if (view.agent) params.set('agent', view.agent);
+      if (view.model && view.model !== '—') params.set('model', view.model);
+      if (view.agent_id) params.set('session_id', view.agent_id);
+      try {
+        const prov = await fetchJson('/api/monitor/context-window?' + params.toString());
+        renderCtxCalibModal(prov);
+        setCtxCalibFeedback('');
+      } catch (_) {
+        setCtxCalibFeedback('读取来源失败，请稍后重试', true);
+      }
+    }
+    async function runCtxCalibDetect() {
+      const btn = $('ctx-calib-detect-btn');
+      if (!ctxCalibState?.agent) return;
+      if (btn) btn.disabled = true;
+      setCtxCalibFeedback('正在扫描历史会话、进程参数与本地运行态…');
+      try {
+        const res = await fetch('/api/monitor/context-window/detect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bench-Fingerprint': '1' },
+          body: JSON.stringify({
+            agent: ctxCalibState.agent,
+            model: ctxCalibState.model,
+            sessionId: state.monitor?.view?.agent_id || null,
+            includeHistoryScan: true,
+            includeLocalRuntime: true,
+            includeEndpointCatalog: Boolean(ctxCalibState.canFetchEndpoint),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (data.provenance) renderCtxCalibModal(data.provenance);
+        if (data.monitor) { state.monitor = data.monitor; if (state.page === 'monitor') renderMonitor(); }
+        if (data.models) { state.models = data.models; if (state.page === 'models') renderModels(); }
+        const sc = data.scan || {};
+        const msg = data.provenance?.resolvedWindow
+          ? `已扫描 ${sc.historyScanned || 0} 个历史会话，当前生效上限 ${fmtInt(data.provenance.resolvedWindow)}（${data.provenance.resolvedLabel}）`
+          : `已扫描 ${sc.historyScanned || 0} 个历史会话，暂未观测到硬上限或压缩事件` + (data.provenance?.observedPeakInput ? `（历史峰值 ≥ ${fmtInt(data.provenance.observedPeakInput)}）` : '');
+        setCtxCalibFeedback(msg);
+      } catch (err) {
+        setCtxCalibFeedback('检测失败：' + (err.message || '请求异常'), true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+    async function saveCtxCalibOverride(clear = false) {
+      if (!ctxCalibState?.agent || !ctxCalibState?.model) {
+        setCtxCalibFeedback('当前会话未识别到有效模型名，无法保存校准', true);
+        return;
+      }
+      let winVal = null;
+      if (!clear) {
+        const raw = String($('ctx-calib-input')?.value || '').trim();
+        const parsed = Number(raw);
+        if (!Number.isInteger(parsed) || parsed < 4096 || parsed > 10_000_000) {
+          setCtxCalibFeedback('请输入 4,096 到 10,000,000 之间的整数 Token 容量', true);
+          return;
+        }
+        winVal = parsed;
+      }
+      setCtxCalibFeedback(clear ? '正在清除手动校准…' : '正在保存校准…');
+      try {
+        const res = await fetch('/api/monitor/context-window/override', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Bench-Fingerprint': '1' },
+          body: JSON.stringify({
+            agent: ctxCalibState.agent,
+            model: ctxCalibState.model,
+            contextWindow: winVal,
+            note: clear ? '' : String($('ctx-calib-note')?.value || '').trim(),
+            sessionId: state.monitor?.view?.agent_id || null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (data.provenance) renderCtxCalibModal(data.provenance);
+        if (data.monitor) { state.monitor = data.monitor; if (state.page === 'monitor') renderMonitor(); }
+        if (data.models) { state.models = data.models; if (state.page === 'models') renderModels(); }
+        setCtxCalibFeedback(clear ? '已清除手动校准' : `已保存手动校准 ${fmtInt(winVal)}`);
+        showToast(clear ? '已清除上下文手动校准' : `已校准上下文容量：${fmtInt(winVal)}`);
+      } catch (err) {
+        setCtxCalibFeedback('保存失败：' + (err.message || '请求异常'), true);
+      }
+    }
+    if ($('ctx-badge')) $('ctx-badge').onclick = () => openCtxCalibModal();
+    if ($('mon-ctx-cap-btn')) $('mon-ctx-cap-btn').onclick = () => openCtxCalibModal();
+    if ($('ctx-calib-close')) $('ctx-calib-close').onclick = () => closeCtxCalibModal();
+    if ($('ctx-calib-cancel-btn')) $('ctx-calib-cancel-btn').onclick = () => closeCtxCalibModal();
+    if ($('ctx-calib-detect-btn')) $('ctx-calib-detect-btn').onclick = () => runCtxCalibDetect();
+    if ($('ctx-calib-save-btn')) $('ctx-calib-save-btn').onclick = () => saveCtxCalibOverride(false);
+    if ($('ctx-calib-clear-btn')) $('ctx-calib-clear-btn').onclick = () => saveCtxCalibOverride(true);
+    if ($('ctx-calib-modal')) {
+      $('ctx-calib-modal').addEventListener('click', (e) => {
+        if (e.target === $('ctx-calib-modal')) closeCtxCalibModal();
+      });
+      $('ctx-calib-modal').querySelectorAll('[data-ctx-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const v = btn.getAttribute('data-ctx-preset');
+          if ($('ctx-calib-input') && v) $('ctx-calib-input').value = v;
+        });
+      });
+    }
+
     window.addEventListener('resize', () => {
       ensureAnimLoop();
       updateSidebarPill(true);
@@ -2782,9 +3028,13 @@
         });
     }
 
-    // Keyboard shortcuts (Esc closes drawer; demo fixtures gated to demo mode; ignored while typing)
+    // Keyboard shortcuts (Esc closes drawer/calibration modal; demo fixtures gated to demo mode; ignored while typing)
     window.addEventListener('keydown', async (e) => {
       if (e.key === 'Escape') {
+        if ($('ctx-calib-modal') && !$('ctx-calib-modal').hidden) {
+          closeCtxCalibModal();
+          return;
+        }
         if (state.drawerOpen) closeTaskDrawer();
         return;
       }
@@ -2819,8 +3069,13 @@
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key === '/' && ['agent','models','fingerprint'].includes(state.page)) {
           e.preventDefault();
-          const map = { agent: 'agent-search-input', models: 'model-search', fingerprint: 'fp-search-input' };
-          $(map[state.page])?.select();
+          const fpTarget = !$('sa-history')?.hidden ? 'sa-f-model'
+            : (!$('sa-passive')?.hidden ? 'fp-search-input'
+            : (!$('sa-library')?.hidden ? 'sa-registry-q' : 'fp-id-model'));
+          const map = { agent: 'agent-search-input', models: 'model-search', fingerprint: fpTarget };
+          const inputEl = $(map[state.page]);
+          inputEl?.focus();
+          inputEl?.select?.();
           return;
         }
         if (!e.shiftKey && (!state.boot.useLiveHost || ['monitor','personalize'].includes(state.page)) && ['F8','F9'].includes(e.key)) {

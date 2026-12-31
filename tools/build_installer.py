@@ -448,7 +448,7 @@ def stage_embedded_python(staging: Path, embedded_zip: Path, wheelhouse: Path) -
         clean_env['USERPROFILE'] = probe_home
         clean_env['AGENT_BENCH_HOME'] = os.path.join(probe_home, 'bench-home')
         probe = (
-            'import pathlib, ssl, sys, struct, fastapi, uvicorn, websockets, PIL, psutil, win32cred, pywintypes, truststore, certifi; '
+            'import pathlib, ssl, sys, struct, fastapi, uvicorn, websockets, PIL, psutil, win32cred, pywintypes, truststore, certifi, numpy; '
             'assert sys.version_info[:2] == (3, 14) and struct.calcsize("P") == 8; '
             'tctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT); '
             'assert pathlib.Path(certifi.where()).is_file(); '

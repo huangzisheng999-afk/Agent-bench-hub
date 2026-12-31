@@ -42,15 +42,8 @@ def _profile_digest(fields: dict[str, Any]) -> str:
 
 
 def _models_match(declared: str, observed: str) -> bool:
-    if not declared or not observed:
-        return True
-    a, b = declared.lower().strip(), observed.lower().strip()
-    if a == b:
-        return True
-    # Normalize common provider prefixes (e.g. "openai/gpt-6" vs "gpt-6")
-    a_tail = a.split('/')[-1].split(':')[-1]
-    b_tail = b.split('/')[-1].split(':')[-1]
-    return a_tail == b_tail
+    from fingerprint_evidence import same_model
+    return same_model(declared, observed)
 
 
 class PassiveFingerprintEngine:
@@ -112,6 +105,8 @@ class PassiveFingerprintEngine:
             key = str(target.get('targetKey') or 'default')
             snap = {
                 'key': key,
+                'context': dict(target.get('context') or {}),
+                'tier': 'demo' if target.get('simulated') else 'observation',
                 'runId': run_id,
                 'savedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
                 'mode': target.get('mode'),

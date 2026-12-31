@@ -36,11 +36,16 @@ def test_port_shorthand_and_key_lifecycle(tmp_path, monkeypatch):
     assert resolved['endpoint'] == _url('http', '127.0.0.1:8080/v1')
     assert resolved['apiKey'] == 'sk-1'
 
-    # Updating port while leaving apiKey empty preserves saved key
-    upd = pp.custom_settings({'action': 'save', 'id': pid, 'name': '本地端口', 'endpoint': '9090', 'apiKey': ''}, live=True)
+    # A different listener requires fresh consent, even with the shorthand.
+    with pytest.raises(ValueError, match='密钥'):
+        pp.custom_settings({'action': 'save', 'id': pid, 'name': '本地端口', 'endpoint': '9090', 'apiKey': ''}, live=True)
+    assert pp.resolve({'providerId': pid}, live=True)['apiKey'] == 'sk-1'
+    upd = pp.custom_settings({'action': 'save', 'id': pid, 'name': '本地端口', 'endpoint': '9090', 'apiKey': 'sk-2'}, live=True)
+    assert pid not in vault and upd['activeId'] != pid
+    pid = upd['activeId']
     assert upd['profile']['endpoint'] == _url('http', '127.0.0.1:9090/v1')
     assert upd['profile']['hasKey'] is True
-    assert pp.resolve({'providerId': pid, 'protocol': 'openai'}, live=True)['apiKey'] == 'sk-1'
+    assert pp.resolve({'providerId': pid, 'protocol': 'openai'}, live=True)['apiKey'] == 'sk-2'
 
     # Clearing key removes it from vault
     clr = pp.custom_settings({'action': 'save', 'id': pid, 'name': '本地端口', 'endpoint': '9090', 'apiKey': '', 'clearKey': True}, live=True)

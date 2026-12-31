@@ -1,11 +1,14 @@
 # Third-Party Reference Fingerprint Data Notices
 
-This directory bundles two MIT-licensed open-source reference fingerprint banks for offline model attribution inside the isolated AgentBench Demo (`2026-12-14-model-fingerprint`).
+Agent Bench bundles multiple offline reference banks, numerical modules, local
+test fixtures and procedurally generated media. Their terms and scopes differ.
+Reference membership does not establish independent validation or service identity.
 
 ## 1. `pamela-openrouter-8cell-v1.json`
 - **Upstream Repository**: `udtu/verifyllmapi` (`skill/verify-llm-api/references/pamela-openrouter-8cell-v1.json`)
 - **Dataset Provenance**: PAMELA OpenRouter 8-cell behavioral distribution reference bank (Zenodo DOI `10.5281/zenodo.21278557`), 161 models across 30 labs, 8 multilingual single-word cells.
-- **License**: MIT License
+- **Distribution**: [Verify LLM API](https://github.com/udtu/verifyllmapi) (MIT; Copyright (c) 2026 Verify LLM API, see PAMELA-LICENSE.txt). The included file is their reduced, normalized eight-cell distribution, not the original archive.
+- **Data attribution**: Tomáš Bruckner (2026), *Single-token output distributions as behavioral fingerprints of large language models*, v1, [Zenodo](https://doi.org/10.5281/zenodo.21278557), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Selection, normalization, aggregation and split statistics are modifications of the raw observations. The authors do not endorse Agent Bench. The MIT notice does not supersede data attribution.
 - **Git Blob SHA**: `bdbb4495d48c0e0b7bb1e6f15f7f2bc55a51ca7b`
 - **SHA-256**: `51f3f63cbcfb56b151055d2d10e36a9cc2f0644cc68b580784853d68951fa866` (138,504 bytes, verified against upstream manifest)
 
@@ -33,3 +36,19 @@ This directory bundles two MIT-licensed open-source reference fingerprint banks 
 - SHA-256 `d2cc2cd0ce83e431e93e229311cea214d647cf1000fb1f2897613b91bd3d770b`.
 
 Equivalent tool choices, local task scoring, paired summaries and record export use new Agent Bench implementations. No upstream AgentProv, BFCL, Inspect AI or EvalSig executables or full datasets are distributed here.
+
+## 6. Version verification numerical kernel
+
+`app/dubias_kernel/` contains the five unmodified numerical modules from
+[Ikaleio/dubias Python SDK](https://github.com/Ikaleio/dubias/tree/fec1f13a4a747eddbe6b787dd07d4d70a6eb5c08/sdk/python/src/lmfpd)
+(`_context`, `_features`, `_ranker`, `_rerank`, `_sequence`), MIT,
+Copyright (c) 2026 xqy2006. See DUBIAS-LICENSE.txt. No SDK transport or
+automatic downloads. Pairwise reference checks and routing decisions are
+Agent Bench policies, not upstream calibration.
+
+## 7. Other assets
+
+* `model_profiles.json` is a local capability mapping, not a ground-truth version oracle.
+* `media_atoms/manifest.json` and `media_atoms/atoms.bin` are locally generated geometry and synthesized non-musical audio primitives; see `media_atoms/NOTICE.txt` and `tools/build_media_atoms.py`.
+* See `tools/banks.json` for the nine pinned data hashes. Private enrolled models,
+  reviewed imports, histories and credentials are excluded from release payloads.

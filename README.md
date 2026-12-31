@@ -55,7 +55,7 @@ py -3.14 -m venv .venv
 
 > 请先阅读[数据与安全](SECURITY.md)，只在你信任的个人电脑上启用本机实时监控或主动探针。
 
-- **安装版桌面启动（`--installed`）**：双击安装包创建的桌面快捷方式启动，**不加载演示样例数据**，默认启用只读的本机 Agent 自动发现与实时监控。
+- **安装版桌面启动（`--installed`）**：双击安装包创建的桌面快捷方式启动，**不加载演示样例数据**，默认启用只读的本机 Agent 自动发现与实时监控（read-only local agent discovery & live monitoring；`--smoke` 仅验证后端，不扫描本机）。
 - **源码/便携版实时模式（`--live` / `start-live.cmd`）**：
 
 ```powershell
@@ -80,10 +80,10 @@ py -3.14 -m venv .venv
 ## 核心能力 · Capabilities
 
 - **实时监控与通用 Agent 发现 / Live Monitor & Universal Agent Discovery**：覆盖 20+ 常见桌面与 CLI 编程助手（Codex、Claude、Antigravity、Qoder、OpenCode、Cursor、Windsurf/Devin、CodeBuddy、WorkBuddy、Trae CN、DeepSeek Harness、Ollama、Gemini、Kimi 等），统一展示生成速度、上下文占比、缓存命中、工具调用分布与异常诊断，支持多实例切换与手动路径校正。
-- **模型身份盲测与五项联检 / Blind Identification & 5-Check Verification**：内置 Dubias（89 模型参考库）与 Pamela 行为参考集，结合词表探测、能力筛查、工具一致性与跨通道对照给出逐项依据与可复验摘要；支持导出 JSON 报告并用 `python verify_report.py report.json` 本地验签。行为匹配属于辅助证据，不能替代服务端加密签名。
-- **特定模型多模态与上下文污染探针 / Multimodal & Context Pollution Probes**：内置动态随机种子微媒体考题（PNG 空间几何、WAV 谐波音频、MP4 音画同步、矢量 PDF）与 C1–C6 非对抗上下文污染探针；针对不支持直接 HTTP 调用的桌面端客户端，提供「桌面黑洞」一键导出微媒体考题包并支持粘贴回复自动离线批改。
+- **模型身份盲测与五项联检 / Blind Identification & 5-Check Verification**：统一「模型指纹工作台」（检测与报告 / 历史与对比 / 被动监控 / 参考库与画像），内置 Dubias（NumPy 重排内核）、DeepSeek D2 实验引擎与 Pamela 行为参考集，支持版本精鉴、混用筛查、历史落库与补测合并；支持导出脱敏 JSON 报告并用 `python verify_report.py report.json` 本地验签（离线复现见 `python evaluate_versions_offline.py`）。行为匹配属于辅助证据，不能替代服务端加密签名。
+- **特定模型多模态与上下文污染探针 / Multimodal & Context Pollution Probes**：按渠道隔离 `/models` 能力元数据并绑定预算计划，内置动态随机种子微媒体考题（PNG 空间几何、WAV 谐波音频、MP4 音画同步、矢量 PDF）与 C1–C6 非对抗上下文污染探针；针对不支持直接 HTTP 调用的桌面端客户端，提供「桌面黑洞」一键导出微媒体考题包并支持粘贴回复自动离线批改。
 - **四季天气动效与雪天圣诞装扮 / Seasonal Weather & Snow Christmas Theme**：原生 Canvas + CSS 驱动的晴/多云/雨/雪四季视觉主题，冬季雪天默认开启圣诞树仪表盘与礼盒徽标装扮，支持一键切换或关闭。
-- **本地扩展与生命周期 / Local Integration & App Lifecycle**：支持手动 CLI 探针、桌面回采、可选本机回环观察代理、独立 MCP 工具，以及应用内 GitHub Releases 更新检测与安全卸载。
+- **本地扩展与生命周期 / Local Integration & App Lifecycle**：支持手动 CLI 探针、桌面回采、可选本机回环观察代理、独立 MCP 工具，以及持久化用户数据目录（`%LOCALAPPDATA%\AgentBench\data`）、应用内 GitHub Releases 更新检测与按边界安全卸载。
 
 ## 开发与许可 · Development & License
 

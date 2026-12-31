@@ -7,7 +7,7 @@ permissions:
   contents: write
 env:
   PYTHONUTF8: '1'
-  APP_VERSION: '1.2.1'
+  APP_VERSION: '1.2.2'
 jobs:
   windows-build:
     runs-on: windows-latest
@@ -45,7 +45,7 @@ jobs:
           check = """
           import struct, sys
           from pathlib import Path
-          import ensurepip, fastapi, httpx, packaging, PIL, psutil, pytest, uvicorn, venv, websockets, win32api
+          import ensurepip, fastapi, httpx, numpy, packaging, PIL, psutil, pytest, uvicorn, venv, websockets, win32api
           assert sys.version_info[:2] == (3, 14), sys.version
           assert struct.calcsize("P") == 8
           assert Path(sys.executable).resolve() == Path(sys.argv[1]).resolve()

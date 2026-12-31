@@ -211,8 +211,6 @@ class BenchApp(tk.Tk):
         self.deiconify()
         if animate_startup and not defer_startup:
             self.begin_startup_reveal()
-        if self.smoke:
-            self.after(3000, self.destroy)
 
     def begin_startup_reveal(self):
         """Play the weather-aware startup sequence, resolving geolocation dress-up before reveal."""
@@ -1781,6 +1779,10 @@ def main():
             return
     try:
         app = BenchApp(preview=preview, smoke=smoke)
+        # Only the standalone smoke command owns this lifetime. A caller
+        # embedding the window must be able to finish an in-flight remount.
+        if smoke:
+            app.after(3000, app.close)
         app.mainloop()
     except Exception:
         import traceback

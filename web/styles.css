@@ -276,9 +276,10 @@ html.window-maximized .window-resize-edges {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 32px;
   font-size: 13px;
   color: var(--muted);
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .sidebar-status #sidebar-status-text {
@@ -290,32 +291,30 @@ html.window-maximized .window-resize-edges {
 
 button.mini-round-btn.sidebar-uninstall-btn {
   margin-left: auto;
+  margin-right: 0;
   flex: 0 0 auto;
-  width: 26px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--ink);
+  box-shadow: none;
   cursor: pointer;
 }
 
-button.mini-round-btn.sidebar-uninstall-btn:enabled:hover {
-  color: var(--error);
-  background-color: var(--error-wash);
-  border-color: color-mix(in srgb, var(--error) 34%, var(--border));
-  box-shadow: 0 2px 6px color-mix(in srgb, var(--error) 16%, transparent);
+button.mini-round-btn.sidebar-uninstall-btn svg {
+  width: 16px;
+  height: 16px;
+  overflow: visible;
 }
 
-button.mini-round-btn.sidebar-uninstall-btn:enabled:active {
-  color: var(--error);
-  background-color: color-mix(in srgb, var(--error-wash) 80%, var(--error) 20%);
-  border-color: color-mix(in srgb, var(--error) 50%, var(--border));
-  box-shadow: inset 0 2px 4px color-mix(in srgb, var(--error) 20%, transparent);
+button.mini-round-btn.sidebar-uninstall-btn .trash-lid {
+  transform-origin: 12.5px 4.5px;
 }
 
 .uninstall-modal-card {
@@ -464,21 +463,23 @@ button.mini-round-btn.sidebar-uninstall-btn:enabled:active {
 }
 
 .sidebar-btn.sidebar-update-download {
-  flex: 0 0 34px;
-  width: 34px;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
   padding: 0;
+  border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--source-selected);
-  border-color: var(--source-selected-border);
-  color: var(--source-selected-ink);
 }
 
-.sidebar-btn.sidebar-update-download:hover {
-  background: var(--primary-subtle);
-  border-color: var(--accent-text);
-  color: var(--accent-text);
+.sidebar-btn.sidebar-update-download svg {
+  position: relative;
+  z-index: 1;
+  width: 15px;
+  height: 15px;
+  display: block;
+  overflow: visible;
 }
 
 .sidebar-btn.sidebar-update-download.hidden {
@@ -1531,6 +1532,150 @@ button:focus-visible {
 
 .foot-label { font-size:13px; color: var(--muted); }
 .foot-value { font-size: 16px; font-weight: 700; color: var(--ink); }
+
+.ctx-calib-trigger {
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.ctx-calib-trigger:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.foot-value-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+.foot-value-btn:hover .ctx-calib-hint,
+.foot-value-btn:focus-visible .ctx-calib-hint {
+  opacity: 1;
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+.ctx-calib-hint {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  opacity: 0.78;
+  transition: opacity 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.ctx-calib-modal-card {
+  width: min(600px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.ctx-calib-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  min-height: 0;
+}
+.ctx-calib-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--divider);
+}
+.ctx-calib-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ctx-calib-stat-k { font-size: 11px; color: var(--muted); }
+.ctx-calib-stat-v {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-calib-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ctx-calib-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ctx-calib-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ctx-calib-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ctx-calib-layer {
+  display: grid;
+  grid-template-columns: 126px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  font-size: 12px;
+}
+.ctx-calib-layer.is-active {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+}
+.ctx-calib-layer-name { font-weight: 600; color: var(--ink); }
+.ctx-calib-layer-detail { color: var(--muted); line-height: 1.35; }
+.ctx-calib-layer-val { font-weight: 700; color: var(--ink); white-space: nowrap; }
+.ctx-calib-layer-val.muted { font-weight: 500; color: var(--muted); }
+.ctx-calib-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ctx-preset-btn {
+  cursor: pointer;
+  border: 1px solid var(--border);
+}
+.ctx-preset-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+.ctx-calib-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ctx-calib-feedback {
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 16px;
+}
+.ctx-calib-feedback.is-error { color: var(--warning); }
 
 .kpi-strip {
   padding: 14px 18px;

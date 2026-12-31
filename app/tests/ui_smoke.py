@@ -838,6 +838,7 @@ def _capture_window(app, path):
 
 
 def main():
+    # WebView2 also imports the fixture builders on embedded Python (without Tk).
     import tkinter as tk
 
     screenshot = '--no-screenshot' not in sys.argv

@@ -421,6 +421,10 @@ def build_view(agent, now=None):
     running = bool(agent.get('running'))
     context_ratio = _number(agent.get('context_ratio'))
     context_window = _number(agent.get('context_window'))
+    context_window_source = (
+        str(agent.get('context_window_source') or '').strip()
+        or ('reported' if context_window else 'unknown')
+    )
     used = int(agent.get('last_input_tokens') or 0)
     finished = success + failed
     health = _health(agent, now, total, failed, pending)
@@ -488,6 +492,12 @@ def build_view(agent, now=None):
             'avg_cache_rate': avg_cache_rate,
             'context_ratio': context_ratio,
             'context_window': context_window,
+            'context_window_source': context_window_source,
+            'context_window_semantic': str(agent.get('context_window_semantic') or ('compaction' if context_window_source == 'compaction' else ('capacity' if context_window else 'unknown'))),
+            'observed_peak_input': _number(agent.get('observed_peak_input')),
+            'context_series': [row for row in (agent.get('context_series') or [])
+                               if isinstance(row, (list, tuple)) and len(row) == 2],
+            'compactions': int(agent.get('compactions') or 0),
         },
         'speed': {
             'tps': rate,

@@ -1100,6 +1100,7 @@ def _fake_wheelhouse(root: Path) -> Path:
     _write_fake_wheel(wheelhouse, 'Pillow', '13.0.0', 'PIL.py',
                       tag='cp314-cp314-win_amd64')
     _write_fake_wheel(wheelhouse, 'psutil', '7.2.2', 'psutil.py')
+    _write_fake_wheel(wheelhouse, 'numpy', '2.5.0', 'numpy/__init__.py', tag='cp314-cp314-win_amd64')
     _write_fake_wheel(wheelhouse, 'pywin32', '312', 'win32cred.py')
     _write_fake_wheel(wheelhouse, 'truststore', '0.10.5', 'truststore.py')
     return wheelhouse
@@ -2104,7 +2105,7 @@ def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(t
         checksums = tmp_path / f'{name}.SHA256SUMS.txt'
         setup.write_bytes(b'MZ-stub-installer')
         required = {
-            'install-manifest.json': json.dumps({'version': '1.2.0', 'embeddedPython': False}).encode('utf-8'),
+            'install-manifest.json': json.dumps({'version': '1.2.2', 'embeddedPython': False}).encode('utf-8'),
             'run_demo.py': b'print("ok")\n',
             'backend_server.py': b'pass\n',
             'app/agent_registry.py': b'pass\n',
@@ -2118,7 +2119,7 @@ def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(t
             'web/app.js': b'// ok',
             'web/discovery.js': b'// ok',
             'requirements.txt': b'fastapi\n',
-            'version.py': b'APP_VERSION = "1.2.0"\n',
+            'version.py': b'APP_VERSION = "1.2.2"\n',
         }
         required.update(extra_entries)
         with ZipFile(portable, 'w') as zf:
@@ -2139,7 +2140,7 @@ def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(t
         ),
     })
     res = build_installer.verify_release_artifacts(
-        setup, portable, checksums, expected_version='1.2.0', require_embedded_python=False)
+        setup, portable, checksums, expected_version='1.2.2', require_embedded_python=False)
     assert res['ok'] is True
 
     # Leaking USERPROFILE into any non-binary or app file must still fail.
@@ -2148,7 +2149,7 @@ def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(t
     })
     with pytest.raises(SystemExit) as exc_info:
         build_installer.verify_release_artifacts(
-            setup, portable, checksums, expected_version='1.2.0', require_embedded_python=False)
+            setup, portable, checksums, expected_version='1.2.2', require_embedded_python=False)
     assert 'app/leaked.py' in str(exc_info.value)
 
     # Leaking staging/repo path even into a .pyd binary must still fail.
@@ -2157,6 +2158,5 @@ def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(t
     })
     with pytest.raises(SystemExit) as exc_info:
         build_installer.verify_release_artifacts(
-            setup, portable, checksums, expected_version='1.2.0', require_embedded_python=False)
+            setup, portable, checksums, expected_version='1.2.2', require_embedded_python=False)
     assert 'bar.pyd' in str(exc_info.value)
-

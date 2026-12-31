@@ -163,8 +163,8 @@ FINISHED_SYSTEM_STATUSES = ('failed', 'timeout', 'cancelled', 'interrupted')
 PENDING_STATUSES = ('queued', 'preparing', 'running', 'validating')
 
 MODEL_DISPLAY_NAMES = {
-    'DeepSeek-Flash': 'DeepSeek Flash（旧批次）',
-    'deepseek-flash': 'DeepSeek Flash (1214)',
+    'DeepSeek-Flash': 'DeepSeek Flash',
+    'deepseek-flash': 'DeepSeek Flash',
     'ds1214': 'DeepSeek V4.1 Flash (1214)',
     'deepseek-v4.1-flash-1214': 'DeepSeek V4.1 Flash (1214)',
     'deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',

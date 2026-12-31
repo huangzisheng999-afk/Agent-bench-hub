@@ -47,6 +47,10 @@ app/data/*
 !app/data/dubias_retest_samples.json
 !app/data/shared_detector.bin
 !app/data/kbf-brief.json
+!app/data/deepseek_d2.json
 !app/data/model_profiles.json
 !app/data/media_atoms/
 !app/data/media_atoms/*
+/custom_providers.json
+/custom_providers.json.lock
+/Microsoft/

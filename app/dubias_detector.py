@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from array import array
 import hashlib
+import fingerprint_evidence as FE
 import json
 import math
 import operator
@@ -46,6 +47,7 @@ SEQUENCE_LIMITS = {
 MIN_UNIQUE_VALUES = 20
 MAX_OUT_OF_RANGE_COUNT = 3
 MAX_OUT_OF_RANGE_SHARE = 0.02
+_UNSET = object()
 
 
 def out_of_range_exceeded(out_count: int, raw_total: int) -> bool:
@@ -56,26 +58,7 @@ def out_of_range_exceeded(out_count: int, raw_total: int) -> bool:
         return True
     return raw_total > 0 and (out_count / raw_total) > MAX_OUT_OF_RANGE_SHARE
 
-# Family metadata for all 89 identities inside shared_detector.bin
-_FAMILY_RULES: tuple[tuple[str, str, str], ...] = (
-    ('deepseek', 'deepseek', 'DeepSeek'),
-    ('gpt-', 'openai', 'OpenAI'),
-    ('claude', 'anthropic', 'Anthropic'),
-    ('gemini', 'google', 'Google'),
-    ('qwen', 'qwen', 'Alibaba Qwen'),
-    ('glm', 'zhipu', 'Zhipu AI (Z.ai)'),
-    ('kimi', 'moonshot', 'Moonshot AI'),
-    ('mistral', 'mistral', 'Mistral AI'),
-    ('minimax', 'minimax', 'MiniMax'),
-    ('grok', 'xai', 'xAI'),
-    ('seed', 'bytedance', 'ByteDance Seed'),
-    ('hy', 'tencent', 'Tencent Hunyuan'),
-    ('step', 'stepfun', 'StepFun'),
-    ('mimo', 'xiaomi', 'Xiaomi MiMo'),
-    ('muse', 'meta', 'Meta Muse'),
-    ('ergo', 'amazon', 'Amazon'),
-    ('swe-', 'cognition', 'Cognition SWE'),
-)
+_FAMILY_RULES = FE.FAMILY_RULES
 
 _DISPLAY_OVERRIDES: dict[str, str] = {
     'deepseek-v4.1-flash-1214': 'DeepSeek V4.1 Flash (1214)',
@@ -345,7 +328,7 @@ def parse_numbers(text: str) -> list[int]:
     prev_end = 0
     for m in _DIGIT_RE.finditer(s):
         sep = s[prev_end : m.start()]
-        val = int(m.group(0))
+        val = int(m.group(0)) if len(m.group(0))<=9 else VALUE_MAX+1
         if current and any(unicodedata.category(ch).startswith('L') for ch in sep):
             runs.append(current)
             current = []
@@ -541,7 +524,7 @@ def _nearby_pair_share(numbers: list[int]) -> float:
     return close / max(1, pairs)
 
 
-def _sequence_shape(numbers_list: list[list[int]]) -> dict[str, Any]:
+def _sequence_shape(numbers_list: list[list[int]], *, shortlist=False) -> dict[str, Any]:
     autocorrs: list[float] = []
     small_shares: list[float] = []
     nearby_shares: list[float] = []
@@ -572,7 +555,7 @@ def _sequence_shape(numbers_list: list[list[int]]) -> dict[str, Any]:
             and (
                 ac_med <= SEQUENCE_LIMITS['autocorrelation']
                 or sm_med <= SEQUENCE_LIMITS['small_step_share']
-                or nb_med <= SEQUENCE_LIMITS['nearby_pair_share']
+                or nb_med <= (0.08 if shortlist else SEQUENCE_LIMITS['nearby_pair_share'])
             )
         ),
     }
@@ -586,6 +569,22 @@ class DubiasDetector:
         self._lock = threading.RLock()
         self._artifact: dict[str, Any] | None = None
         self._ref_norms: list[list[float]] = []
+        self._kernel: Any = None
+        self._kernel_art: dict[str, Any] | None = None
+        self._derived_art: dict[str, Any] | None = None
+        self._verifier_refs: dict[str, Any] = {}
+        self._audit_models: dict[str, Any] = {}
+        self._audit_pairs: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _derived_caches(self, art: dict[str, Any]):
+        """Return artifact-scoped read-only caches, cleared automatically if the bank changes."""
+        with self._lock:
+            if self._derived_art is not art:
+                self._derived_art = art
+                self._verifier_refs = {}
+                self._audit_models = {}
+                self._audit_pairs = {}
+            return self._verifier_refs, self._audit_models, self._audit_pairs
 
     def _ensure_loaded(self) -> dict[str, Any]:
         if self._artifact is not None:
@@ -598,20 +597,51 @@ class DubiasDetector:
                 self._artifact = art
             return self._artifact
 
+    def _ensure_kernel(self) -> Any:
+        """Lazily build the NumPy `shared-rerank-v2` kernel when bound to the active artifact."""
+        art = self._ensure_loaded()
+        cal = art.get('calibration')
+        if self._kernel_art is art and getattr(self, '_kernel_cal', None) is cal:
+            return self._kernel
+        with self._lock:
+            if self._kernel_art is art and getattr(self, '_kernel_cal', None) is cal:
+                return self._kernel
+            kernel = None
+            ids = art.get('model_ids') or []
+            if (
+                len(set(ids)) == len(ids)
+                and len(ids) >= 2
+                and art.get('rerank_version') == 2
+                and len(art.get('rerank') or []) == len(ids)
+            ):
+                try:
+                    from dubias_kernel._ranker import Ranker
+                    candidate = Ranker(art)
+                    if candidate.tau is not None:
+                        kernel = candidate
+                except (ImportError, ValueError, KeyError, TypeError):
+                    kernel = None
+            self._kernel = kernel
+            self._kernel_art = art
+            self._kernel_cal = cal
+            return kernel
+
     @property
     def model_ids(self) -> list[str]:
         return list(self._ensure_loaded()['model_ids'])
 
     def summary(self) -> dict[str, Any]:
         art = self._ensure_loaded()
+        kernel = self._ensure_kernel()
         return {
             'schema': art['schema'],
+            'method': 'shared-rerank-v2' if kernel is not None else 'shared-detector-v2',
             'builtAt': art.get('bank_built_at', ''),
             'modelsCount': len(art['model_ids']),
             'baseSha256': art.get('base_sha256', '')[:16],
             'hasDs1214': 'deepseek-v4.1-flash-1214' in art['model_ids'],
             'hasGpt63Astra': 'gpt-6.3-astra' in art['model_ids'],
-            'tau': round(float((art.get('calibration') or {}).get('tau') or 0.0), 3),
+            'tau': round(float(kernel.tau if kernel is not None else ((art.get('calibration') or {}).get('tau') or 0.0)), 3),
         }
 
     def _nearest_dist(self, x: list[float], ref_idx: int, refs_mat: list[list[float]]) -> float:
@@ -706,7 +736,9 @@ class DubiasDetector:
             or binding.get('model_ids') != art.get('model_ids')
         ):
             return None
-        tau = float(head['tau'])
+        tau = head.get('tau')
+        if type(tau) not in (int,float) or not math.isfinite(tau) or not .001 <= tau <= 1000:
+            return None
         logits = [tau * s for s in ranking]
         top = max(logits)
         weights = [math.exp(v - top) for v in logits]
@@ -718,9 +750,17 @@ class DubiasDetector:
         outputs: list[dict[str, Any]],
         *,
         allow_partial: bool = False,
+        kernel: Any = _UNSET,
     ) -> dict[str, Any]:
-        """Exact port of `analyzeSharedOutputs` (Ikaleio/dubias `shared/shared-detector.ts`)."""
+        """Exact port of `analyzeSharedOutputs` (Ikaleio/dubias `shared/shared-detector.ts`).
+
+        Uses the NumPy `shared-rerank-v2` kernel by default when the loaded bank
+        provides compatible v2 rerank references and a bound `transition_tau`.
+        Pass `kernel=None` explicitly to force the pure-Python base ranker.
+        """
         art = self._ensure_loaded()
+        if kernel is _UNSET:
+            kernel = self._ensure_kernel()
         model_ids: list[str] = art['model_ids']
 
         parsed = [parse_numbers(str(o.get('text') or '')) for o in outputs]
@@ -728,7 +768,7 @@ class DubiasDetector:
         for idx, o in enumerate(outputs):
             exp_cnt = int(o.get('expected_count') or 0)
             minimum = max(80, math.ceil(exp_cnt * 0.55))
-            raw_nums = [int(m) for m in _SIGNED_INT_RE.findall(str(o.get('text') or ''))]
+            raw_nums = [int(m) if len(m)<=9 else VALUE_MAX+1 for m in _SIGNED_INT_RE.findall(str(o.get('text') or ''))]
             oor_count = sum(1 for v in raw_nums if v < VALUE_MIN or v > VALUE_MAX)
             oor_bad = out_of_range_exceeded(oor_count, len(raw_nums))
             diagnostics.append({
@@ -741,26 +781,31 @@ class DubiasDetector:
                 'accepted': len(parsed[idx]) >= minimum and not oor_bad,
             })
 
-        used = sum(1 for d in diagnostics if d['accepted'])
         scored = [requested_numbers(parsed[i], int(outputs[i].get('expected_count') or 0)) for i in range(len(outputs))]
+        for d, o, values, subset in zip(diagnostics, outputs, parsed, scored, strict=True):
+            FE.annotate(d, o, values, subset)
+        used = sum(1 for d in diagnostics if d['accepted'])
         accepted = [scored[i] for i in range(len(outputs)) if diagnostics[i]['accepted']]
-        seq = _sequence_shape(accepted) if used else None
+        seq = _sequence_shape(accepted, shortlist=kernel is not None) if used else None
 
         # Single replies are *not* temperature calibrated. Preserve the batch
         # scorer and attach only labelled, content-free per-request diagnostics.
         for diag, ns in zip(diagnostics, scored):
             if not diag["accepted"]:
                 continue
-            diag['sequenceDigest'] = hashlib.sha256(
-                ','.join(map(str,parsed[diag['index']])).encode('ascii')).hexdigest()
-            diag['expected'] = int(outputs[diag['index']].get('expected_count') or 0)
-            shape = _sequence_shape([ns])
-            rank = self.rank_numbers([ns])
+            shape = _sequence_shape([ns], shortlist=kernel is not None)
+            # For single replies Ranker skips shortlist reranking. Keep the
+            # existing Python path for quick checks without the NumPy kernel.
+            rank = self.rank_numbers([ns]) if kernel is None else kernel.rank([ns]).tolist()
             order = sorted(range(len(rank)), key=rank.__getitem__, reverse=True)
             first, second = order[:2]
             a = art["ranker"]
             x = self._transform(self._blocks(ns), a["full_params"])
-            dist = [self._nearest_dist(x, i, rows) for i, rows in enumerate(a["references"])]
+            if kernel is None:
+                dist = [self._nearest_dist(x, i, rows) for i, rows in enumerate(a["references"])]
+            else:
+                import numpy as np
+                dist = kernel._nearest(np.asarray([x]))[0].tolist()
             diag.update(shapeOk=shape["model_like"], uniqueValues=shape.get("unique_values", 0),
                         winner=model_ids[first],
                         runnerUp=model_ids[second], margin=round(rank[first]-rank[second],5),
@@ -778,7 +823,7 @@ class DubiasDetector:
         if allow_partial and 0 < used < 3 and len(outputs) <= 3:
             if not (seq and seq['model_like']):
                 return {**common, 'decision': 'not_model', 'prediction': '', 'results': [], 'probability': None}
-            ranking = self.rank_numbers(accepted)
+            ranking = self.rank_numbers(accepted) if kernel is None else kernel.rank(accepted).tolist()
             order = sorted(range(len(model_ids)), key=lambda i: ranking[i], reverse=True)
             results = self._format_results(order, model_ids, ranking, None)
             return {
@@ -796,8 +841,16 @@ class DubiasDetector:
         if not (seq and seq['model_like']):
             return {**common, 'decision': 'not_model', 'prediction': '', 'results': [], 'probability': None}
 
-        ranking = self.rank_numbers(scored)
-        probs = self.calibrate(ranking)
+        if kernel is None:
+            ranking = self.rank_numbers(scored)
+            probs = self.calibrate(ranking)
+        else:
+            # Never apply the base-ranking temperature to adjusted scores.
+            adjusted = kernel.rank(scored)
+            calibrated = kernel.calibrate(adjusted)
+            ranking = adjusted.tolist()
+            probs = calibrated.tolist() if calibrated is not None else None
+            common['method'] = 'shared-rerank-v2'
         order = sorted(range(len(model_ids)), key=lambda i: ranking[i], reverse=True)
         results = self._format_results(order, model_ids, ranking, probs)
         return {
@@ -830,6 +883,6 @@ class DubiasDetector:
                 'score': round(float(ranking[i]), 6),
                 'probability': round(float(prob), 6) if prob is not None else None,
                 'probabilityPct': round(float(prob) * 100.0, 2) if prob is not None else None,
-                'similarityPct': round(float(prob) * 100.0, 1) if prob is not None else round(max(0.0, min(100.0, (ranking[i] + 1.0) * 16.0)), 1),
+                'similarityPct': round(float(prob) * 100.0, 1) if prob is not None else None,
             })
         return out

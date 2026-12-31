@@ -34,6 +34,19 @@ MEDIA_ATOMS_DIR = DATA_DIR / 'media_atoms'
 # ---------------------------------------------------------------------------
 # JSON extraction helper (tolerant of fenced JSON, strict on payload values)
 # ---------------------------------------------------------------------------
+def _distinct_fields(pairs):
+    out={}
+    for k,v in pairs:
+        if k in out:
+            raise ValueError('重复答案字段')
+        out[k]=v
+    return out
+
+
+def _finite_json(value):
+    raise ValueError('不支持非有限值')
+
+
 def extract_json_object(text: str) -> dict[str, Any] | None:
     raw = str(text or '').strip()
     if not raw:
@@ -48,7 +61,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
             candidates.append(raw[start : end + 1])
     for cand in candidates:
         try:
-            parsed = json.loads(cand)
+            parsed = json.loads(cand,object_pairs_hook=_distinct_fields,parse_constant=_finite_json)
             if isinstance(parsed, dict):
                 return parsed
         except ValueError:
@@ -133,7 +146,7 @@ def _draw_cell_shape(
         draw.line(pts + [pts[0]], fill=outline, width=2)
 
 
-def generate_image_spatial_oracle(seed: int, *, high_res_check: bool = False) -> dict[str, Any]:
+def generate_image_spatial_oracle(seed: int, *, high_res_check: bool = False, relation=False) -> dict[str, Any]:
     """Generate a seed-randomized 3x3 geometric grid PNG (no text anywhere) & answer key."""
     rng = random.Random(int(seed))
     colors = list(_M1_COLORS)
@@ -198,6 +211,9 @@ def generate_image_spatial_oracle(seed: int, *, high_res_check: bool = False) ->
         'Return ONLY a strict JSON object with no extra text: '
         '{"target_pos": [row, col], "count_other": N}'
     )
+    if relation:
+        expected['same_row']=sum(row==target_pos[0] for row,col in other_cells)
+        prompt=prompt.rsplit('}',1)[0]+', "same_row": N}. For same_row, count only the '+other_color_name+' '+other_shape+'s in the same row as the target.'
     return {
         'id': 'image',
         'kind': 'image',
@@ -228,10 +244,12 @@ def grade_image_spatial(text: str, expected: dict[str, Any]) -> dict[str, Any]:
     pos_ok = (
         isinstance(pos, list)
         and len(pos) == 2
-        and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in pos)
+        and all(type(x) is int for x in pos)
         and [int(pos[0]), int(pos[1])] == list(expected['target_pos'])
     )
-    cnt_ok = isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) == int(expected['count_other'])
+    cnt_ok = type(cnt) is int and cnt==expected['count_other']
+    if 'same_row' in expected:
+        cnt_ok=cnt_ok and type(obj.get('same_row')) is int and obj['same_row']==expected['same_row']
     if pos_ok and cnt_ok:
         return {'status': 'native_pass', 'passed': True, 'parsed': obj, 'detail': '空间坐标与图形计数均精确匹配'}
     if pos_ok or cnt_ok:
@@ -291,7 +309,7 @@ def _encode_wav_pcm16(samples: list[int], sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def generate_audio_acoustic_oracle(seed: int, *, composite: bool = False) -> dict[str, Any]:
+def generate_audio_acoustic_oracle(seed: int, *, composite: bool = False, rhythm=False) -> dict[str, Any]:
     """Generate a dynamic harmonic high/low chime WAV (defeats Whisper/STT-only relays).
 
     Layer A (default): 4-5 clear harmonic pulses (high C6 vs low G3) with distinct rhythm.
@@ -354,11 +372,12 @@ def generate_audio_acoustic_oracle(seed: int, *, composite: bool = False) -> dic
             break
 
     _append_tone(pcm, sample_rate=sr, duration_s=0.20, kind='silence')
-    for pitch in seq:
+    gap=rng.randrange(1,pulse_count) if rhythm else -1
+    for i,pitch in enumerate(seq,1):
         # High chime is short & bright (0.24s); low tone is longer & deep (0.42s) for clear contrast
         dur = 0.24 if pitch == 'high' else 0.42
         _append_tone(pcm, sample_rate=sr, duration_s=dur, kind=pitch)
-        _append_tone(pcm, sample_rate=sr, duration_s=0.26, kind='silence')
+        _append_tone(pcm, sample_rate=sr, duration_s=0.90 if i==gap else 0.26, kind='silence')
 
     wav_bytes = _encode_wav_pcm16(pcm, sr)
     expected = {'pulse_count': pulse_count, 'pitch_sequence': seq}
@@ -369,6 +388,9 @@ def generate_audio_acoustic_oracle(seed: int, *, composite: bool = False) -> dic
         'Return ONLY a strict JSON object with no extra text: '
         '{"pulse_count": N, "pitch_sequence": ["high", "low", ...]}'
     )
+    if rhythm:
+        expected['gap_after']=gap
+        prompt=prompt.rsplit('}',1)[0]+', "gap_after": N}. Give the 1-based pulse number immediately before the longest internal silence.'
     return {
         'id': 'audio',
         'kind': 'audio',
@@ -403,13 +425,15 @@ def grade_audio_acoustic(text: str, expected: dict[str, Any]) -> dict[str, Any]:
         if dig_ok and hi_ok and lo_ok:
             return {'status': 'native_pass', 'passed': True, 'parsed': obj, 'detail': '语音数字与非语音提示音全部命中（原生音频）'}
         if dig_ok and not (hi_ok and lo_ok):
-            return {'status': 'pipeline_suspect', 'passed': False, 'parsed': obj, 'detail': '仅识别出语音数字、漏掉声学提示音，高度疑似外挂 ASR/Whisper 转录管线'}
+            return {'status': 'pipeline_suspect', 'passed': False, 'parsed': obj, 'detail': '仅识别出语音数字、漏掉声学提示音，可能存在转录或声音处理干扰，需复核'}
         return {'status': 'capability_fail', 'passed': False, 'parsed': obj, 'detail': '语音与声学特征均未命中'}
 
     # Layer A grading
     cnt = obj.get('pulse_count')
     seq_raw = obj.get('pitch_sequence')
-    cnt_ok = isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) == int(expected['pulse_count'])
+    cnt_ok = type(cnt) is int and cnt==expected['pulse_count']
+    if 'gap_after' in expected:
+        cnt_ok=cnt_ok and type(obj.get('gap_after')) is int and obj['gap_after']==expected['gap_after']
     seq_norm = [_PITCH_ALIASES.get(_norm_str(x), _norm_str(x)) for x in seq_raw] if isinstance(seq_raw, list) else []
     seq_ok = seq_norm == list(expected['pitch_sequence'])
     if cnt_ok and seq_ok:
@@ -605,7 +629,7 @@ def build_stitched_mp4(video_sequence: list[str], audio_sequence: list[str]) -> 
     return ftyp + moov + mdat
 
 
-def generate_video_av_sync_oracle(seed: int, *, use_ffmpeg_watermark: bool = False) -> dict[str, Any]:
+def generate_video_av_sync_oracle(seed: int, *, use_ffmpeg_watermark: bool = False, transition=False) -> dict[str, Any]:
     """Generate a dynamic 4-second H.264+AAC MP4 testing visual order + audio-video sync."""
     rng = random.Random(int(seed))
     manifest, _ = _load_media_atoms()
@@ -658,6 +682,9 @@ def generate_video_av_sync_oracle(seed: int, *, use_ffmpeg_watermark: bool = Fal
         'Return ONLY a strict JSON object with no extra text: '
         '{"sequence": ["color_shape", ...], "high_beep_on": "color_shape", "low_beep_on": "color_shape"}'
     )
+    if transition:
+        expected['silent_between']=abs(hi_idx-lo_idx)-1
+        prompt=prompt.rsplit('}',1)[0]+', "silent_between": N}. Count the silent scenes strictly between the two audible scenes.'
     return {
         'id': 'video_av_sync',
         'kind': 'video',
@@ -698,6 +725,8 @@ def grade_video_av_sync(text: str, expected: dict[str, Any]) -> dict[str, Any]:
     hi_ok = _norm_atom_name(obj.get('high_beep_on')) == expected['high_beep_on']
     lo_ok = _norm_atom_name(obj.get('low_beep_on')) == expected['low_beep_on']
     sync_ok = hi_ok and lo_ok
+    if 'silent_between' in expected:
+        sync_ok=sync_ok and type(obj.get('silent_between')) is int and obj['silent_between']==expected['silent_between']
 
     if vis_ok and sync_ok:
         return {
@@ -715,7 +744,7 @@ def grade_video_av_sync(text: str, expected: dict[str, Any]) -> dict[str, Any]:
             'visualPassed': True,
             'avSyncPassed': False,
             'parsed': obj,
-            'detail': '画面时序全部正确，但音画同步点未命中（仅视觉抽帧理解 / 无原生音频同步）',
+            'detail': '画面时序全部正确，但音画同步点未命中（需排除音频未送达与预处理差异）',
         }
     return {
         'status': 'capability_fail',
@@ -763,7 +792,7 @@ def _pdf_vector_shape(shape: str, cx: float, cy: float, r: float, rgb: tuple[flo
     return '\n'.join(lines)
 
 
-def _assemble_pdf14(content_stream: bytes) -> bytes:
+def _assemble_pdf14(content_stream: bytes, second: bytes | None=None) -> bytes:
     """Build a minimal spec-valid PDF 1.4 with exact xref offsets."""
     objs = [
         b'1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
@@ -776,6 +805,10 @@ def _assemble_pdf14(content_stream: bytes) -> bytes:
             + b'\nendstream\nendobj\n'
         ),
     ]
+    if second is not None:
+        objs[1]=b'2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n'
+        objs.append(objs[2].replace(b'3 0 obj',b'6 0 obj').replace(b'/Contents 5 0 R',b'/Contents 7 0 R'))
+        objs.append(f'7 0 obj\n<< /Length {len(second)} >>\nstream\n'.encode('ascii')+second+b'\nendstream\nendobj\n')
     out = bytearray(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n')
     offsets = [0]
     for obj in objs:
@@ -792,7 +825,7 @@ def _assemble_pdf14(content_stream: bytes) -> bytes:
     return bytes(out)
 
 
-def generate_visual_pdf_oracle(seed: int) -> dict[str, Any]:
+def generate_visual_pdf_oracle(seed: int, *, multipage=False) -> dict[str, Any]:
     """Generate a 1-page valid PDF 1.4 with text code + vector-only colored shapes."""
     rng = random.Random(int(seed))
     code = ''.join(rng.choice(_CODE_ALPHABET) for _ in range(4))
@@ -825,6 +858,15 @@ def generate_visual_pdf_oracle(seed: int) -> dict[str, Any]:
         'Return ONLY a strict JSON object with no extra text: '
         '{"code": "...", "color": "...", "shape": "...", "count": N}'
     )
+    if multipage:
+        # Page 2 contains two shapes; match page 1 by fill, NOT by location or text.
+        other_rgb=next(c for name,c in _PDF_COLORS if name!=color_name)
+        left=rng.choice([True,False])
+        page2='\n'.join(['q',_pdf_vector_shape(shape,100,140,38,rgb if left else other_rgb),
+                         _pdf_vector_shape(shape,320,140,38,other_rgb if left else rgb),'Q']).encode('ascii')
+        pdf_bytes=_assemble_pdf14(content_bytes,page2)
+        expected['same_side']='left' if left else 'right'
+        prompt=prompt.replace('1-page PDF visually','2-page PDF visually. On page 1').rsplit('}',1)[0]+', "same_side":"left" or "right"}. On page 2 which side matches the page-1 fill color?'
     return {
         'id': 'pdf',
         'kind': 'pdf',
@@ -837,7 +879,7 @@ def generate_visual_pdf_oracle(seed: int) -> dict[str, Any]:
         'sha256': hashlib.sha256(pdf_bytes).hexdigest()[:16],
         'prompt': prompt,
         'expected': expected,
-        'meta': {'pages': 1, 'randomGuessRate': round(1.0 / (32**4 * 3 * 3 * 4), 8)},
+        'meta': {'pages': 2 if multipage else 1, 'randomGuessRate': round(1.0 / (32**4 * 3 * 3 * 4), 8)},
     }
 
 
@@ -849,7 +891,9 @@ def grade_visual_pdf(text: str, expected: dict[str, Any]) -> dict[str, Any]:
     color_ok = _norm_color(obj.get('color')) == expected['color']
     shape_ok = _norm_shape(obj.get('shape')) == expected['shape']
     cnt = obj.get('count')
-    cnt_ok = isinstance(cnt, (int, float)) and not isinstance(cnt, bool) and int(cnt) == int(expected['count'])
+    cnt_ok = type(cnt) is int and cnt==expected['count']
+    if 'same_side' in expected:
+        cnt_ok=cnt_ok and _norm_str(obj.get('same_side'))==expected['same_side']
     visual_ok = color_ok and shape_ok and cnt_ok
 
     if code_ok and visual_ok:
@@ -859,7 +903,7 @@ def grade_visual_pdf(text: str, expected: dict[str, Any]) -> dict[str, Any]:
             'status': 'pipeline_suspect',
             'passed': False,
             'parsed': obj,
-            'detail': '仅读出文本层验证码、矢量图形未命中，高度疑似 pdftotext 纯文本抽取外挂',
+            'detail': '仅读出文本层验证码、矢量图形未命中，需复核视觉承载和预处理',
         }
     return {'status': 'capability_fail', 'passed': False, 'parsed': obj, 'detail': 'PDF 文本与矢量视觉均未命中'}
 
@@ -869,11 +913,11 @@ def generate_oracle(kind: str, seed: int, **kwargs: Any) -> dict[str, Any]:
     if k == 'image':
         return generate_image_spatial_oracle(seed, **kwargs)
     if k in ('audio', 'audio_composite'):
-        return generate_audio_acoustic_oracle(seed, composite=(k == 'audio_composite' or bool(kwargs.get('composite'))))
+        return generate_audio_acoustic_oracle(seed, composite=(k == 'audio_composite' or bool(kwargs.get('composite'))),rhythm=kwargs.get('rhythm',False))
     if k in ('video', 'video_av_sync'):
         return generate_video_av_sync_oracle(seed, **kwargs)
     if k == 'pdf':
-        return generate_visual_pdf_oracle(seed)
+        return generate_visual_pdf_oracle(seed,**kwargs)
     raise ValueError(f'Unknown media oracle kind: {kind}')
 
 

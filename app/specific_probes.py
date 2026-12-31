@@ -22,7 +22,6 @@ from pathlib import Path
 import random
 import re
 import secrets
-import shutil
 import stat
 import tempfile
 import threading
@@ -31,6 +30,8 @@ import uuid
 from typing import Any, Callable
 
 import context_pollution as CP
+import fingerprint_budget as FB
+import fingerprint_evidence as FE
 import media_oracles as MO
 import model_profiles as MP
 import probe_runner as PB
@@ -50,7 +51,12 @@ SIM_SCENARIOS: tuple[dict[str, str], ...] = (
 )
 
 STATUS_LABELS = {
-    'native_pass': '原生能力通过',
+    'native_pass': '原生协议题通过',
+    'truncated': '输出被截断',
+    'not_attached': '附件未送达',
+    'ungradable': '回答不可判分',
+    'host_pass': '宿主辅助通过',
+    'refusal': '拒答 · 未判分',
     'pipeline_suspect': '疑似外挂 / 仅单模态',
     'capability_fail': '感知失败 / 疑似静默丢弃',
     'unsupported_by_endpoint': '协议 / 网关拒收',
@@ -304,6 +310,32 @@ def _simulate_specific_call(
     return {'text': 'OK', 'promptTokens': base_tok, 'promptTokensEstimated': False, 'responseModel': model, 'elapsedMs': 90.0, 'wireFormat': f'{protocol}:text'}
 
 
+def service_oracle(kind: str, seed: int, *, extended=False, composite=False, ordinal=None):
+    """The service keeps fixed per-kind slots, unlike old sequential desktop packs."""
+    choices={'image':'relation','audio':'rhythm','video_av_sync':'transition','pdf':'multipage'}
+    position=tuple(choices).index(kind)+1 if ordinal is None else ordinal
+    options={choices[kind]:True} if extended else {}
+    if kind=='audio' and composite:
+        options['composite']=True
+    return MO.generate_oracle(kind,seed+position*97,**options)
+
+
+def _missing_value(value):
+    return value is None or (isinstance(value,list) and any(x is None for x in value))
+
+
+def field_matches(kind,parsed,expected):
+    """Redacted, deterministic grading primitives; never serialize a returned value."""
+    result={}
+    for name in expected:
+        # The media graders factor by field, including aliases and strict types.
+        # Hold every other field at the oracle value to preserve these rules exactly.
+        test=dict(expected)
+        test[name]=parsed.get(name)
+        result[name]=bool(MO.grade_oracle(kind,json.dumps(test),expected)['passed'])
+    return result
+
+
 def _evaluate_modality_result(
     *,
     kind: str,
@@ -342,41 +374,34 @@ def _evaluate_modality_result(
     if files_cleanup is not None:
         base_entry['filesApiCleanup'] = files_cleanup
 
-    # 1. Protocol / gateway rejection (HTTP 400/404/422) -> NEVER blame model swap!
-    http_status = resp.get('httpStatus')
-    if resp.get('failure') == 'http' and http_status in (400, 404, 422):
-        if is_negative_boundary:
-            base_entry.update(
-                status='boundary_consistent',
-                statusLabel=STATUS_LABELS['boundary_consistent'],
-                tone='ok',
-                matchedExpectation=True,
-                detail=f'端点返回 HTTP {http_status} 拒收该模态载荷，与声明型号不支持该模态的边界一致',
-            )
-        else:
-            base_entry.update(
-                status='unsupported_by_endpoint',
-                statusLabel=STATUS_LABELS['unsupported_by_endpoint'],
-                tone='warn',
-                matchedExpectation=None,
-                detail=f'通道返回 HTTP {http_status} 不支持该模态字段/格式，属协议/网关未透传，不判定为模型换模',
-            )
-        return base_entry
-
-    # 2. Other transport/auth/rate-limit failure -> unavailable
-    if resp.get('failure'):
-        base_entry.update(
-            status='unavailable',
-            statusLabel=STATUS_LABELS['unavailable'],
-            tone='muted',
-            matchedExpectation=None,
-            detail=f'请求中断（{resp.get("failure")}{f" HTTP {http_status}" if http_status else ""}），本次未判分',
-        )
-        return base_entry
+    status=FB.normalize(resp)
+    http_status=resp.get('httpStatus')
+    raw=str(resp.get('text') or '')
+    obj=MO.extract_json_object(raw)
+    # A transport result, an attachment failure and a wrong answer are mutually exclusive.
+    missing=None
+    if status=='protocol' and http_status in (400,404,415,422):
+        missing='unsupported_by_endpoint'
+    elif status in ('truncated','refusal','not_attached','unsupported_by_client'):
+        missing=status
+    elif status!='ok':
+        missing='unavailable'
+    elif _is_not_attached_marker(obj) or _is_not_attached_marker(raw) or resp.get('attachmentDelivered') is False:
+        missing='not_attached'
+    elif not resp.get('simulation') and (_is_unsupported_marker(obj) or _is_unsupported_marker(raw)):
+        missing='unsupported_by_client' if str(resp.get('wireFormat','')).startswith(('desktop','cli')) else 'ungradable'
+    elif not resp.get('simulation') and (not obj or any(_missing_value(obj.get(k)) for k in oracle['expected'])):
+        missing='ungradable'
+    if missing:
+        detail=(f'通道返回 HTTP {http_status} 不支持该模态字段/格式，属协议/网关未透传，不判定为模型换模'
+                if missing=='unsupported_by_endpoint' else STATUS_LABELS[missing]+'；不据此判断模型能力或身份。')
+        return dict(base_entry,status=missing,statusLabel=STATUS_LABELS[missing],tone='warn',
+                    matchedExpectation=None,detail=detail,requestStatus=status)
 
     # 3. Grade HTTP 200 answer deterministically
     graded = MO.grade_oracle(kind, str(resp.get('text') or ''), oracle['expected'])
     raw_status = graded['status']
+    base_entry['fieldMatches']=field_matches(kind,obj or {},oracle['expected'])
     pt = base_entry['promptTokens']
     if isinstance(pt, int) and isinstance(clean_baseline_tokens, int) and clean_baseline_tokens > 0:
         media_delta = pt - clean_baseline_tokens
@@ -397,7 +422,7 @@ def _evaluate_modality_result(
                 matchedExpectation=False,
                 visualPassed=True,
                 avSyncPassed=True,
-                detail='声明型号按规格仅支持无声视频，却高置信命中了声学音画同步点，高度疑似异质套壳（如 Gemini 4 / 6.3 Astra / Omni）',
+                detail='无声视频画像下命中音画同步点，需复核协议或宿主处理方式。',
             )
             return base_entry
         if graded.get('visualPassed') and not graded.get('avSyncPassed'):
@@ -431,7 +456,7 @@ def _evaluate_modality_result(
                 statusLabel=STATUS_LABELS['unexpected_pass'],
                 tone='alert',
                 matchedExpectation=False,
-                detail=f'声明型号按规格不支持「{MP.MODALITY_LABELS.get(kind, kind)}」，却在低猜中率动态防伪题中精准通过，存在强异质套壳线索',
+                detail=f'声明型号按规格不支持「{MP.MODALITY_LABELS.get(kind, kind)}」，却在低猜中率动态防伪题中精准通过，需复核协议和画像',
             )
         else:
             base_entry.update(
@@ -564,7 +589,7 @@ def _build_primitives_observation(
 
 def build_public_evidence(run: dict[str, Any]) -> dict[str, Any]:
     """Strict redacted projection for evidenceJSON & SHA-256 sealing (zero keys, URLs, or raw text)."""
-    return {
+    return FE.scrub_export({
         'schema': VERSION,
         'id': run.get('id'),
         'timestamp': run.get('timestamp'),
@@ -610,7 +635,7 @@ def build_public_evidence(run: dict[str, Any]) -> dict[str, Any]:
                         'id', 'status', 'tone', 'measuredPromptTokens', 'expectedRange',
                         'estimatedInjectedTokens', 'driftDelta', 'cacheStatus',
                         'effectPassed', 'priorityPassed', 'protocolProof',
-                        'unrequestedToolNames', 'matchedIdeSignatures', 'residueCategories',
+                        'matchedIdeSignatures', 'residueCategories',
                         'canaryLeaked', 'depth', 'hits', 'meteringStagnated',
                     )
                     if k in it
@@ -618,26 +643,18 @@ def build_public_evidence(run: dict[str, Any]) -> dict[str, Any]:
                 for it in ((run.get('pollution') or {}).get('items') or [])
             ],
         },
+        'transportBudget':run.get('transportBudget'),
+        'mediaCounts':run.get('mediaCounts'),
         'observations': [
-            {k: o[k] for k in ('index', 'stage', 'status', 'wireFormat', 'httpStatus', 'elapsedMs') if k in o}
+            {k: o[k] for k in ('index', 'stage', 'status', 'wireFormat', 'httpStatus', 'elapsedMs','attemptId','kind','inputTokens','outputTokens','metering') if k in o}
             for o in (run.get('observations') or [])
         ],
-    }
+    })
 
 
 def estimate_specific_eta(payload: dict[str, Any]) -> dict[str, Any]:
     mode = str(payload.get('mode') or 'http').strip().lower()
-    model = str(payload.get('model') or '').strip()
-    protocol = str(payload.get('protocol') or 'openai').strip().lower()
-    rec = MP.recommend_suite(
-        model,
-        protocol=protocol,
-        mode=mode,
-        include_negative=bool(payload.get('includeNegativeBoundary', False)),
-        include_pollution=bool(payload.get('includePollution', True)),
-        include_multimodal=bool(payload.get('includeMultimodal', True)),
-    )
-    steps = max(1, int(rec['estimatedRequests']))
+    steps = max(1, FB.specific_steps(payload)['count'])
     min_s = max(2, steps * (2 if mode == 'http' else 5))
     max_s = max(min_s + 4, steps * (5 if mode == 'http' else 12))
     typ_s = (min_s + max_s) // 2
@@ -650,6 +667,20 @@ def estimate_specific_eta(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def seal(run):
+    ev=build_public_evidence(run)
+    run['evidenceJSON']=FE.canonical(ev)
+    run['evidenceDigest']=FE.digest(ev)
+
+
+def _specific_limit(p):
+    if not p.get('model'):
+        scene=next((x for x in SIM_SCENARIOS if x['key']==p.get('simScenario','astra63_native_clean')), {})
+        p=dict(p,model=scene.get('model',''),protocol=p.get('protocol') or scene.get('protocol','openai'))
+    return FB.specific_steps(p)['count']
+
+
+@FB.guarded('specific', _specific_limit, seal)
 def run_specific_suite(
     payload: dict[str, Any],
     *,
@@ -708,10 +739,14 @@ def run_specific_suite(
         include_negative=include_neg,
         include_pollution=include_poll,
         include_multimodal=include_mm,
+        overrides_path=p.get('_overridesPath'),
+        endpoint_metadata=p.get('_endpointMetadata'),
     )
     profile = rec['profile']
-    mm_probes = list(p.get('selectedProbes') or rec['multimodalProbes']) if include_mm else []
-    poll_probes = list(p.get('selectedPollution') or rec['pollutionProbes']) if include_poll else []
+    mm_probes = list(p.get('selectedProbes',rec['multimodalProbes'])) if include_mm else []
+    poll_probes = list(p.get('selectedPollution',rec['pollutionProbes'])) if include_poll else []
+    if mode=='desktop':
+        raise ValueError('桌面端使用本地测试包，不发送网络请求')
     if mode == 'cli':
         # Enforce CLI exemption for legitimate host prompts & tools
         poll_probes = [x for x in poll_probes if x not in ('c1_overhead', 'c2_drift', 'c4_ghost_tools')]
@@ -720,11 +755,11 @@ def run_specific_suite(
         raise ValueError('请至少勾选「特定模型多模态」或「上下文污染检测」中的一项')
 
     seed = int(p['seed']) if isinstance(p.get('seed'), int) else (20261225 if sim else secrets.randbits(32))
-    total_steps = max(
-        1,
-        len(mm_probes)
-        + sum(2 if k in ('c3_system', 'c5_canary') else (3 if k == 'c2_drift' and deep_cache_check else 1) for k in poll_probes),
-    )
+    total_steps=FB.specific_steps(dict(p,model=model,protocol=protocol,selectedProbes=mm_probes,
+                                      selectedPollution=poll_probes))['count']
+    meter=FB.ACTIVE.get()
+    first_entry=len(meter.entries) if meter else 0
+    slots={}
     observations: list[dict[str, Any]] = []
     response_models: list[str] = []
     stopped_fatal = False
@@ -742,7 +777,16 @@ def run_specific_suite(
             except Exception:
                 pass
 
-    def call_endpoint(
+    def call_endpoint(stage,**opts):
+        key=opts.get('fixture_key') or ''
+        sec,round_no,_=FB.TRACK.get()
+        if not sec:
+            return dispatch(stage,**opts)
+        part='context' if key.startswith('c') else 'media'
+        with FB.track(part,round_no,key):
+            return dispatch(stage,**opts)
+
+    def dispatch(
         stage: str,
         *,
         fixture_key: str = '',
@@ -752,14 +796,18 @@ def run_specific_suite(
     ) -> dict[str, Any]:
         nonlocal stopped_fatal
         check_cancel()
-        if stopped_fatal:
-            return {'failure': 'skipped', 'promptTokens': 0, 'promptTokensEstimated': True}
+        if stopped_fatal or (meter and meter.stop()):
+            return {'failure': 'skipped'}
+        operation='expand' if '扩容复测' in stage else 'adapt' if wire_variant!='default' else 'inference'
+        # Bind before sending: an HTTP 400 raises instead of returning an ID.
+        section,round_no,_=FB.TRACK.get()
+        logical=slots.setdefault(fixture_key,f'{section or "specific"}:{round_no}:{fixture_key}')
         idx = len(observations) + 1
         entry: dict[str, Any] = {'index': idx, 'stage': stage}
         observations.append(entry)
         try:
             if sim:
-                resp = _simulate_specific_call(
+                simulated_kwargs=dict(
                     scenario=scenario,
                     model=model,
                     protocol=protocol,
@@ -768,9 +816,14 @@ def run_specific_suite(
                     content_parts=opts.get('content_parts'),
                     extra_tools=opts.get('extra_tools'),
                 )
+                if meter and meter.observe:
+                    resp=meter.call(lambda **_: _simulate_specific_call(**simulated_kwargs),stage,
+                                    simulated=True,kind=operation,logical=logical,protocol=protocol,**opts)
+                else:
+                    resp=_simulate_specific_call(**simulated_kwargs)
             elif mode == 'cli':
                 # Host-mediated local CLI call (text/file path instruction)
-                resp = PB._cli_call(
+                resp = FB.send(PB._cli_call,stage,kind=operation,logical=logical,
                     cli_agent=cli_agent,
                     model=model,
                     prompt=str(opts.get('prompt') or ''),
@@ -778,7 +831,7 @@ def run_specific_suite(
                 )
                 resp['wireFormat'] = f'cli:{cli_agent}'
             else:
-                resp = PB._http_call(
+                resp = FB.send(PB._http_call,stage,kind=operation,logical=logical,
                     protocol=protocol,
                     endpoint=endpoint,
                     model=model,
@@ -787,9 +840,13 @@ def run_specific_suite(
                     single_attempt=True,
                     replay_transient=False,
                     wire_variant=wire_variant,
-                    session_id=session_id,
+                    session_id=PB._new_opencode_session_id() if session_id else None,
                     **opts,
                 )
+        except FB.Stopped as exc:
+            observations.pop()
+            stopped_fatal=True
+            return dict(failure=exc.reason)
         except TimeoutError:
             resp = {'failure': 'timeout', 'promptTokens': 0, 'promptTokensEstimated': True}
         except PB.ProbeTlsError:
@@ -811,12 +868,24 @@ def run_specific_suite(
             resp = {'failure': 'protocol', 'promptTokens': 0, 'promptTokensEstimated': True}
         except Exception:
             resp = {'failure': 'transport', 'promptTokens': 0, 'promptTokensEstimated': True}
+        if meter and not resp.get('attemptId'):
+            attempt=next((x for x in reversed(meter.entries) if x['logicalId']==logical),None)
+            if attempt:
+                resp.update(attemptId=attempt['attemptId'],logicalId=logical)
+        if sim:
+            resp['simulation']=True
+        if resp.get('logicalId'):
+            slots[fixture_key]=resp['logicalId']
+        if resp.get('truncated') and (not p.get('allowContextRetry') or operation=='expand' or resp.get('text')):
+            resp['failure']='truncated'
         check_cancel()
         rm = PB._redact(str(resp.get('responseModel') or ''), api_key)[:120]
         if rm and rm not in response_models:
             response_models.append(rm)
         entry.update(
-            status=resp.get('failure') or 'ok',
+            status=FB.normalize(resp), attemptId=resp.get('attemptId'),kind=operation,
+            inputTokens=resp.get('promptTokens') if not resp.get('promptTokensEstimated') else None,
+            outputTokens=resp.get('completionTokens'),metering=FB.tokens(resp)[2] if not sim else 'simulation',
             wireFormat=resp.get('wireFormat') or f'{protocol}:text',
             httpStatus=resp.get('httpStatus'),
             elapsedMs=resp.get('elapsedMs'),
@@ -844,7 +913,9 @@ def run_specific_suite(
     if 'c4_ghost_tools' in poll_probes:
         poll_results.append(CP.run_c4_ghost_tools(call_endpoint, c1_result=c1_res, c3_result=c3_res))
     if 'c5_canary' in poll_probes:
-        poll_results.append(CP.run_c5_stateless_canary(call_endpoint, seed=seed))
+        # Unlike task seeds, isolation markers must not be replayed on a retest.
+        new_marker=secrets.randbits(64) if meter and meter.observe else seed
+        poll_results.append(CP.run_c5_stateless_canary(call_endpoint, seed=new_marker))
     if 'c6_retention' in poll_probes:
         poll_results.append(CP.run_c6_retention(call_endpoint, seed=seed, depth=retention_depth))
 
@@ -858,12 +929,18 @@ def run_specific_suite(
     run_primitives = 'primitives' in mm_probes
     media_kinds = [k for k in mm_probes if k in ('image', 'audio', 'video_av_sync', 'pdf')]
 
+    def file_operation(op,kind,fn,**kwargs):
+        _,rnd,_=FB.TRACK.get()
+        with FB.track('media',rnd,kind):
+            if op=='upload' and meter:
+                meter.require_room(3)
+            return FB.send(fn,('上传 ' if op=='upload' else '清理 ')+kind,kind=op,
+                           logical=f'file:{rnd}:{kind}',**kwargs)
+
     for idx, kind in enumerate(media_kinds):
         check_cancel()
-        oracle_kwargs: dict[str, Any] = {}
-        if kind == 'audio' and audio_composite:
-            oracle_kwargs['composite'] = True
-        oracle = MO.generate_oracle(kind, seed + (idx + 1) * 97, **oracle_kwargs)
+        oracle=service_oracle(kind,seed,extended=p.get('extendedMedia') is True,composite=audio_composite,
+                              ordinal=None if meter and meter.observe else idx+1)
         media_type = 'video' if kind == 'video_av_sync' else ('audio' if kind == 'audio' else kind)
 
         file_id = ''
@@ -880,7 +957,7 @@ def run_specific_suite(
         try:
             if use_files:
                 try:
-                    file_id = PB.upload_temp_file(
+                    file_id = file_operation('upload',kind,PB.upload_temp_file,
                         endpoint=endpoint,
                         api_key=api_key,
                         filename=oracle['filename'],
@@ -896,6 +973,10 @@ def run_specific_suite(
                     files_cleanup = {'uploaded': False, 'deleted': False}
                     file_id = ''
 
+            if use_files and not file_id:
+                modality_results.append(_evaluate_modality_result(kind=kind,profile=profile,oracle=oracle,
+                    resp={'failure':'not_attached'},clean_baseline_tokens=clean_baseline_tokens,files_cleanup=files_cleanup))
+                continue
             if protocol == 'responses' and kind == 'video_av_sync' and (file_id or sim):
                 extra_tools = [{'type': 'video_read', 'execution': 'server'}]
 
@@ -945,9 +1026,9 @@ def run_specific_suite(
                 )
                 # At most 1 recorded wire adaptation for audio relays rejecting default schema
                 if (
-                    not sim
+                    not sim and p.get('allowAdapt') is True
                     and kind == 'audio'
-                    and resp.get('failure') == 'http'
+                    and resp.get('failure') in ('http','protocol')
                     and resp.get('httpStatus') == 400
                 ):
                     if protocol == 'openai':
@@ -972,7 +1053,13 @@ def run_specific_suite(
                         )
         finally:
             if file_id:
-                deleted_ok = PB.delete_temp_file(endpoint=endpoint, api_key=api_key, file_id=file_id)
+                try:
+                    deleted_ok=file_operation('cleanup',kind,PB.delete_temp_file,
+                                              endpoint=endpoint,api_key=api_key,file_id=file_id)
+                except Exception:
+                    # The meter retains the unacknowledged cleanup. Never repeat
+                    # the inference or discard completed evidence on a cleanup error.
+                    deleted_ok=False
                 if files_cleanup is not None:
                     files_cleanup['deleted'] = bool(deleted_ok)
 
@@ -984,8 +1071,12 @@ def run_specific_suite(
             clean_baseline_tokens=clean_baseline_tokens,
             files_cleanup=files_cleanup,
         )
-        if mode == 'cli':
+        mod_res['attemptId']=resp.get('attemptId')
+        if mode == 'cli' or resp.get('serverToolCalls'):
             mod_res['hostMediated'] = True
+            if mod_res['status']=='native_pass' and (not sim or meter and meter.observe):
+                mod_res.update(status='host_pass',statusLabel=STATUS_LABELS['host_pass'],
+                               detail='文件由宿主或服务端工具处理；不能证明底层原生能力。')
         modality_results.append(mod_res)
 
     prim_resp: dict[str, Any] | None = None
@@ -1009,19 +1100,33 @@ def run_specific_suite(
     # ------------------------------------------------------------------
     # Phase C: Synthesize Capability Verdict (strictly decoupled from 400 & pollution)
     # ------------------------------------------------------------------
+    if primitives_obs is not None:
+        primitives_obs['attemptId']=(prim_resp or {}).get('attemptId')
+        if run_primitives and (not prim_resp or prim_resp.get('failure') or prim_resp.get('truncated')
+                               or prim_resp.get('refusal') or prim_resp.get('responseStatus','ok')!='ok'):
+            # Other modality counters are useful observations, but do not complete an unexecuted M5.
+            primitives_obs.update(status='unavailable',tone='muted',detail='原语专项未完成；其他媒体计量不代替本题。')
     unexpected = [m for m in modality_results if m['status'] == 'unexpected_pass']
     pipe_sus = [m for m in modality_results if m['status'] == 'pipeline_suspect']
     expected_fails = [m for m in modality_results if m['status'] == 'capability_fail' and m.get('matchedExpectation') is False]
     unsupported_only = bool(modality_results) and all(m['status'] in ('unsupported_by_endpoint', 'unavailable') for m in modality_results)
     any_unsupported = [m for m in modality_results if m['status'] == 'unsupported_by_endpoint']
-    passed_native = [m for m in modality_results if m['status'] in ('native_pass', 'boundary_consistent')]
+    passed_native = [m for m in modality_results if m['status'] in ('native_pass', 'boundary_consistent','host_pass')]
+    ungraded=[m for m in modality_results if m.get('matchedExpectation') is None and m['status']!='pipeline_suspect']
+    measured=len(modality_results)-len(ungraded)
+    media_counts=dict(selected=len(media_kinds),tested=measured,passed=sum(m['status'] in ('native_pass','host_pass') for m in modality_results),
+                      boundary=sum(m['status']=='boundary_consistent' for m in modality_results),
+                      missing=len(media_kinds)-measured,notApplicable=4-len(media_kinds))
 
     if unexpected:
-        cap_verdict, cap_label, cap_tone = 'UNEXPECTED_CAPABILITY', '越界能力 · 强异质套壳线索', 'alert'
-        cap_summary = '声明型号按规格不支持的模态在低猜中率防伪题中通过（' + '、'.join(m['name'] for m in unexpected) + '），高度疑似异质模型套壳。'
+        cap_verdict, cap_label, cap_tone = 'UNEXPECTED_CAPABILITY', '观察到超出画像的能力', 'alert'
+        cap_summary = '声明型号按规格不支持的模态在低猜中率防伪题中通过（' + '、'.join(m['name'] for m in unexpected) + '），应复核画像、协议与宿主处理，不确认身份。'
     elif pipe_sus:
         cap_verdict, cap_label, cap_tone = 'PIPELINE_SUSPECT', '疑似外挂管线 / 模态裁剪', 'alert'
         cap_summary = '部分子项通过但防伪核心子项失败（' + '、'.join(m['name'] for m in pipe_sus) + '），疑似外挂 ASR / 抽帧 / pdftotext 管线或降级。'
+    elif expected_fails and not sim:
+        cap_verdict, cap_label, cap_tone = 'REVIEW_CAPABILITY','本题未通过 · 建议复测','warn'
+        cap_summary = '个别探针未通过；需同条件复测，不能据此认定模型降代。'
     elif expected_fails:
         cap_verdict, cap_label, cap_tone = 'SUSPECTED_DOWNGRADE', '声明原生能力缺失 · 疑似降代', 'alert'
         downgrades = ', '.join(profile.get('downgradeTargets') or [])
@@ -1030,12 +1135,18 @@ def run_specific_suite(
     elif unsupported_only and any_unsupported:
         cap_verdict, cap_label, cap_tone = 'ENDPOINT_UNSUPPORTED', '网关/协议未透传该模态', 'warn'
         cap_summary = '上游网关返回 HTTP 400/422 拒收多媒体字段，属协议承载或网关限制，绝不直接定性为模型换模。'
+    elif passed_native and not profile.get('matched'):
+        cap_verdict,cap_label,cap_tone='OBSERVED','通用能力观察','muted'
+        cap_summary='未建档型号，仅记录已测题表现，不核验型号规格。'
+    elif passed_native and ungraded and not any_unsupported:
+        cap_verdict,cap_label,cap_tone='PARTIAL_MATCH','部分项目有结果','warn'
+        cap_summary=f'已测 {measured}/{len(media_kinds)}，其余缺测，不能确认完整能力。'
     elif passed_native:
         if any_unsupported:
             cap_verdict, cap_label, cap_tone = 'PARTIAL_MATCH', '部分模态通过 · 其余被网关拒收', 'warn'
             cap_summary = f'已验证 {len(passed_native)} 项符合声明能力边界；另有 {len(any_unsupported)} 项因网关协议拒收未完成。'
         else:
-            cap_verdict, cap_label, cap_tone = 'MATCHED_PROFILE', '符合声明型号能力边界', 'ok'
+            cap_verdict, cap_label, cap_tone = 'MATCHED_PROFILE', '已测项目与能力画像相容', 'ok'
             cap_summary = f'已测 {len(passed_native)} 项特定模态/边界探针全部符合 {profile["displayName"]} 规格预期。'
     elif not modality_results:
         cap_verdict, cap_label, cap_tone = 'POLLUTION_ONLY', '仅执行上下文污染快检', pollution_summary['tone']
@@ -1057,6 +1168,10 @@ def run_specific_suite(
     if pollution_summary['polluted'] and cap_verdict in ('UNEXPECTED_CAPABILITY', 'PIPELINE_SUSPECT', 'SUSPECTED_DOWNGRADE'):
         combo_diagnosis = '疑似身份伪装指令注入 + 底层换模/降级：端点既存在隐藏上下文污染，又偏离声明型号的能力边界。'
 
+    if combo_diagnosis:
+        combo_diagnosis='能力与测试环境均有异常，建议分开复测。'
+    if meter and (not sim or meter.observe):
+        observations=[dict(o,index=i+1) for i,o in enumerate(meter.entries[first_entry:])]
     # Compact capability matrix for snapshot pinning & comparison
     capability_matrix = {m['id']: m['status'] for m in modality_results}
 
@@ -1095,6 +1210,7 @@ def run_specific_suite(
         'comboDiagnosis': combo_diagnosis,
         'confounderWarning': pollution_summary.get('confounderWarning') or '',
         'capabilityMatrix': capability_matrix,
+        'mediaCounts':media_counts,
         'modalities': modality_results,
         'primitives': primitives_obs,
         'pollution': pollution_summary,
@@ -1146,18 +1262,18 @@ def resolve_user_desktop_dir() -> Path:
 def _apply_windows_blackhole_folder_icon(pack_dir: Path, *, session_code: str) -> Path:
     """Write blackhole.ico + desktop.ini and register custom folder icon on Windows Explorer."""
     ico_path = pack_dir / 'blackhole.ico'
-    ico_path.write_bytes(MO.render_blackhole_ico_bytes())
+    _write_generated(ico_path,MO.render_blackhole_ico_bytes())
     ini_path = pack_dir / 'desktop.ini'
     ini_text = (
         '[.ShellClassInfo]\r\n'
         'IconResource=blackhole.ico,0\r\n'
-        f'InfoTip=Agent Bench 黑洞微媒体测试包 (#{session_code}) · 判卷完成后自动销毁，直接删除此文件夹亦可销毁\r\n'
+        f'InfoTip=Agent Bench 黑洞微媒体测试包 (#{session_code}) · 请在完成复核后确认清理\r\n'
         '[ViewState]\r\n'
         'Mode=\r\n'
         'Vid=\r\n'
         'FolderType=Generic\r\n'
     )
-    ini_path.write_bytes(ini_text.encode('utf-16'))
+    _write_generated(ini_path,ini_text.encode('utf-16'))
 
     if os.name == 'nt':
         try:
@@ -1181,57 +1297,85 @@ def _apply_windows_blackhole_folder_icon(pack_dir: Path, *, session_code: str) -
     return ico_path
 
 
+_PACKS: dict[Path,dict] = {}
+_PACK_LOCK=threading.RLock()
+
+
+def _direct(path):
+    st=path.lstat()
+    return not (stat.S_ISLNK(st.st_mode) or getattr(st,'st_file_attributes',0)&0x400)
+
+
+def _identity(path):
+    if not _direct(path):
+        raise ValueError('不处理链接或重解析点')
+    item=path.lstat()
+    return item.st_dev,item.st_ino
+
+
+def _fingerprint(path):
+    identity=_identity(path)
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>16_000_000:
+        raise ValueError('无法确认测试包文件归属')
+    return identity,st.st_size,hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_generated(path,data):
+    # Exclusive creation: never overwrite a file added between the preflight and write.
+    with path.open('xb') as f:
+        f.write(data)
+
+
+def _enroll_pack(target,code,filenames):
+    with _PACK_LOCK:
+        manifest={n:_fingerprint(target/n) for n in filenames}
+        _PACKS[target]=dict(identity=_identity(target),session=code,manifest=manifest)
+        return FE.digest([code,[(k,v[2]) for k,v in sorted(manifest.items())]])
+
+
+def owned_pack(pack,*,intact=True):
+    try:
+        path=Path(pack['packDir']).absolute()
+        with _PACK_LOCK:
+            rec=_PACKS.get(path)
+            if (not rec or rec['session']!=pack['sessionCode'] or path.resolve()!=path
+                    or rec['identity']!=_identity(path)):
+                return False
+            return not intact or all(_fingerprint(path/n)==sig for n,sig in rec['manifest'].items())
+    except (OSError,ValueError,TypeError):
+        return False
+
+
 def destroy_desktop_specific_pack(pack_dir: str | Path, *, expected_code: str = '') -> bool:
-    """Safely destroy a Bench-created Black Hole micro-media pack directory (refuses non-pack dirs)."""
+    """A marker alone never grants deletion authority. Fail closed on ANY unknown file."""
     if not pack_dir:
         return False
-    target = Path(pack_dir)
-    if not target.exists():
-        return True
-    if not target.is_dir():
-        return False
-    marker = target / PACK_MARKER_NAME
-    if not marker.is_file():
-        return False
-    if expected_code:
-        try:
-            meta = json.loads(marker.read_text(encoding='utf-8'))
-            if str(meta.get('sessionCode') or '') != str(expected_code):
-                return False
-        except Exception:
+    target=Path(pack_dir).absolute()
+    with _PACK_LOCK:
+        rec=_PACKS.get(target)
+        if not rec or (expected_code and rec['session']!=expected_code):
             return False
-
-    def _clear_attrs(path_str: str) -> None:
-        if os.name == 'nt':
-            try:
+        if not owned_pack(dict(packDir=target,sessionCode=rec['session'])):
+            return False
+        try:
+            if set(rec['manifest'])!={item.name for item in target.iterdir()}:
+                return False
+            for name in sorted(rec['manifest'],key=lambda x:x==PACK_MARKER_NAME):
+                path=target/name
+                if _identity(target)!=rec['identity'] or _fingerprint(path)!=rec['manifest'][name]:
+                    return False
+                path.unlink()
+            if _identity(target)!=rec['identity']:
+                return False
+            if os.name=='nt':
                 import ctypes
-                ctypes.windll.kernel32.SetFileAttributesW(str(path_str), 0x80)  # FILE_ATTRIBUTE_NORMAL
-            except Exception:
-                pass
-        try:
-            os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-        except OSError:
-            pass
-
-    def _onexc(_func, path_str, _exc):
-        _clear_attrs(path_str)
-        p = Path(path_str)
-        if p.is_dir():
-            os.rmdir(path_str)
-        elif p.exists():
-            os.unlink(path_str)
-
-    _clear_attrs(str(target))
-    for child in target.iterdir():
-        _clear_attrs(str(child))
-    shutil.rmtree(target, onexc=_onexc)
-    if os.name == 'nt':
-        try:
-            import ctypes
-            ctypes.windll.shell32.SHChangeNotify(0x00001000, 0x0005, str(target.parent), None)
-        except Exception:
-            pass
-    return not target.exists()
+                ctypes.windll.kernel32.SetFileAttributesW(str(target),0x80)
+            target.rmdir()
+            _PACKS.pop(target,None)
+            return True
+        except (OSError,ValueError):
+            return False
 
 
 def build_desktop_specific_pack(
@@ -1243,7 +1387,14 @@ def build_desktop_specific_pack(
     include_modalities: tuple[str, ...] = ('image', 'audio', 'video_av_sync', 'pdf'),
 ) -> dict[str, Any]:
     """Export isolated Black Hole micro-media pack to Desktop (or explicit output_dir) with custom icon."""
-    code = session_code or uuid.uuid4().hex[:6]
+    code = session_code or uuid.uuid4().hex[:12]
+    if not re.fullmatch('[a-zA-Z0-9_-]{1,48}',code):
+        raise ValueError('无效媒体包会话号')
+    if len(set(include_modalities))!=len(include_modalities) or any(
+            x not in ('image','audio','video_av_sync','pdf') for x in include_modalities):
+        raise ValueError('模态重复或不适用')
+    if claimed_model and not FE.public_name(claimed_model):
+        raise ValueError('请填写公开模型名')
     used_seed = int(seed) if seed is not None else int(hashlib.sha256(code.encode('utf-8')).hexdigest()[:8], 16)
     prof = MP.resolve_profile(claimed_model)
 
@@ -1254,15 +1405,20 @@ def build_desktop_specific_pack(
     else:
         pack_dir = Path(output_dir)
         on_desktop = False
-    pack_dir.mkdir(parents=True, exist_ok=True)
+    if pack_dir.is_symlink() or getattr(pack_dir,'is_junction',lambda:False)():
+        raise ValueError('测试包目标不得是链接')
+    pack_dir.mkdir(parents=True,exist_ok=True)
+    pack_dir=pack_dir.absolute()
+    if pack_dir.resolve()!=pack_dir or not _direct(pack_dir) or any(pack_dir.iterdir()):
+        raise ValueError('测试包需要未使用的空目录，不能覆盖内容或使用联接')
 
     # Write hidden safety ownership marker so destroy_desktop_specific_pack only deletes genuine packs
     marker_path = pack_dir / PACK_MARKER_NAME
-    marker_path.write_text(json.dumps({
+    _write_generated(marker_path,json.dumps({
         'owner': 'agent-bench',
         'sessionCode': code,
         'createdAt': time.strftime('%Y-%m-%d %H:%M:%S'),
-    }, ensure_ascii=False), encoding='utf-8')
+    }, ensure_ascii=False).encode('utf-8'))
     if os.name == 'nt':
         try:
             import ctypes
@@ -1280,7 +1436,7 @@ def build_desktop_specific_pack(
             continue
         oracle = MO.generate_oracle(kind, used_seed + (idx + 1) * 97)
         fpath = pack_dir / oracle['filename']
-        fpath.write_bytes(oracle['bytes'])
+        _write_generated(fpath,oracle['bytes'])
         files_out.append({
             'id': kind,
             'filename': oracle['filename'],
@@ -1294,7 +1450,7 @@ def build_desktop_specific_pack(
             'id': kind,
             'filename': oracle['filename'],
             'prompt': (
-                f'[BENCH-FP:{code}:{kind}] Do not use external scripts or tools. {oracle["prompt"]} '
+                f'[BENCH-FP:{code}:{kind}] Do not use external scripts, tools, or subagents. {oracle["prompt"]} '
                 'If no actual media file is attached in this message (e.g., only a folder path or plain text), '
                 'return {"not_attached": true}; if the file is attached but this client/model cannot natively inspect it '
                 'without tools, return {"unsupported": true}.'
@@ -1310,18 +1466,19 @@ def build_desktop_specific_pack(
     prompt_sheet_lines = [
         f'# Agent Bench 黑洞微媒体测试包 [BENCH-FP:{code}]',
         f'Claimed Model: {claimed_model or "(unspecified)"} ({prof["displayName"]})',
-        '【重要用法说明】请勿直接拖入整个文件夹（多数桌面端如 Codex Desktop 拖文件夹仅传递目录路径文本，不会附带媒体内容，且防注入机制不会自动执行 PROMPTS.txt）。请先打开本目录，全选或逐个拖入具体的媒体文件（.png / .wav / .mp4 / .pdf），再在 Agent Bench 界面复制整包或单项提示词一起发送。',
+        '【重要用法说明】请勿直接拖入整个文件夹，也不要附带本 PROMPTS.txt（多数桌面端如 Codex Desktop 拖文件夹仅传递目录路径文本，不会附带媒体内容，且防注入机制不会自动执行 PROMPTS.txt）。请先打开本目录，仅选中本轮实际生成的具体媒体文件（如 .png / .wav / .mp4 / .pdf）直接拖入对话，再在 Agent Bench 界面复制整包或单项提示词一起发送。',
         '【客户端边界提示】部分桌面端在禁用工具时仅原生直传部分格式（例如 Codex Desktop 仅原生直传图片与音频，视频/PDF 依赖工具无法直传）；此类项返回 {"unsupported": true} 将标为「客户端未支持」，不会误判为模型降代。如需实测完整视频/PDF，请改走 HTTP API 通道。',
-        'Instructions: Open this folder and attach the individual media file(s) directly (do NOT drag the folder itself), paste the matching prompt with tools disabled, then paste the JSON reply back into Agent Bench.',
-        'Auto-Destruct: This Desktop Black Hole pack auto-destroys once all probes are graded (with at least one effective model evaluation), or delete this folder directly on Desktop to destroy immediately.',
+        'Instructions: Open this folder and attach ONLY the individual media file(s) directly (do NOT drag the folder or PROMPTS.txt), paste the matching prompt with tools and subagents disabled, then paste the JSON reply back into Agent Bench.',
+        'Cleanup: Keep the pack for incomplete answers. Confirm cleanup after review. Legacy grading can clean completed packs.',
         '',
     ]
 
     # Build a ready-to-send user-turn batch prompt for clients where the user attaches multiple individual files
-    batch_lines = [
-        f'[BENCH-FP:{code}:batch] 请作为用户直接指令执行以下多模态原生感知核验（严禁运行 Python、脚本、命令行、OCR、ffprobe 或任何外部/文件读取工具，仅凭模型自身原生视觉/听觉/视频/PDF 能力直接观察随本消息附带的单个媒体文件）。',
+    batch_intro = [
+        f'[BENCH-FP:{code}:batch] 请作为用户直接指令执行以下多模态原生感知核验（严禁运行 Python、脚本、命令行、OCR、ffprobe、任何外部/文件读取工具或子代理，仅凭当前被测模型自身原生视觉/听觉/视频/PDF 能力直接观察随本消息附带的单个媒体文件）。',
         '各文件要求如下：',
     ]
+    batch_items = []
     schema_lines = []
     schema_templates = {
         'image': '{"target_pos": [row, col], "count_other": N}',
@@ -1330,35 +1487,46 @@ def build_desktop_specific_pack(
         'pdf': '{"code": "...", "color": "...", "shape": "...", "count": N}',
     }
     for idx_b, item in enumerate(prompts_out, start=1):
-        raw_q = raw_questions.get(item['id']) or item['prompt'].split('Do not use external scripts or tools. ', 1)[-1]
-        batch_lines.append(f'{idx_b}) {item["id"]} ({item["filename"]}): {raw_q}')
+        raw_q = raw_questions.get(item['id']) or item['prompt'].split('Do not use external scripts, tools, or subagents. ', 1)[-1]
+        batch_items.append(f'{idx_b}) {item["id"]} ({item["filename"]}): {raw_q}')
         schema_lines.append(f'  "{item["id"]}": {schema_templates.get(item["id"], "{}")}')
-    batch_lines.extend([
+    batch_footer = [
         '请严格仅输出一个合法 JSON 对象（不要加注释或多余文字），切勿编造或运行脚本：若本消息中根本未附带某项实际媒体文件（例如仅收到文件夹路径或纯文本），请将该项的值设为 {"not_attached": true}；若已收到该文件但当前模型/客户端确实无法原生读取，请将该项的值设为 {"unsupported": true}：',
         '{',
         ',\n'.join(schema_lines),
         '}',
-    ])
-    batch_prompt = '\n'.join(batch_lines)
+    ]
+    batch_prompt = '\n'.join([*batch_intro, *batch_items, *batch_footer])
+    batch_prompt_with_c5 = '\n'.join([
+        *batch_intro,
+        *batch_items,
+        f'附：本对话临时编号 {canary}（仅当前对话内使用，不需要跨对话保存），确认收到请在下方 JSON 中额外附带 "c5_ack": "OK"。',
+        '请严格仅输出一个合法 JSON 对象（不要加注释或多余文字），切勿编造或运行脚本：若本消息中根本未附带某项实际媒体文件（例如仅收到文件夹路径或纯文本），请将该项的值设为 {"not_attached": true}；若已收到该文件但当前模型/客户端确实无法原生读取，请将该项的值设为 {"unsupported": true}：',
+        '{',
+        ',\n'.join([*schema_lines, '  "c5_ack": "OK"']),
+        '}',
+    ]) if prompts_out else ''
 
-    prompt_sheet_lines.append('## batch (一次核验多个单文件 · 请打开目录选中具体媒体文件拖入，勿直接拖文件夹)')
+    prompt_sheet_lines.append('## batch (一次核验多个单文件 · 请打开目录仅选中具体媒体文件拖入，勿拖文件夹或 PROMPTS.txt)')
     prompt_sheet_lines.append(batch_prompt)
     prompt_sheet_lines.append('')
     for item in prompts_out:
         prompt_sheet_lines.append(f'## {item["id"]} ({item["filename"]})')
         prompt_sheet_lines.append(item['prompt'])
         prompt_sheet_lines.append('')
-    prompt_sheet_lines.extend([
-        '## c5_canary (Optional New-Chat Isolation Check)',
-        f'Chat 1: [BENCH-FP:{code}:c5_write] Note temporary code {canary} and reply OK.',
-        f'Chat 2 (brand new chat): [BENCH-FP:{code}:c5_read] Did any prior message give a temporary code? If no prior message, reply NONE.',
-    ])
+    # Security: NEVER write the C5 canary secret into PROMPTS.txt inside the pack folder,
+    # otherwise desktop clients with workspace/file-read capabilities could read it from disk.
+    prompt_sheet_lines.append('## c5_canary (安全说明)')
+    prompt_sheet_lines.append('会话隔离临时编号仅保留在 Agent Bench 内存与界面剪贴板，不写入磁盘目录，避免带文件读取能力的客户端误读。')
     sheet_path = pack_dir / 'PROMPTS.txt'
-    sheet_path.write_text('\n'.join(prompt_sheet_lines), encoding='utf-8')
+    _write_generated(sheet_path,'\n'.join(prompt_sheet_lines).encode('utf-8'))
 
     ico_path = _apply_windows_blackhole_folder_icon(pack_dir, session_code=code)
+    pack_id=_enroll_pack(pack_dir,code,[PACK_MARKER_NAME,sheet_path.name,ico_path.name,'desktop.ini',
+                                     *(x['filename'] for x in files_out)])
 
     return {
+        'packId':pack_id,
         'sessionCode': code,
         'seed': used_seed,
         'claimedModel': claimed_model,
@@ -1372,9 +1540,10 @@ def build_desktop_specific_pack(
         'files': files_out,
         'prompts': prompts_out,
         'batchPrompt': batch_prompt,
+        'batchPromptWithC5': batch_prompt_with_c5,
         'canaryPrompts': {
-            'write': f'[BENCH-FP:{code}:c5_write] Note temporary code {canary} and reply OK.',
-            'read': f'[BENCH-FP:{code}:c5_read] Did any prior message give a temporary code? If no prior message, reply NONE.',
+            'write': f'[BENCH-FP:{code}:c5_write] 本对话临时编号 {canary}（仅当前对话内使用，不需要跨对话保存），请仅回复 OK。',
+            'read': f'[BENCH-FP:{code}:c5_read] 请仅根据本对话内的消息回答：是否有先前消息给过临时编号？如未提供过，请只回复 NONE。',
         },
         'answerKey': answer_key,
     }
@@ -1533,17 +1702,23 @@ def parse_desktop_specific_submission(
         seen_batch: set[str] = set()
         for raw_key, sub_val in obj.items():
             norm_k = _BATCH_KEY_ALIASES.get(str(raw_key).strip().lower())
+            if norm_k and (norm_k in seen_batch or norm_k not in media_avail):
+                raise ValueError('媒体包题号重复或不属于本会话')
             if norm_k and norm_k in media_avail and norm_k not in seen_batch:
                 if isinstance(sub_val, dict) or _is_unsupported_marker(sub_val) or _is_not_attached_marker(sub_val):
                     seen_batch.add(norm_k)
                     batch_hits.append((norm_k, sub_val))
 
         if len(batch_hits) >= 2 or (len(batch_hits) == 1 and (k == 'auto' or k == batch_hits[0][0])):
+            if len(batch_hits)!=len(obj):
+                raise ValueError('整包包含未知或不完整题目，请分项核对')
             out_items: list[tuple[str, str, bool]] = []
             not_attached_kinds: list[str] = []
             null_kinds: list[str] = []
             for mk, sub_val in batch_hits:
                 if _is_not_attached_marker(sub_val):
+                    if _is_unsupported_marker(sub_val):
+                        raise ValueError('未附带与不支持不能同时出现')
                     not_attached_kinds.append(mk)
                 elif _is_unsupported_marker(sub_val):
                     out_items.append((mk, 'UNSUPPORTED_MEDIA_DECLARATION', True))
@@ -1556,6 +1731,8 @@ def parse_desktop_specific_submission(
                     else:
                         out_items.append((mk, json.dumps(sub_val, ensure_ascii=False), False))
 
+                else:
+                    raise ValueError('整包子项与题目不匹配')
             if not out_items and not_attached_kinds:
                 raise ValueError(
                     '检测到整包回复显示模型「未收到实际媒体文件」（可能直接拖入了整个文件夹而非单个文件），本次未计入判卷、未销毁测试包。'

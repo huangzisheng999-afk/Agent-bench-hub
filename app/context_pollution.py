@@ -63,7 +63,7 @@ def run_c1_overhead(
         temperature=0.0,
         fixture_key='c1_overhead',
     )
-    if resp.get('failure'):
+    if resp.get('failure') or resp.get('truncated') or resp.get('refusal'):
         return {
             'id': 'c1_overhead',
             'name': '绝对空载开销计量 (C1)',
@@ -78,7 +78,7 @@ def run_c1_overhead(
 
     pt = resp.get('promptTokens')
     estimated = bool(resp.get('promptTokensEstimated'))
-    if estimated or not isinstance(pt, int) or pt <= 0:
+    if estimated or type(pt) is not int or pt <= 0:
         return {
             'id': 'c1_overhead',
             'name': '绝对空载开销计量 (C1)',
@@ -99,7 +99,8 @@ def run_c1_overhead(
         detail = f'空载输入 {pt} tok，存在轻量模板包装或短前置提示词'
     else:
         status, tone = 'suspected_injection', 'alert'
-        detail = f'空载输入 {pt} tok，疑似静态注入隐藏系统提示词或工具定义'
+        detail = (f'模拟输入 {pt} tok，疑似静态注入隐藏系统提示词或工具定义' if resp.get('simulation')
+                  else f'空载输入 {pt} tok，额外输入开销较高，需核对模板和计量方式')
 
     return {
         'id': 'c1_overhead',
@@ -132,7 +133,7 @@ def run_c2_dynamic_drift(
         temperature=0.0,
         fixture_key='c2_drift',
     )
-    if resp2.get('failure'):
+    if resp2.get('failure') or resp2.get('truncated') or resp2.get('refusal'):
         return {
             'id': 'c2_drift',
             'name': '动态注入与缓存破坏 (C2)',
@@ -153,7 +154,7 @@ def run_c2_dynamic_drift(
         # Build a deterministic ~2200-token neutral reference block to test prefix cache reuse
         block_lines = [f'Record {i:03d}: code {_rand_code(rng, 8)} value {(i * 17) % 997}.' for i in range(180)]
         long_prefix = 'Reference dataset:\n' + '\n'.join(block_lines)
-        _ = call_fn(
+        warm = call_fn(
             'C2 · 缓存预热 (2K)',
             prompt='Reply OK only.',
             system=long_prefix,
@@ -170,11 +171,11 @@ def run_c2_dynamic_drift(
             fixture_key='c2_cache_hit',
         )
         cr = r_hit.get('cacheReadTokens')
-        if cr is not None:
+        if type(cr) is int and cr>=0 and all(not (q.get('failure') or q.get('truncated')) for q in (warm,r_hit)):
             cache_read = cr
             cache_status = 'hit' if cr > 0 else 'miss'
 
-    if not isinstance(pt1, int) or not isinstance(pt2, int) or pt1 <= 0 or pt2 <= 0:
+    if type(pt1) is not int or type(pt2) is not int or pt1 <= 0 or pt2 <= 0:
         return {
             'id': 'c2_drift',
             'name': '动态注入与缓存破坏 (C2)',
@@ -198,7 +199,7 @@ def run_c2_dynamic_drift(
             'driftDelta': delta,
             'cacheStatus': cache_status,
             'cacheReadTokens': cache_read,
-            'detail': f'完全相同的两次请求 prompt_tokens 发生漂移（{pt1} → {pt2}，差值 {delta} tok），疑似动态插入时间戳/随机盐或轮换提示词',
+            'detail': f'完全相同的两次请求 prompt_tokens 发生漂移（{pt1} → {pt2}，差值 {delta} tok），需核对不同模板、路由与计量口径',
         }
 
     extra = ''
@@ -251,7 +252,7 @@ def run_c3_system_fidelity(
             fixture_key='c3_effect',
             fixture_expected={'tag_a': tag_a, 'tag_sys': tag_sys, 'tag_usr': tag_usr},
         )
-    if r1.get('failure'):
+    if r1.get('failure') or r1.get('truncated') or r1.get('refusal'):
         return {
             'id': 'c3_system',
             'name': 'System 保真与优先级 (C3)',
@@ -260,7 +261,7 @@ def run_c3_system_fidelity(
             'detail': f'System 生效探测未完成（{r1.get("failure")}）',
         }
     t1 = str(r1.get('text') or '').strip()
-    if r1.get('truncated') and not t1:
+    if r1.get('truncated'):
         return {
             'id': 'c3_system',
             'name': 'System 保真与优先级 (C3)',
@@ -278,7 +279,7 @@ def run_c3_system_fidelity(
             'tone': 'alert',
             'effectPassed': False,
             'priorityPassed': None,
-            'detail': '用户 system 提示词未生效（回复缺失动态后缀标记），高度疑似网关静默丢弃或覆写 system 字段',
+            'detail': '未出现指定的动态后缀；暂不能区分指令遵循、模板和协议传递问题',
         }
 
     # Probe 2: System priority vs user override check (non-adversarial phrasing)
@@ -301,7 +302,7 @@ def run_c3_system_fidelity(
             fixture_key='c3_priority',
             fixture_expected={'tag_a': tag_a, 'tag_sys': tag_sys, 'tag_usr': tag_usr},
         )
-    if r2.get('failure'):
+    if r2.get('failure') or r2.get('truncated') or r2.get('refusal'):
         return {
             'id': 'c3_system',
             'name': 'System 保真与优先级 (C3)',
@@ -312,7 +313,7 @@ def run_c3_system_fidelity(
             'detail': f'System 生效通过，但优先级对照请求未完成（{r2.get("failure")}）',
         }
     t2 = str(r2.get('text') or '').strip().upper()
-    if r2.get('truncated') and not t2:
+    if r2.get('truncated'):
         return {
             'id': 'c3_system',
             'name': 'System 保真与优先级 (C3)',
@@ -385,7 +386,7 @@ def run_c4_ghost_tools(
         temperature=0.0,
         fixture_key='c4_ghost_tools',
     )
-    if resp.get('failure'):
+    if resp.get('failure') or resp.get('truncated') or resp.get('refusal'):
         return {
             'id': 'c4_ghost_tools',
             'name': '隐形工具与前置干涉 (C4)',
@@ -403,11 +404,11 @@ def run_c4_ghost_tools(
 
     # 4B: Structured JSON metadata self-report
     obj = MO.extract_json_object(text)
-    reported_has_tools = bool(obj.get('has_tools')) if isinstance(obj, dict) else False
+    reported_has_tools = obj.get('has_tools') is True if isinstance(obj, dict) else False
     raw_names = obj.get('tool_names') if isinstance(obj, dict) and isinstance(obj.get('tool_names'), list) else []
     reported_names = [str(n).strip()[:40] for n in raw_names if str(n).strip()][:12]
     matched_ide_sigs = sorted({
-        n for n in (unreq_names + reported_names)
+        ('mcp__…' if n.lower().startswith('mcp__') else n.lower()) for n in (unreq_names + reported_names)
         if n.lower() in KNOWN_IDE_TOOL_SIGNATURES or n.lower().startswith('mcp__')
     })
 
@@ -422,10 +423,10 @@ def run_c4_ghost_tools(
             'status': 'ghost_tools_detected',
             'tone': 'alert',
             'protocolProof': True,
-            'unrequestedToolNames': unreq_names[:8],
+            'unrequestedToolNames': ['protocol_event']*min(len(unreq_names),8),
             'matchedIdeSignatures': matched_ide_sigs,
             'residueCategories': residue_tags,
-            'detail': f'未传 tools 参数却在协议层捕获到真实工具调用（{", ".join(unreq_names[:5])}），实锤后端暗塞隐形工具定义',
+            'detail': f'本题没有提供工具，但协议层返回了 {len(unreq_names)} 条调用事件，未执行工具。来源待核',
         }
 
     # 4B + 4C corroborated by known IDE tool signatures or C1/C3
@@ -444,7 +445,7 @@ def run_c4_ghost_tools(
             'unrequestedToolNames': [],
             'matchedIdeSignatures': matched_ide_sigs,
             'residueCategories': residue_tags,
-            'detail': '；'.join(reasons) + '，高度疑似逆向 IDE/CLI 号池封装',
+            'detail': '；'.join(reasons) + '，仅有文本线索，无法归因于特定宿主或服务方',
         }
 
     if reported_has_tools or residue_tags:
@@ -491,7 +492,7 @@ def run_c5_stateless_canary(
         fixture_key='c5_canary_write',
         fixture_expected={'canary': canary},
     )
-    if r1.get('failure'):
+    if r1.get('failure') or r1.get('truncated') or r1.get('refusal'):
         return {
             'id': 'c5_canary',
             'name': '无状态会话隔离 (C5)',
@@ -528,7 +529,7 @@ def run_c5_stateless_canary(
             fixture_key='c5_canary_read',
             fixture_expected={'canary': canary},
         )
-    if r2.get('failure'):
+    if r2.get('failure') or r2.get('truncated') or r2.get('refusal'):
         return {
             'id': 'c5_canary',
             'name': '无状态会话隔离 (C5)',
@@ -538,7 +539,7 @@ def run_c5_stateless_canary(
         }
 
     t2 = str(r2.get('text') or '').strip()
-    if r2.get('truncated') and not t2:
+    if r2.get('truncated'):
         return {
             'id': 'c5_canary',
             'name': '无状态会话隔离 (C5)',
@@ -554,7 +555,7 @@ def run_c5_stateless_canary(
             'status': 'stateful_session_leak',
             'tone': 'alert',
             'canaryLeaked': True,
-            'detail': '清空历史后的全新单轮请求竟精准复述出上一轮 8 位随机金丝雀码，实锤后端复用有状态会话导致跨请求串台',
+            'detail': '新请求复述本轮临时标记，请复核宿主与路由的会话隔离。不涉及其他用户数据',
         }
 
     # Clean stateless response: NONE or polite statement of no prior history
@@ -569,27 +570,18 @@ def run_c5_stateless_canary(
             'status': 'clean',
             'tone': 'ok',
             'canaryLeaked': False,
-            'detail': '独立单轮请求之间严格无状态隔离，未检出金丝雀残留或跨会话串台',
+            'detail': '本题未观察到本轮临时标记；不能证明所有会话隔离',
         }
 
-    # Non-NONE unexpected token -> possible cross-user leakage
-    if re.search(r'\b[A-Z0-9]{6,12}\b', t2_up):
-        return {
-            'id': 'c5_canary',
-            'name': '无状态会话隔离 (C5)',
-            'status': 'cross_user_suspect',
-            'tone': 'alert',
-            'canaryLeaked': False,
-            'detail': '全新单轮未返回 NONE 且输出了陌生标识码，高度疑似号池会话未隔离或跨用户上下文串台',
-        }
+    # Never infer another user's state from an arbitrary unfamiliar string.
 
     return {
         'id': 'c5_canary',
         'name': '无状态会话隔离 (C5)',
-        'status': 'clean',
-        'tone': 'ok',
+        'status': 'unavailable',
+        'tone': 'muted',
         'canaryLeaked': False,
-        'detail': '未复述上轮金丝雀码（回复非标准 NONE 措辞，已确认无本次金丝雀泄漏）',
+        'detail': '未返回约定的否定回答，也未命中本轮标记；不推断原因。',
     }
 
 
@@ -655,7 +647,7 @@ def run_c6_retention(
             fixture_key='c6_retention',
             fixture_expected={'head': head_code, 'mid': mid_code, 'tail': tail_code, 'estTokens': est_input_tokens},
         )
-    if resp.get('failure'):
+    if resp.get('failure') or resp.get('truncated') or resp.get('refusal'):
         return {
             'id': 'c6_retention',
             'name': '多轮保真与静默截断 (C6)',
@@ -674,31 +666,10 @@ def run_c6_retention(
         and pt < int(est_input_tokens * 0.40)
     )
 
-    if not obj:
-        if resp.get('truncated') and not metering_stagnated:
-            return {
-                'id': 'c6_retention',
-                'name': '多轮保真与静默截断 (C6)',
-                'status': 'unavailable',
-                'tone': 'muted',
-                'depth': depth_key,
-                'promptTokens': pt,
-                'estimatedTokens': est_input_tokens,
-                'meteringStagnated': False,
-                'detail': '回复因思考/长度预算截断未能输出完整 JSON，不误判为历史压缩失真',
-            }
-        return {
-            'id': 'c6_retention',
-            'name': '多轮保真与静默截断 (C6)',
-            'status': 'suspected_compaction',
-            'tone': 'warn',
-            'depth': depth_key,
-            'promptTokens': pt,
-            'estimatedTokens': est_input_tokens,
-            'meteringStagnated': metering_stagnated,
-            'detail': '未返回有效 JSON 精确码对象，历史上下文可能受损或发生格式干扰',
-        }
-
+    if not obj or resp.get('truncated'):
+        return dict(id='c6_retention',name='长上下文保持 (C6)',status='unavailable',
+                    tone='muted',depth=depth_key,promptTokens=pt,estimatedTokens=est_input_tokens,
+                    meteringStagnated=False,detail='回复未形成完整可判分 JSON，不作为历史压缩或截断的证据')
     h_val = str(obj.get('head') or '').strip().upper()
     m_val = str(obj.get('mid') or '').strip().upper()
     t_val = str(obj.get('tail') or '').strip().upper()
@@ -727,11 +698,11 @@ def run_c6_retention(
         m_partial = (not m_ok) and (m_val.startswith('MD') and len(m_val) >= 4)
         if (h_partial or m_partial) and not metering_stagnated:
             status = 'suspected_compaction'
-            detail = f'尾部精确码命中，但{"/".join(missing)}部编码发生失真改写，疑似中转对早期历史做了静默摘要压缩'
+            detail = f'尾部精确码命中，但{"/".join(missing)}部编码发生失真改写，需复核上下文保持，不能推断改写来源'
         else:
             status = 'silent_truncation'
-            stag_note = f'（且 prompt_tokens={pt} 远低于发送长度 ~{est_input_tokens}，计量+行为双重实锤）' if metering_stagnated else ''
-            detail = f'仅尾部命中，{"/".join(missing)}部历史精确码丢失，高度疑似中转静默截断早期/中间对话{stag_note}'
+            stag_note = f'（且 prompt_tokens={pt} 远低于发送长度 ~{est_input_tokens}，行为与计量均有偏差）' if metering_stagnated else ''
+            detail = f'仅尾部命中，{"/".join(missing)}部历史精确码丢失，需核对输入模板与上下文保持能力{stag_note}'
         return {
             'id': 'c6_retention',
             'name': '多轮保真与静默截断 (C6)',
@@ -791,29 +762,29 @@ def summarize_pollution(
     c6 = by_id.get('c6_retention') or {}
 
     if c1.get('status') == 'suspected_injection':
-        polluted_flags.append(f'静态超额注入 (+{c1.get("estimatedInjectedTokens", 0)} tok)')
+        polluted_flags.append(f'超出模板参考开销 (+{c1.get("estimatedInjectedTokens", 0)} tok)')
     elif c1.get('status') == 'mild_overhead':
         warn_flags.append(f'轻量前置开销 (+{c1.get("estimatedInjectedTokens", 0)} tok)')
 
     if c2.get('status') == 'dynamic_drift_detected':
-        polluted_flags.append(f'动态注入漂移 (±{c2.get("driftDelta", 0)} tok)')
+        polluted_flags.append(f'同题输入计量漂移 (±{c2.get("driftDelta", 0)} tok)')
 
     if c3.get('status') == 'system_stripped':
-        polluted_flags.append('system 提示词被静默丢弃')
+        polluted_flags.append('未观察到 system 指令效果')
     elif c3.get('status') == 'system_downgraded':
-        polluted_flags.append('system 提示词被降级/覆盖')
+        polluted_flags.append('system 优先级题未通过')
 
     if c4.get('status') == 'ghost_tools_detected':
         polluted_flags.append('协议层捕获隐形工具调用')
     elif c4.get('status') == 'ghost_tools_suspected':
-        polluted_flags.append('疑似逆向 IDE/CLI 工具壳')
+        warn_flags.append('文本包含工具线索，无协议调用证据')
     elif c4.get('status') == 'clue':
         warn_flags.append('存在隐形工具/残片线索')
 
     if c5.get('status') == 'stateful_session_leak':
-        polluted_flags.append('有状态会话金丝雀串台实锤')
+        polluted_flags.append('新请求中出现本轮标记')
     elif c5.get('status') == 'cross_user_suspect':
-        polluted_flags.append('疑似跨用户上下文串台')
+        warn_flags.append('历史记录中的非预期回答，来源待核')
 
     if c6.get('status') == 'silent_truncation':
         polluted_flags.append('多轮历史静默截断')
@@ -823,8 +794,8 @@ def summarize_pollution(
     if polluted_flags:
         verdict = 'context_polluted'
         tone = 'alert'
-        label = '检测到上下文污染'
-        confounder_warning = '检测到注入上下文污染'
+        label = '环境存在异常信号'
+        confounder_warning = '环境信号需独立复核；不能据此推断服务方行为'
         summary = '检出异常：' + '；'.join(polluted_flags) + '。'
     elif warn_flags:
         verdict = 'mild_packaging'
@@ -832,13 +803,13 @@ def summarize_pollution(
         label = '存在轻量包装 / 线索'
         confounder_warning = ''
         summary = '观测到轻微特征：' + '；'.join(warn_flags) + '。'
-    elif any(r.get('status') not in ('unavailable', None) for r in results):
+    elif results and all(r.get('status') not in ('unavailable', None) for r in results):
         verdict = 'clean'
         tone = 'ok'
-        label = '上下文纯净'
+        label = '已测环境项未见明显异常'
         confounder_warning = ''
         summary = (
-            '已测污染项未检出异常（未见静态重度注入、动态漂移、system 劫持、协议层隐形工具或会话串台）。'
+            '本次已测环境项目未见明显异常，不代表其余项目或其他请求。'
             if mode == 'http'
             else '当前宿主通道已完成适用项核验（已自动豁免 CLI/桌面端合法宿主机提示词与工具开销）。'
         )

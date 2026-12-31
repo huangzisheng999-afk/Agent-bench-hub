@@ -75,10 +75,11 @@ class BenchBackendState:
     def __init__(self, *, use_live_host: bool = False, initial_season: str = 'spring',
                  initial_weather: str = 'clear-day', auto_weather: bool = True,
                  allow_geo_sync: bool = True, is_capture: bool = False,
-                 installed: bool = False):
+                 installed: bool = False, live_home: Path | None = None):
         import agent_overview as AO
         import agent_registry as AR
         import bench_core as BC
+        import context_window_store as CWS
         import desktop_probe as DP
         import geo_weather as GW
         import live_agents as LA
@@ -93,14 +94,16 @@ class BenchBackendState:
         from ui_weather_palette import SEASON_META, SEASON_ORDER, WEATHER_META, WEATHER_ORDER
 
         self.installed = bool(installed) and not bool(is_capture)
+        persistent = live_home if use_live_host and not is_capture else None
         fx = None
-        if not self.installed:
+        if not self.installed and persistent is None:
             import ui_smoke as fx
 
         self.AO = AO
         self.AR = AR
         self.install_root = DEMO_DIR
         self.BC = BC
+        self.CWS = CWS
         self.DP = DP
         self.GW = GW
         self.LA = LA
@@ -135,14 +138,15 @@ class BenchBackendState:
         self._clients: set[WebSocket] = set()
         self._theme_matrix = _build_theme_matrix()
 
-        # Installed mode uses the application's own clean data directory; demo
-        # and capture modes keep the isolated smoke fixture directory.
-        if self.installed:
-            home = Path(os.environ.get('AGENT_BENCH_HOME') or BC.APP_HOME).resolve()
+        # The launcher binds Live and installed modes to the same real store.
+        # Stand-alone fixture callers retain their isolated test directory.
+        if self.installed or persistent is not None:
+            home = Path(persistent or os.environ.get('AGENT_BENCH_HOME') or BC.APP_HOME).resolve()
             self.store = BC.Store(home=home, read_only=False)
         else:
             fx.build_fixture()
             self.store = BC.Store(home=fx.TEMP / 'app', read_only=False)
+        self.ctx_store = CWS.ContextWindowStore(self.store.db)
         self.runs = self.store.list_snapshot()
         self.run_map = {r['id']: r for r in self.runs}
         self._summaries = {
@@ -159,6 +163,8 @@ class BenchBackendState:
                 adapters=LA.merged_adapters(discovered),
                 on_refresh=self._on_live_refresh,
             )
+            if hasattr(self.live_service, 'set_ctx_store'):
+                self.live_service.set_ctx_store(self.ctx_store)
             # start() already schedules a scan. Initialize all callback state first.
             self.models = {}
         else:
@@ -202,16 +208,29 @@ class BenchBackendState:
         self._specific_inflight = False
         self._probe_cancel = threading.Event()
         self._ident_cancel = threading.Event()
+        self._service_plans={}
+        self._service_guides={}
         self._specific_cancel = threading.Event()
         self._fp_progress: dict[str, Any] = {'active': False}
+        from fingerprint_service import ModelCatalog
+        self.model_catalog = ModelCatalog()
         self.fingerprint_engine = MF.PassiveFingerprintEngine(
             store_path=self.store.data / 'fingerprint-state.json',
             is_demo=not self.use_live_host and not self.installed,
         )
+        # Capture sessions must not inherit answers or groups from another
+        # window using the shared read-only smoke fixture.
+        fp_dir = self.store.data
+        if self.is_capture:
+            import uuid
+            fp_dir = fp_dir / ('capture-fp-' + uuid.uuid4().hex)
         self.model_identifier = MI.ModelIdentifier(
-            custom_bank_path=self.store.data / 'custom-fingerprint-bank.json',
-            runs_store_path=self.store.data / 'ident-runs.json',
+            custom_bank_path=fp_dir / 'custom-fingerprint-bank.json',
+            runs_store_path=fp_dir / 'ident-runs.json',
+            follow_live_audit_home=self.use_live_host,
         )
+        if persistent is not None:
+            self.model_identifier.version_audit_path = self.store.data / 'version-audit.sqlite3'
         self.desktop_harvest = DP.DesktopHarvestManager(
             self.model_identifier,
             on_pack_change=self._on_desktop_pack_change,
@@ -322,6 +341,17 @@ class BenchBackendState:
         })
 
     # ------------------------------------------------------------ Data builders
+    @property
+    def user_data_dir(self) -> Path:
+        """The parent of both durable audit ledgers, never a fixture for real launches."""
+        return self.model_identifier.version_audit_path.parent if self.use_live_host else self.store.data
+
+    def _profile_overrides_path(self) -> Path:
+        runs_path = getattr(self.model_identifier, 'runs_store_path', None)
+        if runs_path is not None:
+            return Path(runs_path).expanduser().resolve().parent / 'model-profile-overrides.json'
+        return self.store.data / 'model-profile-overrides.json'
+
     def _live_snapshot(self) -> dict[str, Any]:
         snap = self.live_service.snapshot()
         return snap if isinstance(snap, dict) else {'sources': [], 'agents': [], 'events': [], 'totals': {}}
@@ -357,7 +387,29 @@ class BenchBackendState:
                 view['tokens'].update(context_ratio=0.0, last_input=0)
             elif self.demo_state == 'missing':
                 view['speed'].update(tps=None, peak=None, available=False, generating=False)
-                view['tokens'].update(context_ratio=None, context_window=None)
+                view['tokens'].update(context_ratio=None, context_window=None, context_window_source='unknown')
+
+        if view and (self.use_live_host or self.demo_state != 'missing'):
+            v_agent = str(view.get('agent') or '').strip()
+            v_model = str(view.get('model') or '').strip()
+            v_tok = view.get('tokens') or {}
+            v_used = int(v_tok.get('last_input') or 0)
+            if v_agent and v_model and v_model != '—':
+                v_ep = str((self.models.get(v_agent) or {}).get('endpoint') or '').strip()
+                s_win, s_src, s_meta = self.ctx_store.resolve_stored(
+                    v_agent, v_model, endpoint_url=v_ep, current_input=v_used,
+                )
+                if s_meta.get('peakInputTokens'):
+                    cur_pk = int(v_tok.get('observed_peak_input') or 0)
+                    v_tok['observed_peak_input'] = max(cur_pk, int(s_meta['peakInputTokens']), v_used) or None
+                cur_win = v_tok.get('context_window')
+                cur_src = str(v_tok.get('context_window_source') or 'unknown').strip()
+                if s_win and (not cur_win or self.CWS.source_rank(s_src) > self.CWS.source_rank(cur_src)):
+                    v_tok['context_window'] = s_win
+                    v_tok['context_window_source'] = s_src
+                    v_tok['context_window_semantic'] = self.CWS.source_semantic(s_src)
+                    if v_used > 0:
+                        v_tok['context_ratio'] = v_used / float(s_win)
 
         if view:
             eff_agent = dict(agent) if isinstance(agent, dict) else {}
@@ -418,7 +470,7 @@ class BenchBackendState:
         if not view:
             speed_pts = []
             ctx_pts = []
-            speed_peak = 0
+            speed_peak = None
             last_event_clock = ''
         else:
             if not self.use_live_host and self.demo_state == 'zero':
@@ -431,7 +483,6 @@ class BenchBackendState:
                     round(float(v), 2)
                     for row in raw_series[-18:]
                     if isinstance(row, (list, tuple)) and len(row) == 2
-                    and isinstance(row[0],(int,float)) and row[0]>=now_t-60
                     for v in (row[1],)
                     if isinstance(v, (int, float))
                 ]
@@ -441,10 +492,26 @@ class BenchBackendState:
 
             if not self.use_live_host and self.demo_state == 'missing':
                 ctx_pts = []
+            elif not self.use_live_host and self.demo_state == 'zero':
+                ctx_pts = [0.0]
             else:
-                sess_key = str(view.get('agent_id') or view.get('session_id') or 'default')
-                ratio = (view.get('tokens') or {}).get('context_ratio')
-                if isinstance(ratio, (int, float)):
+                tok_view = view.get('tokens') or {}
+                ratio = tok_view.get('context_ratio')
+                raw_ctx = tok_view.get('context_series') or []
+                log_ctx_pts = [
+                    round(float(row[1]), 2)
+                    for row in raw_ctx[-24:]
+                    if isinstance(row, (list, tuple)) and len(row) == 2
+                    and isinstance(row[1], (int, float))
+                ] if (self.use_live_host or self.demo_state == 'normal') else []
+                if log_ctx_pts:
+                    if isinstance(ratio, (int, float)):
+                        pct = round(min(100.0, max(0.0, float(ratio) * 100.0)), 2)
+                        if abs(log_ctx_pts[-1] - pct) >= .05:
+                            log_ctx_pts.append(pct)
+                    ctx_pts = log_ctx_pts[-24:]
+                elif isinstance(ratio, (int, float)):
+                    sess_key = str(view.get('agent_id') or view.get('session_id') or 'default')
                     pct = round(float(ratio) * 100.0, 2)
                     with self._lock:
                         histories = self._ctx_history_by_session
@@ -463,7 +530,7 @@ class BenchBackendState:
 
             raw_peak = (view.get('speed') or {}).get('peak')
             speed_peak = (round(raw_peak) if isinstance(raw_peak, (int, float))
-                          else (round(max(speed_pts)) if speed_pts else 0))
+                          else (round(max(speed_pts)) if speed_pts else None))
             last_ev_ts = view.get('last_event_at')
             last_event_clock = (
                 time.strftime('%H:%M:%S', time.localtime(float(last_ev_ts)))
@@ -602,6 +669,159 @@ class BenchBackendState:
             return list(self.BC.all_agents())
         return list(self.BC.AGENTS)
 
+    def build_context_window_provenance(
+        self,
+        *,
+        agent: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        allow_runtime: bool = False,
+    ) -> dict[str, Any]:
+        live = self._live_snapshot()
+        now_t = self.LM._number(live.get('generated_at')) or time.time()
+        with self._lock:
+            cur_source, cur_sel = self.monitor_source, self.monitor_session_id
+        sel_agent = None
+        if session_id:
+            sel_agent = next(
+                (a for a in (live.get('agents') or [])
+                 if isinstance(a, dict) and (a.get('id') == session_id or a.get('session_id') == session_id)),
+                None,
+            )
+        if sel_agent is None and agent:
+            sel_agent = self.LM.select_agent(live, agent, session_id=session_id, now=now_t)
+        if sel_agent is None:
+            sel_agent = self.LM.select_agent(live, cur_source, session_id=cur_sel, now=now_t)
+
+        eff_agent = str(agent or (sel_agent or {}).get('agent') or '').strip().lower()
+        eff_model = str(model or (sel_agent or {}).get('model') or (self.models.get(eff_agent) or {}).get('active_model') or '').strip()
+        if eff_model == '—':
+            eff_model = ''
+        adapter = None
+        if hasattr(self.live_service, 'adapters'):
+            adapter = next((a for a in self.live_service.adapters if a.key == eff_agent), None)
+        if adapter is None and eff_agent:
+            adapter = next((a for a in self.LA.ADAPTERS if a.key == eff_agent), None)
+        if adapter is None and eff_agent:
+            adapter = self.LA.Adapter(eff_agent, eff_agent, (), '.' + eff_agent)
+
+        base_cfg = self.models.get(eff_agent) or {}
+        endpoint = str(base_cfg.get('endpoint') or '').strip()
+        proc_map = getattr(self.live_service, '_processes', None) or {}
+        cmdline_win = (proc_map.get(eff_agent) or {}).get('cmdline_window') if isinstance(proc_map, dict) else None
+        prov = self.LA.inspect_context_window_provenance(
+            adapter,
+            eff_model,
+            session_state=sel_agent,
+            cwd=(sel_agent or {}).get('cwd'),
+            cmdline_window=cmdline_win,
+            ctx_store=self.ctx_store,
+            endpoint=endpoint,
+            allow_runtime=bool(allow_runtime and self.use_live_host),
+            provider=str(((sel_agent or {}).get('live_params') or {}).get('provider') or base_cfg.get('provider') or ''),
+        )
+        prov['agentLabel'] = str((sel_agent or {}).get('agent_label') or (adapter.label if adapter else eff_agent) or eff_agent)
+        prov['lastInputTokens'] = int((sel_agent or {}).get('last_input_tokens') or 0) or None
+        prov['canScanHistory'] = bool(self.use_live_host and adapter is not None and not getattr(adapter, 'sqlite_db', ''))
+        prov['canDetectRuntime'] = bool(self.use_live_host and (eff_agent == 'ollama' or (endpoint and self.CWS._is_loopback_url(endpoint))))
+        prov['canFetchEndpoint'] = bool(self.use_live_host and endpoint and not self.is_capture)
+        return prov
+
+    def detect_context_window(
+        self,
+        *,
+        agent: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        include_history_scan: bool = True,
+        include_local_runtime: bool = True,
+        include_endpoint_catalog: bool = False,
+    ) -> dict[str, Any]:
+        before = self.build_context_window_provenance(
+            agent=agent, model=model, session_id=session_id, allow_runtime=False,
+        )
+        eff_agent = before['agent']
+        eff_model = before['model']
+        endpoint = before.get('endpoint') or ''
+        scan_summary: dict[str, Any] = {
+            'historyScanned': 0,
+            'compactionsFound': 0,
+            'errorLimitsFound': 0,
+            'runtimeWindow': None,
+            'endpointModelsSaved': 0,
+        }
+        if self.use_live_host and include_history_scan and eff_agent and hasattr(self.live_service, 'scan_history_for_context'):
+            h_res = self.live_service.scan_history_for_context(eff_agent, eff_model, max_sessions=24)
+            scan_summary['historyScanned'] = int(h_res.get('scanned') or 0)
+            scan_summary['compactionsFound'] = int(h_res.get('compactionsFound') or 0)
+            scan_summary['errorLimitsFound'] = int(h_res.get('errorLimitsFound') or 0)
+        if self.use_live_host and include_local_runtime and eff_agent and eff_model:
+            if eff_agent == 'ollama' or (endpoint and self.CWS._is_loopback_url(endpoint)):
+                rt_win, _rt_detail = self.CWS.query_local_runtime_window(
+                    eff_agent, eff_model, endpoint=endpoint, force=True,
+                )
+                scan_summary['runtimeWindow'] = rt_win
+        if (self.use_live_host and not self.is_capture and include_endpoint_catalog
+                and endpoint and not self.CWS._is_loopback_url(endpoint)):
+            proto = 'anthropic' if eff_agent == 'claude' else ('gemini' if 'generativelanguage' in endpoint.lower() else 'openai')
+            try:
+                res = self.PB.fetch_endpoint_models(
+                    protocol=proto, endpoint=endpoint, api_key='',
+                    allow_network=True, timeout=4.0, single_attempt=True,
+                )
+                raw_meta = res.get('modelMetadata') if isinstance(res.get('modelMetadata'), dict) else {}
+                if raw_meta:
+                    scan_summary['endpointModelsSaved'] = self.ctx_store.record_endpoint_models(endpoint, raw_meta)
+            except Exception:
+                pass
+        if self.use_live_host and hasattr(self.live_service, 'refresh_once'):
+            try:
+                self.live_service.refresh_once()
+            except Exception:
+                pass
+        after = self.build_context_window_provenance(
+            agent=eff_agent, model=eff_model, session_id=session_id, allow_runtime=include_local_runtime,
+        )
+        monitor = self.build_monitor_payload()
+        models = self.build_models_payload()
+        self.broadcast({
+            'type': 'snapshot',
+            'seq': getattr(self.live_service, '_scan_seq', 0),
+            'monitor': monitor,
+            'models': models,
+            'refreshClock': self._last_refresh_clock,
+        })
+        return {'ok': True, 'scan': scan_summary, 'provenance': after, 'monitor': monitor, 'models': models}
+
+    def set_context_window_override(
+        self,
+        *,
+        agent: str,
+        model: str,
+        context_window: int | None,
+        note: str = '',
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.ctx_store.set_user_override(agent, model, context_window, note=note)
+        if self.use_live_host and hasattr(self.live_service, 'refresh_once'):
+            try:
+                self.live_service.refresh_once()
+            except Exception:
+                pass
+        prov = self.build_context_window_provenance(
+            agent=agent, model=model, session_id=session_id, allow_runtime=self.use_live_host,
+        )
+        monitor = self.build_monitor_payload()
+        models = self.build_models_payload()
+        self.broadcast({
+            'type': 'snapshot',
+            'seq': getattr(self.live_service, '_scan_seq', 0),
+            'monitor': monitor,
+            'models': models,
+            'refreshClock': self._last_refresh_clock,
+        })
+        return {'ok': True, 'provenance': prov, 'monitor': monitor, 'models': models}
+
     def build_models_payload(self) -> dict[str, Any]:
         live = self._live_snapshot()
         cards = []
@@ -616,7 +836,7 @@ class BenchBackendState:
         unified_map = (unified.installations if unified is not None else {}) or {}
         for agent in self._active_agent_keys():
             base = self.models.get(agent) or {'agent': agent}
-            merged = self.BC.resolve_agent_model_state(base, live, None)
+            merged = self.BC.resolve_agent_model_state(base, live, None, ctx_store=self.ctx_store)
             # Default fixture templates are not evidence of a configured model.
             if not self.use_live_host and merged.get('model_source') != 'live':
                 merged = {**merged,'default_model':None,'active_model':None,'request_model':None,
@@ -723,7 +943,12 @@ class BenchBackendState:
                 'provider': merged.get('provider') or '未配置',
                 'protocol': merged.get('protocol') or '未配置',
                 'contextWindow': merged.get('context_window'),
+                'contextWindowSource': (
+                    merged.get('context_window_source')
+                    or ('unknown' if not merged.get('context_window') else 'config')
+                ),
                 'contextRatio': merged.get('context_ratio'),
+                'observedPeakInput': merged.get('observed_peak_input'),
                 'maxOutputTokens': merged.get('max_output_tokens'),
                 'reasoningEffort': self.PR.reasoning_name(merged.get('reasoning_effort')) if merged.get('reasoning_effort') else '未配置',
                 'thinkingMode': merged.get('thinking_mode') or '',
@@ -832,7 +1057,7 @@ class BenchBackendState:
         overview['probeInflight'] = self._probe_inflight
         overview['identInflight'] = self._ident_inflight
         overview['specificInflight'] = self._specific_inflight
-        overview['modelProfiles'] = self.MP.list_profiles()
+        overview['modelProfiles'] = self.MP.list_profiles(overrides_path=self._profile_overrides_path())
         overview['specificScenarios'] = list(self.SP.SIM_SCENARIOS)
         with self._lock:
             overview['progress'] = dict(self._fp_progress)
@@ -930,7 +1155,8 @@ class BenchBackendState:
             self._specific_inflight = True
             self._specific_cancel.clear()
         try:
-            p = payload or {}
+            p = {**(payload or {}), '_overridesPath': self._profile_overrides_path(),
+                 '_endpointMetadata': self.model_catalog.get(payload or {})}
             mode = str(p.get('mode') or 'http').strip().lower()
             eta_info = self.SP.estimate_specific_eta(p)
             started_mono = self._begin_fp_progress('specific', mode, eta_info)
@@ -946,6 +1172,7 @@ class BenchBackendState:
                 cancel_event=self._specific_cancel,
             )
             result['channel'] = channel
+            self.MI.FE.legacy_bind(self.model_identifier, result, p)
             if grp and mdl:
                 result['groupId'] = grp['id']
                 result['groupName'] = grp['name']
@@ -1080,6 +1307,7 @@ class BenchBackendState:
                     seed_override = snap['taskSeed']
             result = self.PB.run_probe_suite(
                 group_label=group_label,
+                limits=payload,
                 mode=mode,
                 suite=suite,
                 protocol=protocol,
@@ -1096,6 +1324,9 @@ class BenchBackendState:
                 cancel_event=self._probe_cancel,
             )
             result['channel'] = channel
+            result['claimedModel'] = model
+            result['protocol'] = protocol
+            self.MI.FE.legacy_bind(self.model_identifier, result, payload)
             if grp and mdl:
                 result['groupId'] = grp['id']
                 result['groupName'] = grp['name']
@@ -1121,13 +1352,14 @@ class BenchBackendState:
         group_model_id: str = '',
         channel: str = '',
     ) -> dict[str, Any]:
-        snap = self.fingerprint_engine.set_probe_baseline(run_id)
-        if snap is None:
-            raise ValueError('未找到对应的探针记录')
         run_obj = next((r for r in self.fingerprint_engine.list_probe_runs() if r.get('id') == run_id), None)
         gid = str(group_id or (run_obj or {}).get('groupId') or '').strip()
         mid = str(group_model_id or (run_obj or {}).get('groupModelId') or '').strip()
         ch = str(channel or (run_obj or {}).get('groupChannel') or (run_obj or {}).get('channel') or '').strip()
+        self.MI.FE.check_link(self.model_identifier, run_obj or {}, gid, mid, ch)
+        snap = self.fingerprint_engine.set_probe_baseline(run_id)
+        if snap is None:
+            raise ValueError('未找到对应的探针记录')
         if gid and mid:
             grp, mdl = self.model_identifier.get_group_model(gid, mid, channel=ch or None)
             if grp and mdl:
@@ -1145,7 +1377,10 @@ class BenchBackendState:
             self._ident_inflight = True
             self._ident_cancel.clear()
         try:
-            p = payload or {}
+            p = dict(payload or {})
+            if p.get('sixChecks'):
+                p.update(_overridesPath=self._profile_overrides_path(),
+                         _endpointMetadata=self.model_catalog.get(p))
             mode = str(p.get('mode') or 'http').lower()
             eng = str(p.get('engine') or '').strip().lower() or (
                 'dubias' if str(p.get('simScenario') or '').startswith(('ds1214', 'gpt63', 'gemini4')) else 'pamela'
@@ -1157,10 +1392,17 @@ class BenchBackendState:
                 include_tokenizer=bool(p.get('includeTokenizer', True)),
                 cli_agent=str(p.get('cliAgent') or 'codex'),
             )
-            if p.get('sixChecks') is True:
+            if p.get('versionCheck') is True:
+                import version_verifier as VV
+                count = VV.budget(p)
+                total = count + VV.refill_limit(p) + int(p.get('versionKnowledge') is True)
+                eta_info.update(totalSteps=total, typicalSec=12*total,
+                                rangeText='按预算连续审计' if count>=30 else '按预算分批，证据充分时提前结束')
+            elif p.get('sixChecks') is True:
                 eta_info.update(totalSteps=self.MI.SC.request_limit(str(p.get("model") or "").strip(),
                                                                          p.get("includeTokenizer",True)),
                                 typicalSec=95,rangeText="按请求进度更新")
+            eta_info['totalSteps']=self.MI.FB.options(p,self.MI.identification_limit(p))['limit']
             started_mono = self._begin_fp_progress('identify', mode, eta_info)
             result = self.model_identifier.run_identification(
                 p,
@@ -1214,6 +1456,7 @@ class BenchBackendState:
             claimed_model=str(p.get('model') or ''),
             profile=str(p.get('profile') or ''),
             auto_score=bool(p.get('autoScore', True)),
+            session_code=str(p.get('sessionCode') or ''),
         )
         overview = self.build_fingerprint_payload()
         self.broadcast({'type': 'fingerprint', 'fingerprint': overview})
@@ -1606,6 +1849,57 @@ def create_app(state: BenchBackendState) -> FastAPI:
             elif session_id is not None:
                 state.monitor_session_id = session_id
         return JSONResponse(state.build_monitor_payload())
+
+    @api.get('/api/monitor/context-window')
+    async def get_monitor_context_window(
+        agent: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+    ):
+        prov = await asyncio.to_thread(
+            state.build_context_window_provenance,
+            agent=agent, model=model, session_id=session_id, allow_runtime=state.use_live_host,
+        )
+        return JSONResponse(prov, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/monitor/context-window/override')
+    async def post_monitor_context_window_override(request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        p = payload or {}
+        agent = str(p.get('agent') or '').strip()
+        model = str(p.get('model') or '').strip()
+        raw_win = p.get('contextWindow')
+        if raw_win is not None:
+            if isinstance(raw_win, bool) or not isinstance(raw_win, int):
+                raise HTTPException(status_code=422, detail='contextWindow 必须是整数或 null')
+        note = str(p.get('note') or '').strip()
+        session_id = str(p.get('sessionId') or '').strip() or None
+        try:
+            result = await asyncio.to_thread(
+                state.set_context_window_override,
+                agent=agent, model=model, context_window=raw_win, note=note, session_id=session_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/monitor/context-window/detect')
+    async def post_monitor_context_window_detect(request: Request, payload: dict[str, Any] | None = None):
+        guard_fingerprint(request)
+        p = payload or {}
+        agent = str(p.get('agent') or '').strip() or None
+        model = str(p.get('model') or '').strip() or None
+        session_id = str(p.get('sessionId') or '').strip() or None
+        result = await asyncio.to_thread(
+            state.detect_context_window,
+            agent=agent,
+            model=model,
+            session_id=session_id,
+            include_history_scan=bool(p.get('includeHistoryScan', True)),
+            include_local_runtime=bool(p.get('includeLocalRuntime', True)),
+            include_endpoint_catalog=bool(p.get('includeEndpointCatalog', False)),
+        )
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     @api.get('/api/agent-monitor')
     async def get_agent_monitor(scope: str | None = None, range: str | None = None):
@@ -2359,6 +2653,19 @@ def create_app(state: BenchBackendState) -> FastAPI:
     async def get_fingerprint():
         return JSONResponse(state.build_fingerprint_payload(), headers={'Cache-Control': 'no-store'})
 
+    @api.post('/api/fingerprint/service/{operation}')
+    async def fingerprint_service(operation: str, request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        import fingerprint_service
+        try:
+            result=await asyncio.to_thread(fingerprint_service.request,state,operation,payload)
+        except (ValueError,TypeError,KeyError,IndexError,AttributeError,ArithmeticError) as exc:
+            detail=fingerprint_service.public_error(exc)
+            raise HTTPException(status_code=422,detail=detail) from None
+        except (OSError,RuntimeError) as exc:
+            raise HTTPException(status_code=400,detail='无法完成检测或本地存储，已保留原始资料') from None
+        return JSONResponse(result,headers={'Cache-Control':'no-store'})
+
     @api.post('/api/fingerprint/probe')
     async def post_fingerprint_probe(request: Request, payload: dict[str, Any]):
         guard_fingerprint(request)
@@ -2401,6 +2708,10 @@ def create_app(state: BenchBackendState) -> FastAPI:
         guard_fingerprint(request)
         try:
             result = provider_presets.custom_settings(payload, live=state.use_live_host and not state.is_capture)
+            if str(payload.get('action','')).strip().lower() in ('save','delete'):
+                # An edit followed by a rollback must not revive an old approval.
+                with state._lock:
+                    state._service_plans.clear()
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
@@ -2408,23 +2719,69 @@ def create_app(state: BenchBackendState) -> FastAPI:
     @api.post('/api/fingerprint/models')
     async def post_fingerprint_models(request: Request, payload: dict[str, Any]):
         guard_fingerprint(request)
+        fetch = None
         try:
             p = provider_presets.resolve(payload, live=state.use_live_host and not state.is_capture)
+            fetch = state.model_catalog.begin(p)
             async with asyncio.timeout(10):
                 res = await asyncio.to_thread(
                     state.PB.fetch_endpoint_models,
+                    single_attempt=True,
                     protocol=str(p.get('protocol') or 'openai'),
                     endpoint=str(p.get('endpoint') or ''),
                     api_key=str(p.get('apiKey') or ''),
                     allow_network=state.use_live_host and not state.is_capture,
                 )
+            if p.get('providerId') and state.use_live_host and not state.is_capture:
+                current = provider_presets.resolve(dict(providerId=p['providerId'],
+                    providerRevision=p.get('providerRevision', '')), live=True)
+                if current['endpoint'] != p['endpoint'] or current['apiKey'] != p['apiKey']:
+                    raise ValueError('服务商已改变，已丢弃过期目录')
+            import fingerprint_evidence as FE
+            result={k:res[k] for k in ('simulated','attempts','inference') if k in res}
+            result['models']=[m for m in res.get('models',[]) if FE.public_name(m,p.get('apiKey'))]
+            raw_meta = res.get('modelMetadata') if isinstance(res.get('modelMetadata'), dict) else {}
+            filtered_meta = {m: raw_meta[m] for m in result['models'] if isinstance(raw_meta.get(m), dict)}
+            result['modelMetadata'] = filtered_meta
+            if not state.model_catalog.finish(fetch, None if result.get('simulated') else filtered_meta):
+                raise ValueError('模型目录已被更新，请重新确认')
+            if not result.get('simulated'):
+                result['catalogId'] = fetch[1]
+            fetch = None
         except TimeoutError:
             raise HTTPException(status_code=504, detail='拉取列表超时，请检查地址后重试') from None
+        except state.PB.ProbeHttpError as exc:
+            hints={'authentication':'认证失败','permission':'权限不足','quota':'配额不足',
+                   'balance':'余额不足或需要付费','rate_limit':'请求限流，请稍后再试','upstream':'上游服务异常',
+                   'not_found':'模型目录路径不存在','path_missing':'模型目录路径不存在'}
+            # Never relay a gateway response body into a toast, screenshot or report.
+            hint=hints.get(exc.detail_code,'接口不支持目录或参数不兼容')
+            raise HTTPException(status_code=400, detail=f'HTTP {exc.status_code} · {hint}') from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        return JSONResponse(res, headers={'Cache-Control': 'no-store'})
+        finally:
+            if fetch is not None:
+                state.model_catalog.finish(fetch)
+        if filtered_meta and not result.get('simulated'):
+            try:
+                state.ctx_store.record_endpoint_models(str(p.get('endpoint') or ''), filtered_meta)
+            except Exception:
+                pass
+        result.update(count=len(result['models']),attempts=result.get('attempts',0),inference=0)
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+    @api.post('/api/fingerprint/version-audit')
+    async def post_version_audit(request: Request, payload: dict[str, Any]):
+        guard_fingerprint(request)
+        import audit_sessions as sessions
+        try:
+            result = await asyncio.to_thread(sessions.manage, sessions.path_for(state.model_identifier),
+                                             payload.get('action'), payload.get('session', ''))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     @api.post('/api/fingerprint/identify')
     async def post_fingerprint_identify(request: Request, payload: dict[str, Any]):
@@ -2603,13 +2960,25 @@ def create_app(state: BenchBackendState) -> FastAPI:
         return JSONResponse(res, headers={'Cache-Control': 'no-store'})
 
     @api.get('/api/fingerprint/profiles')
-    async def get_fingerprint_profiles(model: str = '', protocol: str = 'openai', mode: str = 'http'):
-        data = state.MP.list_profiles()
+    async def get_fingerprint_profiles(model: str = '', protocol: str = 'openai', mode: str = 'http',
+                                       providerId: str = '', catalogId: str = ''):
+        ov_path = state._profile_overrides_path()
+        data = state.MP.list_profiles(overrides_path=ov_path)
         if model.strip():
+            try:
+                ep_meta = state.model_catalog.recommendation(
+                    model.strip(), protocol or 'openai', mode or 'http',
+                    live=state.use_live_host and not state.is_capture,
+                    provider_id=providerId, catalog_id=catalogId)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
             data['recommendation'] = state.MP.recommend_suite(
                 model.strip(),
                 protocol=protocol or 'openai',
                 mode=mode or 'http',
+                include_multimodal=mode != 'cli',
+                overrides_path=ov_path,
+                endpoint_metadata=ep_meta,
             )
         return JSONResponse(data, headers={'Cache-Control': 'no-store'})
 
@@ -2622,7 +2991,7 @@ def create_app(state: BenchBackendState) -> FastAPI:
             saved = state.MP.save_user_override(
                 pid,
                 p,
-                overrides_path=state.store.data / 'model-profile-overrides.json',
+                overrides_path=state._profile_overrides_path(),
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -2719,17 +3088,30 @@ def create_app(state: BenchBackendState) -> FastAPI:
     @api.get('/api/installer/uninstall-info')
     async def get_installer_uninstall_info():
         result = await asyncio.to_thread(
-            installer_support.uninstall_info, state.install_root, state.store.data)
+            installer_support.uninstall_info, state.install_root, state.user_data_dir)
+        if not (state.installed and state.use_live_host) and result['canUninstall']:
+            result.update(canUninstall=False, reason='请从已安装的应用中执行卸载。')
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     @api.post('/api/installer/uninstall')
-    async def post_installer_uninstall(payload: dict[str, Any] | None = None):
-        remove_data = bool((payload or {}).get('removeData')) if isinstance(payload, dict) else False
+    async def post_installer_uninstall(request: Request, payload: dict[str, Any]):
+        if not (state.installed and state.use_live_host):
+            raise HTTPException(403, '请从已安装的应用中执行卸载。')
+        origin = request.headers.get('origin')
+        if (request.headers.get('sec-fetch-site', 'same-origin') != 'same-origin'
+                or (origin and origin != 'http://' + request.headers.get('host', ''))
+                or request.headers.get('content-type', '').split(';')[0].strip() != 'application/json'):
+            raise HTTPException(403, '只能从本机应用中确认卸载。')
+        if set(payload) != {'removeData'} or type(payload['removeData']) is not bool:
+            raise HTTPException(422, '请明确确认是否清除本地数据。')
+        remove_data = payload['removeData']
+        if state._probe_inflight or state._ident_inflight or state._specific_inflight:
+            return JSONResponse({'ok': False, 'error': '请先结束正在运行的检测。'}, status_code=409)
         try:
             result = await asyncio.to_thread(
                 installer_support.trigger_uninstall,
                 state.install_root,
-                state.store.data,
+                state.user_data_dir,
                 remove_data,
             )
         except ValueError as exc:
@@ -2774,8 +3156,10 @@ def create_app(state: BenchBackendState) -> FastAPI:
     @api.post('/api/action/open-data')
     async def post_open_data():
         try:
-            os.startfile(str(state.store.data))
-            return JSONResponse({'ok': True, 'path': str(state.store.data)})
+            directory = state.user_data_dir
+            directory.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(directory))
+            return JSONResponse({'ok': True, 'path': str(directory)})
         except OSError as exc:
             return JSONResponse({'ok': False, 'error': str(exc)}, status_code=500)
 

@@ -129,6 +129,13 @@ def main():
         wv_userdata = tmp_path / 'webview2-userdata'
         home_dir.mkdir(parents=True, exist_ok=True)
         wv_userdata.mkdir(parents=True, exist_ok=True)
+        # Bind the real home before importing any module with path constants.
+        # Only demo/smoke/capture and the WebView profile are disposable.
+        use_live_host = not (args.demo or args.capture or args.smoke)
+        if use_live_host:
+            import installer_support
+            home_dir = installer_support.user_home()
+            installer_support.prepare_user_data(DEMO, home_dir, installed=args.installed)
         os.environ['AGENT_BENCH_HOME'] = str(home_dir)
 
         sys.path[:0] = [str(DEMO), str(APP / 'tests'), str(APP)]
@@ -141,11 +148,14 @@ def main():
         }
         initial_weather = weather_map.get(args.weather, 'clear-day' if args.capture else 'snowy')
         initial_season = args.season or ('spring' if (args.capture or args.weather) else 'winter')
-        use_live_host = not (args.demo or args.capture or args.smoke)
+        # A source checkout retains its own provider configuration. Packaged
+        # settings must survive uninstall/reinstall outside the application.
+        settings_dir = home_dir / 'data' if args.installed else DEMO
         if use_live_host:
-            os.environ.setdefault('AGENT_BENCH_PROVIDERS_FILE', str(DEMO / 'custom_providers.json'))
+            if not os.environ.get('AGENT_BENCH_PROVIDERS_FILE', '').strip():
+                os.environ['AGENT_BENCH_PROVIDERS_FILE'] = str(settings_dir / 'custom_providers.json')
         interactive = not (args.capture or args.demo or args.smoke or args.weather or args.season)
-        pref = DEMO / 'appearance.json'
+        pref = settings_dir / 'appearance.json'
         initial_season, initial_weather, auto_weather, cloud_variant, rain_intensity = read_appearance(
             pref if interactive else None, initial_season, initial_weather)
         state = BenchBackendState(
@@ -156,6 +166,7 @@ def main():
             allow_geo_sync=interactive,
             is_capture=args.capture,
             installed=args.installed,
+            live_home=home_dir if use_live_host else None,
         )
         state.cloud_variant = cloud_variant
         state.rain_intensity = rain_intensity

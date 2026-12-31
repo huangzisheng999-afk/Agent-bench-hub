@@ -117,9 +117,26 @@ def _tokens(value):
     return f'{int(value):,}'
 
 
+_CTX_SOURCE_SHORT = {
+    'log': '日志',
+    'runtime': '运行态',
+    'config': '配置',
+    'env': '环境变量',
+    'error_limit': '报错提取',
+    'probed': '实测',
+    'user_override': '手动校准',
+    'endpoint': '目录',
+    'compaction': '压缩观测',
+    'derived_ratio': '占比反推',
+}
+
+
 def _context_text(data):
     win = data.get('context_window')
+    src = _CTX_SOURCE_SHORT.get(str(data.get('context_window_source') or '').strip(), '')
     base = _tokens(win)
+    if base != NOT_SET and src:
+        base = f'{base} ({src})'
     if not data.get('runtime_active'):
         return base
     ratio = data.get('context_ratio')

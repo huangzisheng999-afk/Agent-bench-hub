@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import context_window_store as CWS
+
 try:  # shared with the runtime monitor so tool families and intervals stay consistent
     from runtime_monitor import (
         CATEGORY_ORDER as _RM_CATEGORY_ORDER,
@@ -259,6 +261,7 @@ EVENT_LABEL = {
     'reasoning': '思考',
     'tool_start': '工具开始',
     'tool_end': '工具结束',
+    'compact': '上下文压缩',
     'meta': '会话信息',
     'error': '异常',
 }
@@ -492,54 +495,14 @@ def _union_seconds(intervals):
     return total
 
 
-# Pi publishes its merged model catalog locally; only the context window is
-# read, and the parsed catalog is cached by file mtime.
+# Client local model catalogs & config files are read-only and cached by mtime.
 _PI_WINDOW_CACHE = {}
 _PI_WINDOW_LOCK = threading.Lock()
 _CATALOG_WINDOW_CACHE = {}
 
-_KNOWN_FAMILY_WINDOWS = (
-    ('deepseek-v4', 1_000_000),
-    ('gemini-helium', 1_000_000),
-    ('gemini-neon', 1_000_000),
-    ('gemini-carbon', 1_000_000),
-    ('gemini-hydrogen', 1_000_000),
-    ('gemini-argon', 1_000_000),
-    ('gemini-4', 1_000_000),
-    ('gemini-3', 1_000_000),
-    ('gemini-2.5', 1_000_000),
-    ('claude-opus-5', 1_000_000),
-    ('claude-sonnet-5', 1_000_000),
-    ('claude-haiku-5', 1_000_000),
-    ('claude-opus-4', 1_000_000),
-    ('claude-sonnet-4', 1_000_000),
-    ('claude-', 200_000),
-    ('glm-5.4', 1_000_000),
-    ('glm-5.3', 1_000_000),
-    ('glm-5', 200_000),
-    ('kimi-k3', 1_048_576),
-    ('k3-256k', 262_144),
-    ('k3.2-', 1_048_576),
-    ('k3.1-', 1_048_576),
-    ('minimax-m4', 1_000_000),
-    ('minimax-m3.1', 1_000_000),
-    ('minimax-m3', 1_000_000),
-    ('hy4', 1_048_576),
-    ('mimo-v2.6', 1_048_576),
-    ('qwen4-', 1_000_000),
-    ('qwen3.8-', 1_000_000),
-    ('qwen3.7-plus', 1_000_000),
-    ('step-5', 1_000_000),
-    ('grok-4.7', 500_000),
-    ('longcat-2.5', 1_000_000),
-    ('beam-contributor', 1_048_576),
-    ('iceman-contributor-free', 1_048_576),
-    ('muse-ember-1.1', 1_048_576),
-    ('subq-savant-1.4-free', 4_194_304),
-    ('gpt-6-luna', 258_400),
-    ('gpt-6', 475_000),
-    ('gpt-5', 400_000),
-)
+CONTEXT_WINDOW_SOURCE_LABELS = dict(CWS.SOURCE_LABELS)
+
+CONTEXT_WINDOW_SOURCE_RANK = dict(CWS.SOURCE_RANK)
 
 
 def _strip_model_prefix(model):
@@ -551,18 +514,111 @@ def _strip_model_prefix(model):
     return raw
 
 
+def _parse_model_context_bracket(model):
+    """Parse explicit user-selected window suffix in a model ID (e.g. 'claude-opus-4-6[1m]')."""
+    raw = str(model or '').strip().lower()
+    m = re.search(r'\[(\d+(?:\.\d+)?)\s*([km])\]', raw)
+    if not m:
+        return None
+    num = float(m.group(1))
+    mult = 1_000_000 if m.group(2) == 'm' else 1_000
+    val = int(round(num * mult))
+    return val if val >= 4_096 else None
+
+
+def _strip_jsonc_comments(text):
+    """Remove // and /* */ comments outside JSON strings (preserves https:// URLs)."""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '/' and i + 1 < n and text[i + 1] == '/':
+            i += 2
+            while i < n and text[i] not in '\r\n':
+                i += 1
+            continue
+        if ch == '/' and i + 1 < n and text[i + 1] == '*':
+            i += 2
+            while i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _read_json_lenient(path):
+    try:
+        raw = Path(path).read_text(encoding='utf-8-sig')
+    except OSError:
+        return {}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        try:
+            cleaned = re.sub(r',(\s*[}\]])', r'\1', _strip_jsonc_comments(raw))
+            return json.loads(cleaned)
+        except ValueError:
+            return {}
+
+
+def _extract_dict_context_window(obj):
+    if not isinstance(obj, dict):
+        return None
+    for key in ('contextWindow', 'context_window', 'model_context_window',
+                'maxContextTokens', 'max_context_tokens', 'maxInputTokens',
+                'max_input_tokens', 'max_context_size', 'autoCompactWindow',
+                'autoCompactLimit', 'modelContextWindow'):
+        win = _safe_int(obj.get(key))
+        if win and win >= 4_096:
+            return win
+    lim = obj.get('limit')
+    if isinstance(lim, dict):
+        win = _safe_int(lim.get('context') or lim.get('contextWindow'))
+        if win and win >= 4_096:
+            return win
+    return None
+
+
 def _catalog_model_window(model):
+    """Read context limit strictly from an actual fetched on-disk model-catalog.json."""
     if not model:
         return None
     needle = _strip_model_prefix(model).lower()
+    raw_needle = str(model).strip().lower()
     if not needle:
         return None
-    path = Path(__file__).resolve().parent / 'data' / 'model-catalog.json'
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        mtime = None
-    if mtime is not None:
+    candidates = []
+    bench_home = os.environ.get('AGENT_BENCH_HOME', '').strip()
+    if bench_home:
+        candidates.append(Path(bench_home).expanduser().resolve() / 'data' / 'model-catalog.json')
+    local_cat = Path(__file__).resolve().parent / 'data' / 'model-catalog.json'
+    if local_cat not in candidates:
+        candidates.append(local_cat)
+    for path in candidates:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
         cached = _CATALOG_WINDOW_CACHE.get(str(path))
         if cached is None or cached[0] != mtime:
             mapping = {}
@@ -573,44 +629,198 @@ def _catalog_model_window(model):
             for item in data.get('data') or []:
                 if not isinstance(item, dict):
                     continue
-                ident = str(item.get('id') or '').lower()
-                win = _safe_int((item.get('limit') or {}).get('context'))
-                if ident and win:
+                ident = str(item.get('id') or '').strip().lower()
+                win = _safe_int(
+                    (item.get('limit') or {}).get('context')
+                    or item.get('context_length')
+                    or item.get('inputTokenLimit')
+                    or item.get('contextWindow')
+                )
+                if ident and win and win >= 4_096:
                     mapping[ident] = win
+                    stripped = _strip_model_prefix(ident).lower()
+                    if stripped:
+                        mapping.setdefault(stripped, win)
             cached = (mtime, mapping)
             _CATALOG_WINDOW_CACHE[str(path)] = cached
-        if needle in cached[1]:
-            return cached[1][needle]
+        hit = cached[1].get(raw_needle) or cached[1].get(needle)
+        if hit:
+            return hit
+    return None
+
+
+def _ollama_local_context_window(root, model):
+    """Read real local num_ctx / context_length from Ollama manifest & blobs (zero network)."""
+    if not model:
+        return None
+    raw = str(model).strip()
+    if not raw or raw == '—':
+        return None
+    if ':' in raw:
+        repo, tag = raw.rsplit(':', 1)
+    else:
+        repo, tag = raw, 'latest'
+    if '/' not in repo:
+        repo_paths = (Path('registry.ollama.ai') / 'library' / repo / tag, Path(repo) / tag)
+    else:
+        parts = repo.split('/')
+        repo_paths = (
+            Path('registry.ollama.ai').joinpath(*parts, tag),
+            Path(*parts, tag),
+        )
+    manifests_root = Path(root) / 'models' / 'manifests'
+    blobs_root = Path(root) / 'models' / 'blobs'
+    manifest_path = None
+    for rel in repo_paths:
+        cand = manifests_root / rel
+        if cand.is_file():
+            manifest_path = cand
+            break
+    if manifest_path is None:
+        return None
+    try:
+        mtime = manifest_path.stat().st_mtime
+    except OSError:
+        return None
+    cache_key = ('ollama_manifest', str(manifest_path))
+    with _PI_WINDOW_LOCK:
+        entry = _PI_WINDOW_CACHE.get(cache_key)
+        if entry is not None and entry[0] == mtime:
+            return entry[1]
+    ctx = None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        manifest = {}
+    if isinstance(manifest, dict):
+        # 1) Explicit Modelfile PARAMETER num_ctx stored in params layer
+        for layer in manifest.get('layers') or []:
+            if not isinstance(layer, dict):
+                continue
+            if str(layer.get('mediaType') or '') == 'application/vnd.ollama.image.params':
+                digest = str(layer.get('digest') or '').replace(':', '-')
+                blob = blobs_root / digest if digest else None
+                if blob and blob.is_file():
+                    try:
+                        params = json.loads(blob.read_text(encoding='utf-8-sig'))
+                    except (OSError, ValueError):
+                        params = {}
+                    raw_ctx = params.get('num_ctx') if isinstance(params, dict) else None
+                    if isinstance(raw_ctx, list) and raw_ctx:
+                        raw_ctx = raw_ctx[-1]
+                    val = _safe_int(raw_ctx)
+                    if val and val >= 1024:
+                        ctx = val
+                        break
+        # 2) Config blob metadata if present
+        if ctx is None and isinstance(manifest.get('config'), dict):
+            digest = str(manifest['config'].get('digest') or '').replace(':', '-')
+            blob = blobs_root / digest if digest else None
+            if blob and blob.is_file():
+                try:
+                    cfg = json.loads(blob.read_text(encoding='utf-8-sig'))
+                except (OSError, ValueError):
+                    cfg = {}
+                val = _extract_dict_context_window(cfg)
+                if val:
+                    ctx = val
+    with _PI_WINDOW_LOCK:
+        _PI_WINDOW_CACHE[cache_key] = (mtime, ctx)
+    return ctx
+
+
+def _read_yaml_context_window(path):
+    """Extract explicit contextWindow / context_window / maxContextTokens from a YAML file."""
+    try:
+        text = Path(path).read_text(encoding='utf-8-sig', errors='replace')
+    except OSError:
+        return None
+    for pat in (
+        r'(?im)^\s*(?:contextWindow|context_window|model_context_window|maxContextTokens|max_context_tokens|max_context_size)\s*:\s*(\d+)',
+    ):
+        m = re.search(pat, text)
+        if m:
+            val = _safe_int(m.group(1))
+            if val and val >= 4_096:
+                return val
     return None
 
 
 def _local_config_model_window(adapter, model):
-    if not model:
+    """Read real context window strictly from the client's own local config files."""
+    if not model or str(model).strip() == '—' or adapter is None:
         return None
     root = adapter.data_root
+    akey = getattr(adapter, 'key', '')
+    raw_needle = str(model).strip().lower()
     needle = _strip_model_prefix(model).lower()
-    key = (adapter.key, str(root))
-    if adapter.key == 'pi':
+    if akey in ('pi', 'step'):
         return pi_model_window(root, model)
-    if adapter.key == 'kimi':
-        path = root / 'config.toml'
-    elif adapter.key in ('workbuddy', 'workbuddy-ai', 'codebuddy'):
-        path = root / 'models.json'
-    elif adapter.key in ('qoder', 'claude'):
-        path = root / 'settings.json'
+    if akey == 'ollama':
+        return _ollama_local_context_window(root, model)
+    if akey == 'claude':
+        bracket_win = _parse_model_context_bracket(model)
+        if bracket_win:
+            return bracket_win
+
+    # Gather candidate config files with mtime fingerprint for safe cache invalidation
+    if akey == 'kimi':
+        paths = (root / 'config.toml',)
+    elif akey == 'codex':
+        paths = (root / 'config.toml',)
+    elif akey in ('workbuddy', 'workbuddy-ai', 'codebuddy'):
+        paths = (root / 'models.json', root / 'settings.json')
+    elif akey == 'qoder':
+        paths = (root / 'settings.json',)
+    elif akey == 'claude':
+        paths = (root / 'settings.json', root / 'settings.local.json')
+    elif akey in ('opencode', 'phanthy'):
+        cand = [root / 'opencode.json', root / 'opencode.jsonc']
+        if adapter.root is None:
+            cand.extend([
+                Path.home() / '.config' / 'opencode' / 'opencode.json',
+                Path.home() / '.config' / 'opencode' / 'opencode.jsonc',
+            ])
+        paths = tuple(cand)
+    elif akey == 'antigravity':
+        paths = (
+            root / 'settings.json',
+            root / 'config.json',
+            root.parent / 'config' / 'config.json',
+        )
+    elif akey in ('dsh', 'dsh-tauri', 'dsh-tui'):
+        paths = (root / 'settings.yaml', root / 'settings.yaml.imported')
     else:
+        paths = (
+            root / 'models.json',
+            root / 'settings.json',
+            root / 'config.json',
+            root / 'config.toml',
+            root / 'v2' / 'provider_config.json',
+            root / 'v2' / 'setting.json',
+        )
+
+    existing = []
+    stamp = []
+    for p in paths:
+        try:
+            st = p.stat()
+            existing.append(p)
+            stamp.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    if not existing:
         return None
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return None
+    stamp_key = tuple(stamp)
+    cache_key = (akey, str(root))
     with _PI_WINDOW_LOCK:
-        entry = _PI_WINDOW_CACHE.get(key)
-        if entry is None or entry[0] != mtime:
+        entry = _PI_WINDOW_CACHE.get(cache_key)
+        if entry is None or entry[0] != stamp_key:
             windows = {}
-            if adapter.key == 'kimi':
+            explicit_default = None
+            if akey == 'kimi':
                 try:
-                    raw_toml = path.read_text(encoding='utf-8-sig', errors='replace')
+                    raw_toml = existing[0].read_text(encoding='utf-8-sig', errors='replace')
                 except OSError:
                     raw_toml = ''
                 cur_alias = ''
@@ -639,66 +849,473 @@ def _local_config_model_window(adapter, model):
                         elif s.startswith('max_context_size ='):
                             cur_ctx = _safe_int(s.split('=', 1)[1].strip())
                 _flush_kimi()
-                data = {}
-            else:
+            elif akey == 'codex':
                 try:
-                    data = json.loads(path.read_text(encoding='utf-8-sig'))
-                except (OSError, ValueError):
-                    data = {}
-            if adapter.key in ('workbuddy', 'workbuddy-ai', 'codebuddy'):
-                items = data if isinstance(data, list) else (data.get('models') if isinstance(data, dict) else [])
-                for item in items or []:
-                    if isinstance(item, dict):
-                        ident = _strip_model_prefix(item.get('id')).lower()
-                        win = _safe_int(item.get('maxInputTokens') or item.get('contextWindow'))
-                        if ident and win:
-                            windows[ident] = win
-            elif adapter.key == 'qoder' and isinstance(data, dict):
-                for prov in (data.get('providers') or {}).values():
-                    if not isinstance(prov, dict):
+                    raw_toml = existing[0].read_text(encoding='utf-8-sig', errors='replace')
+                except OSError:
+                    raw_toml = ''
+                cfg_model = ''
+                top_ctx = None
+                compact_ctx = None
+                in_section = False
+                for line in raw_toml.splitlines():
+                    s = line.split('#', 1)[0].strip()
+                    if not s:
                         continue
-                    for item in prov.get('models') or []:
-                        if isinstance(item, dict):
-                            ident = _strip_model_prefix(item.get('model') or item.get('id')).lower()
-                            win = _safe_int(item.get('contextWindow') or item.get('maxInputTokens'))
-                            if ident and win:
-                                windows[ident] = win
-            elif adapter.key == 'claude' and isinstance(data, dict):
-                env = data.get('env') or {}
-                default_win = _safe_int(env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS'))
-                if default_win:
-                    windows['__default__'] = default_win
-                for opt in ((data.get('modelPicker') or {}).get('options') or []):
-                    if not isinstance(opt, dict):
+                    if s.startswith('['):
+                        in_section = True
                         continue
-                    ident = _strip_model_prefix(opt.get('model')).lower()
-                    desc = str(opt.get('description') or '')
-                    m = re.search(r'(\d+(?:\.\d+)?)\s*([kKmM])\s*ctx', desc)
-                    if ident and m:
-                        num = float(m.group(1))
-                        mult = 1_000_000 if m.group(2).lower() == 'm' else 1_000
-                        windows[ident] = int(round(num * mult))
-            entry = (mtime, windows)
-            _PI_WINDOW_CACHE[key] = entry
+                    if not in_section and '=' in s:
+                        k, v = [part.strip() for part in s.split('=', 1)]
+                        if k == 'model':
+                            cfg_model = v.strip('"\'')
+                        elif k == 'model_context_window':
+                            val = _safe_int(v.strip('"\''))
+                            if val and val >= 4_096:
+                                top_ctx = val
+                        elif k == 'model_auto_compact_token_limit':
+                            val = _safe_int(v.strip('"\''))
+                            if val and val >= 4_096:
+                                compact_ctx = val
+                chosen = top_ctx or compact_ctx
+                if chosen:
+                    explicit_default = chosen
+                    if cfg_model:
+                        windows[cfg_model.lower()] = chosen
+                        windows[_strip_model_prefix(cfg_model).lower()] = chosen
+            elif akey in ('workbuddy', 'workbuddy-ai', 'codebuddy'):
+                for p in existing:
+                    data = _read_json_lenient(p)
+                    if p.name == 'models.json':
+                        items = data if isinstance(data, list) else (data.get('models') if isinstance(data, dict) else [])
+                        for item in items or []:
+                            if isinstance(item, dict):
+                                ident = _strip_model_prefix(item.get('id')).lower()
+                                win = _safe_int(item.get('maxInputTokens') or item.get('contextWindow'))
+                                if ident and win:
+                                    windows[ident] = win
+                    elif isinstance(data, dict):
+                        win = _extract_dict_context_window(data)
+                        if win:
+                            explicit_default = win
+            elif akey == 'qoder':
+                data = _read_json_lenient(existing[0])
+                if isinstance(data, dict):
+                    for prov in (data.get('providers') or {}).values():
+                        if not isinstance(prov, dict):
+                            continue
+                        for item in prov.get('models') or []:
+                            if isinstance(item, dict):
+                                ident = _strip_model_prefix(item.get('model') or item.get('id')).lower()
+                                win = _safe_int(item.get('contextWindow') or item.get('maxInputTokens'))
+                                if ident and win:
+                                    windows[ident] = win
+            elif akey == 'claude':
+                # Base settings.json first, then settings.local.json overrides it.
+                for p in existing:
+                    data = _read_json_lenient(p)
+                    if not isinstance(data, dict):
+                        continue
+                    env = data.get('env') or {}
+                    env_win = _safe_int(env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS'))
+                    if env_win and env_win >= 4_096:
+                        explicit_default = env_win
+                    cfg_win = _extract_dict_context_window(data)
+                    if cfg_win and not env_win:
+                        explicit_default = explicit_default or cfg_win
+                    for opt in ((data.get('modelPicker') or {}).get('options') or []):
+                        if not isinstance(opt, dict):
+                            continue
+                        ident = _strip_model_prefix(opt.get('model')).lower()
+                        desc = str(opt.get('description') or '')
+                        m = re.search(r'(\d+(?:\.\d+)?)\s*([kKmM])\s*ctx', desc)
+                        if ident and m:
+                            num = float(m.group(1))
+                            mult = 1_000_000 if m.group(2).lower() == 'm' else 1_000
+                            windows[ident] = int(round(num * mult))
+            elif akey in ('opencode', 'phanthy'):
+                for p in existing:
+                    data = _read_json_lenient(p)
+                    if not isinstance(data, dict):
+                        continue
+                    top_win = _extract_dict_context_window(data)
+                    if top_win and explicit_default is None:
+                        explicit_default = top_win
+                    provs = data.get('provider') or data.get('providers') or {}
+                    if isinstance(provs, dict):
+                        for prov_key, prov in provs.items():
+                            if not isinstance(prov, dict):
+                                continue
+                            models_obj = prov.get('models')
+                            if isinstance(models_obj, dict):
+                                for mid, mcfg in models_obj.items():
+                                    if not isinstance(mcfg, dict):
+                                        continue
+                                    win = _extract_dict_context_window(mcfg)
+                                    if win:
+                                        full_id = f'{prov_key}/{mid}'.lower()
+                                        windows.setdefault(full_id, win)
+                                        windows.setdefault(str(mid).lower(), win)
+                                        windows.setdefault(_strip_model_prefix(mid).lower(), win)
+                            elif isinstance(models_obj, list):
+                                for mcfg in models_obj:
+                                    if not isinstance(mcfg, dict):
+                                        continue
+                                    mid = str(mcfg.get('id') or mcfg.get('model') or '').strip()
+                                    win = _extract_dict_context_window(mcfg)
+                                    if mid and win:
+                                        windows.setdefault(mid.lower(), win)
+                                        windows.setdefault(_strip_model_prefix(mid).lower(), win)
+            elif akey == 'antigravity':
+                for p in existing:
+                    data = _read_json_lenient(p)
+                    if not isinstance(data, dict):
+                        continue
+                    us = data.get('userSettings') if isinstance(data.get('userSettings'), dict) else {}
+                    win = _extract_dict_context_window(us) or _extract_dict_context_window(data)
+                    if win and explicit_default is None:
+                        explicit_default = win
+                    for container in (data.get('models'), us.get('models')):
+                        if isinstance(container, dict):
+                            for mid, mcfg in container.items():
+                                mwin = _extract_dict_context_window(mcfg) if isinstance(mcfg, dict) else _safe_int(mcfg)
+                                if mwin and mwin >= 4_096:
+                                    windows.setdefault(str(mid).lower(), mwin)
+                                    windows.setdefault(_strip_model_prefix(mid).lower(), mwin)
+                        elif isinstance(container, list):
+                            for mcfg in container:
+                                if isinstance(mcfg, dict):
+                                    mid = str(mcfg.get('id') or mcfg.get('model') or '').strip()
+                                    mwin = _extract_dict_context_window(mcfg)
+                                    if mid and mwin:
+                                        windows.setdefault(mid.lower(), mwin)
+                                        windows.setdefault(_strip_model_prefix(mid).lower(), mwin)
+            elif akey in ('dsh', 'dsh-tauri', 'dsh-tui'):
+                for p in existing:
+                    win = _read_yaml_context_window(p)
+                    if win:
+                        explicit_default = win
+                        break
+            else:
+                for p in existing:
+                    if p.suffix.lower() == '.toml':
+                        try:
+                            raw_t = p.read_text(encoding='utf-8-sig', errors='replace')
+                        except OSError:
+                            raw_t = ''
+                        m_c = re.search(r'(?im)^\s*(?:model_context_window|context_window|max_context_size)\s*=\s*(\d+)', raw_t)
+                        if m_c:
+                            val = _safe_int(m_c.group(1))
+                            if val and val >= 4_096 and explicit_default is None:
+                                explicit_default = val
+                        continue
+                    data = _read_json_lenient(p)
+                    if isinstance(data, list):
+                        for item in data:
+                            if isinstance(item, dict):
+                                ident = _strip_model_prefix(item.get('id') or item.get('model')).lower()
+                                win = _extract_dict_context_window(item)
+                                if ident and win:
+                                    windows.setdefault(ident, win)
+                    elif isinstance(data, dict):
+                        win = _extract_dict_context_window(data)
+                        if win and explicit_default is None:
+                            explicit_default = win
+                        cfg_obj = data.get('config')
+                        if isinstance(cfg_obj, dict):
+                            cwin = _extract_dict_context_window(cfg_obj)
+                            if cwin and explicit_default is None:
+                                explicit_default = cwin
+                        for item in (data.get('models') if isinstance(data.get('models'), list) else []):
+                            if isinstance(item, dict):
+                                ident = _strip_model_prefix(item.get('id') or item.get('model')).lower()
+                                mwin = _extract_dict_context_window(item)
+                                if ident and mwin:
+                                    windows.setdefault(ident, mwin)
+            if explicit_default:
+                windows['__explicit__'] = explicit_default
+            entry = (stamp_key, windows)
+            _PI_WINDOW_CACHE[cache_key] = entry
         windows = entry[1]
-    return windows.get(needle) or windows.get('__default__')
+    # For Claude, explicit CLAUDE_CODE_MAX_CONTEXT_TOKENS takes precedence over static modelPicker descriptions.
+    if akey == 'claude' and windows.get('__explicit__'):
+        return windows['__explicit__']
+    return windows.get(raw_needle) or windows.get(needle) or windows.get('__explicit__')
+
+
+def _parse_context_override(raw, base_window=None):
+    """Parse an explicit token count ('524288', '512k', '1m') or percentage ('100%') against a real base window."""
+    text = str(raw or '').strip().lower()
+    if not text:
+        return None
+    m_pct = re.fullmatch(r'(\d+(?:\.\d+)?)\s*%', text)
+    if m_pct and base_window:
+        pct = float(m_pct.group(1))
+        if 5.0 <= pct <= 100.0:
+            return int(round(base_window * pct / 100.0))
+    m_num = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([km])?', text)
+    if m_num:
+        num = float(m_num.group(1))
+        unit = m_num.group(2)
+        mult = 1_048_576 if unit == 'm' else (1_024 if unit == 'k' else 1)
+        val = int(round(num * mult))
+        if val >= 4_096:
+            return val
+    return None
+
+
+def _env_context_window(adapter, model, base_window=None):
+    """Read explicit environment-variable context limits set for the client."""
+    akey = getattr(adapter, 'key', '') if adapter is not None else ''
+    if akey == 'antigravity':
+        return _parse_context_override(os.environ.get('AGY_CLI_AUTO_COMPACT_OVERRIDE'), base_window)
+    if akey == 'ollama':
+        return _parse_context_override(os.environ.get('OLLAMA_CONTEXT_LENGTH'), base_window)
+    if akey == 'claude':
+        return _parse_context_override(os.environ.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS'), base_window)
+    if akey == 'codex':
+        return _parse_context_override(os.environ.get('CODEX_MODEL_CONTEXT_WINDOW'), base_window)
+    return None
+
+
+def resolve_context_window(
+    adapter,
+    model,
+    *,
+    cwd=None,
+    cmdline_window=None,
+    ctx_store=None,
+    endpoint=None,
+    allow_runtime=False,
+    current_input=0,
+    provider='',
+):
+    """Resolve real context window & provenance strictly from verified local/runtime/observed signals.
+
+    Never fabricates a limit from hardcoded per-model or per-adapter lookup tables.
+    Returns ``(window_int_or_None, source_key)``.
+    """
+    if not model or str(model).strip() == '—':
+        return None, 'unknown'
+    akey = getattr(adapter, 'key', '') if adapter is not None else ''
+    data_root = getattr(adapter, 'data_root', None) if adapter is not None else None
+    allow_user_cache = getattr(adapter, 'root', None) is None if adapter is not None else False
+
+    cmd_win = CWS._safe_window_int(cmdline_window)
+    if cmd_win:
+        return cmd_win, 'runtime'
+
+    if allow_runtime and (akey == 'ollama' or (endpoint and CWS._is_loopback_url(endpoint))):
+        rt_win, _rt_detail = CWS.query_local_runtime_window(akey, model, endpoint=endpoint)
+        if rt_win:
+            return rt_win, 'runtime'
+
+    proj_win = CWS.read_project_context_window(akey, cwd, model) if cwd else None
+    cfg_win = _local_config_model_window(adapter, model)
+    if not cfg_win and akey in ('opencode', 'phanthy'):
+        cfg_win = CWS.read_opencode_local_catalog_window(
+            data_root, model, provider=provider, allow_user_cache=allow_user_cache,
+        )
+    cat_win = _catalog_model_window(model)
+    stored_win, stored_src, _stored_meta = (
+        ctx_store.resolve_stored(akey, model, endpoint_url=endpoint, current_input=current_input)
+        if ctx_store is not None
+        else (None, 'unknown', {})
+    )
+
+    base_for_env = proj_win or cfg_win or cat_win or stored_win
+    env_win = _env_context_window(adapter, model, base_window=base_for_env)
+
+    candidates = []
+    if env_win:
+        candidates.append((CONTEXT_WINDOW_SOURCE_RANK['env'], 10, env_win, 'env'))
+    if proj_win:
+        candidates.append((CONTEXT_WINDOW_SOURCE_RANK['config'], 9, proj_win, 'config'))
+    if cfg_win:
+        candidates.append((CONTEXT_WINDOW_SOURCE_RANK['config'], 8, cfg_win, 'config'))
+    if stored_win and stored_src != 'unknown':
+        tie = 7 if stored_src in ('probed', 'error_limit') else (6 if stored_src == 'user_override' else 5)
+        candidates.append((CONTEXT_WINDOW_SOURCE_RANK.get(stored_src, 0), tie, stored_win, stored_src))
+    if cat_win:
+        candidates.append((CONTEXT_WINDOW_SOURCE_RANK['endpoint'], 4, cat_win, 'endpoint'))
+
+    if not candidates:
+        return None, 'unknown'
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    _, _, best_win, best_src = candidates[0]
+    return best_win, best_src
+
+
+def inspect_context_window_provenance(
+    adapter,
+    model,
+    *,
+    session_state=None,
+    cwd=None,
+    cmdline_window=None,
+    ctx_store=None,
+    endpoint=None,
+    allow_runtime=False,
+    provider='',
+):
+    """Build a transparent 7-layer provenance report for the Context Window Calibration UI."""
+    akey = getattr(adapter, 'key', '') if adapter is not None else ''
+    data_root = getattr(adapter, 'data_root', None) if adapter is not None else None
+    allow_user_cache = getattr(adapter, 'root', None) is None if adapter is not None else False
+    model_str = str(model or '').strip()
+
+    log_win = None
+    cur_input = 0
+    if isinstance(session_state, dict):
+        cur_input = int(session_state.get('last_input_tokens') or 0)
+        if session_state.get('context_window_source') == 'log' and session_state.get('context_window'):
+            log_win = int(session_state['context_window'])
+    elif session_state is not None:
+        cur_input = int(max(getattr(session_state, 'last_input_tokens', 0), getattr(session_state, '_model_peak_input', 0)))
+        if getattr(session_state, '_explicit_context_window', False) and getattr(session_state, 'context_window', None):
+            log_win = int(session_state.context_window)
+
+    cmd_win = CWS._safe_window_int(cmdline_window)
+    rt_win, rt_detail = (
+        CWS.query_local_runtime_window(akey, model_str, endpoint=endpoint)
+        if (allow_runtime and model_str and model_str != '—' and (akey == 'ollama' or (endpoint and CWS._is_loopback_url(endpoint))))
+        else (None, '')
+    )
+    runtime_win = cmd_win or rt_win
+    runtime_note = (
+        f'进程命令行参数指定 {cmd_win:,}' if cmd_win
+        else (f'{rt_detail}（{rt_win:,}）' if rt_win else ('本机未检测到活跃本地推理运行态或进程参数' if akey == 'ollama' or endpoint else '当前客户端启动参数未携带窗口上限'))
+    )
+
+    proj_win = CWS.read_project_context_window(akey, cwd, model_str) if (cwd and model_str and model_str != '—') else None
+    cfg_win = _local_config_model_window(adapter, model_str) if (model_str and model_str != '—') else None
+    if not cfg_win and akey in ('opencode', 'phanthy') and model_str and model_str != '—':
+        cfg_win = CWS.read_opencode_local_catalog_window(
+            data_root, model_str, provider=provider, allow_user_cache=allow_user_cache,
+        )
+    cat_win = _catalog_model_window(model_str) if (model_str and model_str != '—') else None
+
+    stored_win, stored_src, meta = (
+        ctx_store.resolve_stored(akey, model_str, endpoint_url=endpoint, current_input=cur_input)
+        if (ctx_store is not None and model_str and model_str != '—')
+        else (None, 'unknown', {'peakInputTokens': cur_input})
+    )
+    base_for_env = proj_win or cfg_win or cat_win or stored_win
+    env_win = _env_context_window(adapter, model_str, base_window=base_for_env) if (model_str and model_str != '—') else None
+
+    if log_win:
+        resolved_win, resolved_src = log_win, 'log'
+    else:
+        resolved_win, resolved_src = resolve_context_window(
+            adapter, model_str, cwd=cwd, cmdline_window=cmdline_window,
+            ctx_store=ctx_store, endpoint=endpoint, allow_runtime=allow_runtime,
+            current_input=cur_input, provider=provider,
+        )
+
+    eff_ep_win = meta.get('endpointWindow') or cat_win
+    eff_ep_host = meta.get('endpointHost') or ('model-catalog.json' if cat_win else '')
+    peak_tokens = max(int(meta.get('peakInputTokens') or 0), cur_input)
+
+    layers = [
+        {
+            'key': 'log',
+            'label': '日志直接上报',
+            'value': log_win,
+            'matched': bool(log_win),
+            'active': resolved_src == 'log',
+            'detail': f'会话日志直接携带上限 {log_win:,}' if log_win else '该客户端会话日志未包含上下文上限字段',
+        },
+        {
+            'key': 'runtime',
+            'label': '运行态与进程参数',
+            'value': runtime_win,
+            'matched': bool(runtime_win),
+            'active': resolved_src == 'runtime',
+            'detail': runtime_note,
+        },
+        {
+            'key': 'config',
+            'label': '环境变量与本地配置',
+            'value': env_win or proj_win or cfg_win,
+            'matched': bool(env_win or proj_win or cfg_win),
+            'active': resolved_src in ('env', 'config'),
+            'detail': (
+                f'命中环境变量设置 {env_win:,}' if env_win
+                else (f'命中项目工作区配置 {proj_win:,}' if proj_win
+                      else (f'命中客户端本地配置/缓存 {cfg_win:,}' if cfg_win
+                            else '客户端默认配置与环境变量未显式设置上下文上限'))
+            ),
+        },
+        {
+            'key': 'error_limit',
+            'label': '超限报错 / 主动实测',
+            'value': meta.get('probedWindow') or meta.get('errorWindow'),
+            'matched': bool(meta.get('probedWindow') or meta.get('errorWindow')),
+            'active': resolved_src in ('probed', 'error_limit'),
+            'detail': (
+                f'主动探测实测 {meta["probedWindow"]:,}' if meta.get('probedWindow')
+                else (f'从历史 400 超限报错提取 {meta["errorWindow"]:,}' if meta.get('errorWindow')
+                      else '尚未观测到上游上下文超限报错或主动实测记录')
+            ),
+        },
+        {
+            'key': 'endpoint',
+            'label': '接口 /models 目录',
+            'value': eff_ep_win,
+            'matched': bool(eff_ep_win),
+            'active': resolved_src == 'endpoint',
+            'detail': (
+                f'来自接口目录（{eff_ep_host}）：{eff_ep_win:,}' if eff_ep_win
+                else ('该客户端未配置开放 HTTP 端点目录，或目录未返回 context_length' if not endpoint
+                      else '尚未拉取该端点的 /models 元数据目录')
+            ),
+        },
+        {
+            'key': 'compaction',
+            'label': '历史自动压缩观测',
+            'value': meta.get('compactWindow'),
+            'matched': bool(meta.get('compactWindow')),
+            'active': resolved_src == 'compaction',
+            'detail': (
+                f'跨会话观测到自动压缩触发点 {meta["compactWindow"]:,}（累计 {meta.get("compactSamples", 1)} 次）'
+                if meta.get('compactWindow')
+                else (f'尚未触发自动压缩；本机历史会话实测安全峰值 ≥ {peak_tokens:,}' if peak_tokens > 0
+                      else '尚未观测到压缩事件')
+            ),
+        },
+        {
+            'key': 'user_override',
+            'label': '用户手动校准',
+            'value': meta.get('overrideWindow'),
+            'matched': bool(meta.get('overrideWindow')),
+            'active': resolved_src == 'user_override',
+            'detail': (
+                f'已保存手动校准 {meta["overrideWindow"]:,}' + (f'（{meta["overrideNote"]}）' if meta.get('overrideNote') else '')
+                if meta.get('overrideWindow')
+                else '未设置手动校准（可在下方填入已知容量，优先级低于日志与本地配置）'
+            ),
+        },
+    ]
+
+    return {
+        'agent': akey,
+        'model': model_str,
+        'resolvedWindow': resolved_win,
+        'resolvedSource': resolved_src,
+        'resolvedLabel': CWS.source_label(resolved_src),
+        'semantic': CWS.source_semantic(resolved_src),
+        'observedPeakInput': peak_tokens or None,
+        'overrideWindow': meta.get('overrideWindow'),
+        'overrideNote': meta.get('overrideNote') or '',
+        'endpoint': endpoint or '',
+        'layers': layers,
+    }
 
 
 def infer_context_window(adapter, model):
-    """Best-effort read-only context window lookup from local config, catalog, or model family."""
-    if not model or str(model).strip() == '—':
-        return None
-    win = _local_config_model_window(adapter, model)
-    if win:
-        return win
-    win = _catalog_model_window(model)
-    if win:
-        return win
-    low = _strip_model_prefix(model).lower()
-    for prefix, limit in _KNOWN_FAMILY_WINDOWS:
-        if low.startswith(prefix):
-            return limit
-    return None
+    """Backwards-compatible wrapper returning only the real resolved context window (or None)."""
+    win, _src = resolve_context_window(adapter, model)
+    return win
 
 
 def pi_model_window(root, model):
@@ -985,7 +1602,8 @@ def _psutil_processes(adapters):
             wanted.setdefault(name.lower(), []).append(adapter)
     found = {adapter.key: {'running': False, 'pids': [], 'main_pid': None,
                            'exe': None, 'exes': [], 'started_at': None,
-                           'session_ids': set(), 'user_data_dirs': []} for adapter in adapters}
+                           'session_ids': set(), 'user_data_dirs': [],
+                           'cmdline_window': None} for adapter in adapters}
     try:
         iterator = psutil.process_iter(['pid', 'name', 'cmdline', 'create_time', 'exe'])
     except Exception:
@@ -1017,6 +1635,9 @@ def _psutil_processes(adapters):
                         entry['exes'].append(script_arg)
                     if udd and udd not in entry['user_data_dirs']:
                         entry['user_data_dirs'].append(udd)
+                    cmd_win = CWS.extract_cmdline_context_window(adapter.key, cmdline)
+                    if cmd_win and not entry.get('cmdline_window'):
+                        entry['cmdline_window'] = cmd_win
                     for match in _SESSION_ID.findall(joined):
                         entry['session_ids'].add(match.lower())
                     if entry['main_pid'] is None or (info.get('pid') or 0) < entry['main_pid']:
@@ -1036,6 +1657,9 @@ def _psutil_processes(adapters):
                     entry['exes'].append(exe)
                 if udd and udd not in entry['user_data_dirs']:
                     entry['user_data_dirs'].append(udd)
+                cmd_win = CWS.extract_cmdline_context_window(adapter.key, cmdline)
+                if cmd_win and not entry.get('cmdline_window'):
+                    entry['cmdline_window'] = cmd_win
                 for match in _SESSION_ID.findall(joined):
                     entry['session_ids'].add(match.lower())
                 # Electron main processes for these three products are launched with
@@ -1064,7 +1688,8 @@ def _tasklist_processes(adapters):
     import subprocess
     found = {adapter.key: {'running': False, 'pids': [], 'main_pid': None,
                            'exe': None, 'exes': [], 'started_at': None,
-                           'session_ids': set(), 'user_data_dirs': []} for adapter in adapters}
+                           'session_ids': set(), 'user_data_dirs': [],
+                           'cmdline_window': None} for adapter in adapters}
     pid_cache = {}
     for adapter in adapters:
         for name in adapter.process_names:
@@ -1558,17 +2183,19 @@ def _doubao_read_frontend_lifecycle(user_data_dir, conversation_id):
 class SessionState:
     """One session journal, normalized into a UI-ready snapshot."""
 
-    def __init__(self, adapter, path, project='', session_id=''):
+    def __init__(self, adapter, path, project='', session_id='', ctx_store=None):
         self.adapter = adapter
         self.path = Path(path)
         self.project = project
         self.session_id = (session_id or self.path.stem).lower()
+        self._ctx_store = ctx_store
         self.cwd = ''
         self.title = ''
         self.model = ''
         self.request_model = ''
         self.effort = ''
         self.context_window = None
+        self.context_window_source = 'unknown'
         self.live_params = {}
         self.turns = 0
         self.prompts = 0
@@ -1580,6 +2207,8 @@ class SessionState:
         self.tools = deque(maxlen=600)
         self.events = deque(maxlen=220)
         self.usage_history = deque(maxlen=400)
+        # Per-request observed context prompt tokens (ts, tokens, ratio_override).
+        self.context_history = deque(maxlen=200)
         # Per-request model generation speed: output tokens divided by the
         # wall time of that request group (first event after the previous
         # request/tool result -> usage stamp).  Kept apart from
@@ -1602,6 +2231,14 @@ class SessionState:
         self._kimi_last_usage_out = None
         self._last_model_for_window = ''
         self._explicit_context_window = False
+        self._model_peak_input = 0
+        self._observed_compact_ceiling = None
+        self._observed_error_window = None
+        self._ratio_implied_samples = deque(maxlen=6)
+        self._sawtooth_prev_input = 0
+        self._sawtooth_climb_steps = 0
+        self._compaction_count = 0
+        self._last_compaction_at = None
         # True between a tool result / user turn and the next model output
         # event: the model is generating even though the journal is silent.
         self.generating = False
@@ -1727,12 +2364,32 @@ class SessionState:
         if t_status != 'cancelled':
             self.api_errors += 1
             self.errors += 1
+        err_limit = CWS.extract_error_context_limit(raw_err)
+        if err_limit:
+            self._observed_error_window = err_limit
+            if self._ctx_store is not None and self.model:
+                self._ctx_store.record_error_limit(self.adapter.key, self.model, err_limit, observed_at=ts)
         prefix = f'[{err_code}] ' if err_code and err_code not in ('error', 'cancelled', 'timeout') and err_code not in self.turn_error else ''
         self._event('error', ts, text=preview(f'{prefix}{self.turn_error}', 240))
 
+    def _record_compaction(self, pre_tokens, ts, *, emit_event=True):
+        pre_cp = max(0, int(pre_tokens or 0))
+        if pre_cp >= CWS.MIN_COMPACTION_OBSERVATION:
+            self._observed_compact_ceiling = max(self._observed_compact_ceiling or 0, pre_cp)
+            self._model_peak_input = max(self._model_peak_input, pre_cp)
+            if not self.context_history or self.context_history[-1][1] != pre_cp:
+                self.context_history.append((float(ts), int(pre_cp), None))
+            if self._ctx_store is not None and self.model:
+                self._ctx_store.record_compaction(self.adapter.key, self.model, pre_cp, observed_at=ts)
+        self._compaction_count += 1
+        self._last_compaction_at = ts
+        if emit_event:
+            note = f'上下文自动压缩（压缩前 {pre_cp:,} token）' if pre_cp else '上下文压缩'
+            self._event('compact', ts, text=note)
+
     # -------------------------------------------------------------- ingestion
     def reset(self):
-        self.__init__(self.adapter, self.path, self.project, self.session_id)
+        self.__init__(self.adapter, self.path, self.project, self.session_id, ctx_store=self._ctx_store)
 
     def read_new(self):
         try:
@@ -1954,6 +2611,7 @@ class SessionState:
             if window:
                 self.context_window = window
                 self._explicit_context_window = True
+                self.context_window_source = 'log'
             if event.get('maxOutputTokens'):
                 self.live_params['max_output_tokens'] = _safe_int(event.get('maxOutputTokens'))
             if event.get('temperature') is not None:
@@ -2025,6 +2683,17 @@ class SessionState:
                     self._start_tool(ident, part.get('name'),
                                      tool_detail(part.get('input')), ts)
             return
+        if kind == 'system' and event.get('subtype') in ('compact_boundary', 'compact', 'microcompact_boundary'):
+            self.generating = False
+            meta = event.get('compactMetadata') or event.get('compact_metadata') or {}
+            pre_tok = _safe_int(
+                (meta.get('preTokens') if isinstance(meta, dict) else None)
+                or (meta.get('pre_tokens') if isinstance(meta, dict) else None)
+                or event.get('preTokens')
+                or event.get('pre_tokens')
+            ) or self.last_input_tokens
+            self._record_compaction(pre_tok, ts)
+            return
         if kind == 'system' and event.get('subtype') in ('error', 'api_error'):
             self.generating = False
             raw_err = event.get('error') if event.get('error') is not None else event.get('message')
@@ -2067,6 +2736,7 @@ class SessionState:
             if win:
                 self.context_window = win
                 self._explicit_context_window = True
+                self.context_window_source = 'log'
             return
         if kind == 'message':
             role = event.get('role')
@@ -2180,6 +2850,11 @@ class SessionState:
         if model:
             self.model = str(model)
             self._set_request_model(model)
+        explicit_ctx = _extract_dict_context_window(event) or _extract_dict_context_window(data)
+        if explicit_ctx:
+            self.context_window = explicit_ctx
+            self._explicit_context_window = True
+            self.context_window_source = 'log'
         role = str(event.get('role') or (msg or {}).get('role') or '').lower()
         kind_low = str(kind or '').lower()
 
@@ -2558,6 +3233,7 @@ class SessionState:
             if win:
                 self.context_window = win
                 self._explicit_context_window = True
+                self.context_window_source = 'log'
             if data.get('requestedProvider'):
                 self.live_params['provider'] = str(data['requestedProvider'])
             if data.get('api'):
@@ -2592,8 +3268,10 @@ class SessionState:
                 self.effort = str(message.get('thinkingLevel'))
             if self.context_window is None and not self._window_checked:
                 self._window_checked = True
-                self.context_window = pi_model_window(self.adapter.data_root,
-                                                      self.model)
+                cfg_win = pi_model_window(self.adapter.data_root, self.model)
+                if cfg_win:
+                    self.context_window = cfg_win
+                    self.context_window_source = 'config'
             usage = message.get('usage') or {}
             if usage:
                 # Pi reports non-cached input separately from cache reads and
@@ -2739,6 +3417,7 @@ class SessionState:
                 if win:
                     self.context_window = win
                     self._explicit_context_window = True
+                    self.context_window_source = 'log'
                 self.turns += 1
                 self.prompts += 1
                 self._codex_req_start = ts
@@ -2749,6 +3428,7 @@ class SessionState:
                 if win:
                     self.context_window = win
                     self._explicit_context_window = True
+                    self.context_window_source = 'log'
                 total_u = info.get('total_token_usage') if isinstance(info.get('total_token_usage'), dict) else {}
                 last_u = info.get('last_token_usage') if isinstance(info.get('last_token_usage'), dict) else {}
                 has_total = bool(total_u and ('input_tokens' in total_u or 'output_tokens' in total_u))
@@ -2845,6 +3525,11 @@ class SessionState:
                 self._codex_req_start = None
                 raw_err = payload.get('error') if payload.get('error') is not None else payload.get('message') or payload
                 self._record_turn_failure(raw_err, ts, raw_status=str(payload.get('status') or 'failed'))
+            elif ptype in ('context_compacted', 'compacted'):
+                pre_tok = _safe_int(
+                    payload.get('pre_tokens') or payload.get('tokens_before') or payload.get('preTokens')
+                ) or self.last_input_tokens
+                self._record_compaction(pre_tok, ts)
             elif ptype == 'turn_aborted':
                 self.generating = False
                 self._codex_req_start = None
@@ -3000,6 +3685,17 @@ class SessionState:
                 self._event('prompt', ts, text=preview(text, 200))
                 self._mark_generating(ts)
             return
+        if kind == 'system' and event.get('subtype') in ('compact_boundary', 'compact', 'microcompact_boundary'):
+            self.generating = False
+            meta = event.get('compactMetadata') or event.get('compact_metadata') or {}
+            pre_tok = _safe_int(
+                (meta.get('preTokens') if isinstance(meta, dict) else None)
+                or (meta.get('pre_tokens') if isinstance(meta, dict) else None)
+                or event.get('preTokens')
+                or event.get('pre_tokens')
+            ) or self.last_input_tokens
+            self._record_compaction(pre_tok, ts)
+            return
         if kind == 'system' and event.get('subtype') in ('error', 'api_error'):
             self.generating = False
             raw_err = event.get('error') if event.get('error') is not None else event.get('message')
@@ -3109,6 +3805,21 @@ class SessionState:
                 self._event('error', end_ts, text=text)
             if not self._agy_pending_tools:
                 self._mark_generating(end_ts)
+            return
+        if kind == 'CHECKPOINT':
+            self.generating = False
+            self._agy_last_gen = None
+            in_tok = _safe_int(event.get('input_tokens'))
+            out_tok = _safe_int(event.get('output_tokens'))
+            self.cache_observed |= event.get('cache_read_tokens') is not None
+            cache_tok = _safe_int(event.get('cache_read_tokens'))
+            total_prompt = in_tok + cache_tok
+            pre_cp = max(self.last_input_tokens, total_prompt)
+            if total_prompt or out_tok:
+                self._add_usage(f"agy:cp:{event.get('step_index') or self._seq}",
+                                total_prompt, out_tok, cache_tok, None, ts,
+                                generation_override=False, update_context=False)
+            self._record_compaction(pre_cp, ts)
             return
         if kind == 'PLANNER_RESPONSE':
             self.generating = False
@@ -3246,7 +3957,11 @@ class SessionState:
                 self.live_params['max_output_tokens'] = _safe_int(
                     cfg.get('maxTokens') or cfg.get('maxOutputTokens'))
             if cfg.get('contextWindow'):
-                self.context_window = _safe_int(cfg['contextWindow'])
+                win = _safe_int(cfg['contextWindow'])
+                if win:
+                    self.context_window = win
+                    self._explicit_context_window = True
+                    self.context_window_source = 'log'
             if cfg.get('reasoningEffort'):
                 self.effort = str(cfg['reasoningEffort'])
             if cfg.get('temperature') is not None:
@@ -3591,7 +4306,8 @@ class SessionState:
 
     def _add_usage(self, ident, input_tokens, output_tokens, cached, credit, ts,
                    ratio=None, generation_override=None,
-                   last_input_override=None, last_cached_override=None):
+                   last_input_override=None, last_cached_override=None,
+                   update_context=True):
         key = str(ident or f'usage:{self._seq}')
         if key in self._usage_keys:
             return
@@ -3601,17 +4317,48 @@ class SessionState:
         self.input_tokens += max(0, input_tokens)
         self.output_tokens += max(0, output_tokens)
         self.cached_tokens += max(0, cached)
-        if input_tokens:
-            self.last_input_tokens = max(0, input_tokens)
-        eff_in = last_input_override if (last_input_override is not None and last_input_override > 0) else input_tokens
-        eff_cached = last_cached_override if last_cached_override is not None else cached
-        if self.cache_observed and eff_in > 0:
-            self.last_usage_input_tokens = max(0, int(eff_in))
-            self.last_cached_tokens = max(0, min(int(eff_cached), self.last_usage_input_tokens))
+        if update_context:
+            eff_in = last_input_override if (last_input_override is not None and last_input_override > 0) else input_tokens
+            eff_cached = last_cached_override if last_cached_override is not None else cached
+            if eff_in:
+                cur_in = max(0, int(eff_in))
+                prev_in = self._sawtooth_prev_input
+                if prev_in > 0:
+                    if cur_in > prev_in:
+                        self._sawtooth_climb_steps += 1
+                    elif (self._sawtooth_climb_steps >= 2
+                          and prev_in >= CWS.MIN_COMPACTION_OBSERVATION
+                          and cur_in <= int(prev_in * 0.55)
+                          and (prev_in - cur_in) >= 24_000):
+                        self._record_compaction(prev_in, ts, emit_event=False)
+                        self._sawtooth_climb_steps = 0
+                self._sawtooth_prev_input = cur_in
+                self.last_input_tokens = cur_in
+                self._model_peak_input = max(self._model_peak_input, cur_in)
+                if self._ctx_store is not None and self.model:
+                    self._ctx_store.record_peak(self.adapter.key, self.model, cur_in, observed_at=ts)
+                if ratio is not None and cur_in >= 2_000:
+                    try:
+                        r_val = float(ratio)
+                        if 0.02 <= r_val <= 1.0:
+                            implied = int(round(cur_in / r_val))
+                            if CWS.MIN_VALID_WINDOW <= implied <= CWS.MAX_VALID_WINDOW:
+                                self._ratio_implied_samples.append(implied)
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pass
+                self.context_history.append((float(ts), cur_in, float(ratio) if ratio is not None else None))
+            elif ratio is not None:
+                try:
+                    self.context_history.append((float(ts), None, float(ratio)))
+                except (TypeError, ValueError):
+                    pass
+            if self.cache_observed and eff_in > 0:
+                self.last_usage_input_tokens = max(0, int(eff_in))
+                self.last_cached_tokens = max(0, min(int(eff_cached), self.last_usage_input_tokens))
         if credit:
             self.credits += float(credit)
             self.credits_seen = True
-        if ratio is not None:
+        if update_context and ratio is not None:
             try:
                 self.context_ratio = float(ratio)
             except (TypeError, ValueError):
@@ -3631,7 +4378,7 @@ class SessionState:
                     'seconds': generation})
 
     # -------------------------------------------------------------- snapshot
-    def snapshot(self, now, running, process_running=True):
+    def snapshot(self, now, running, process_running=True, *, allow_runtime=False, cmdline_window=None):
         pending = list(self._pending.values())
         age = (now - self.last_ts) if self.last_ts else None
         finished = [call for call in self.tools if call.get('end')]
@@ -3704,12 +4451,56 @@ class SessionState:
         for call in recent:
             call['duration'] = (max(0.0, call['end'] - call['start'])
                                 if call.get('end') and call.get('start') else None)
-        if self.model and (self.context_window is None
-                           or (not self._explicit_context_window and self.model != self._last_model_for_window)):
-            self._last_model_for_window = self.model
-            inferred = infer_context_window(self.adapter, self.model)
-            if inferred:
-                self.context_window = inferred
+        cur_peak = max(self._model_peak_input, self.last_input_tokens)
+        if self._ctx_store is not None and self.model and cur_peak > 0:
+            self._ctx_store.record_peak(self.adapter.key, self.model, cur_peak, observed_at=self.last_ts or now)
+            if self._observed_compact_ceiling:
+                self._ctx_store.record_compaction(self.adapter.key, self.model, self._observed_compact_ceiling, observed_at=self._last_compaction_at or now)
+            if self._observed_error_window:
+                self._ctx_store.record_error_limit(self.adapter.key, self.model, self._observed_error_window, observed_at=self.last_error_ts or now)
+        if not self._explicit_context_window:
+            if self.model and self.model != self._last_model_for_window:
+                if self._last_model_for_window:
+                    self._model_peak_input = self.last_input_tokens
+                    self._observed_compact_ceiling = None
+                    self._observed_error_window = None
+                    self._ratio_implied_samples.clear()
+                    self._sawtooth_prev_input = self.last_input_tokens
+                    self._sawtooth_climb_steps = 0
+                self._last_model_for_window = self.model
+            if self.model:
+                win, src = resolve_context_window(
+                    self.adapter, self.model, cwd=self.cwd,
+                    cmdline_window=cmdline_window,
+                    ctx_store=self._ctx_store,
+                    allow_runtime=allow_runtime,
+                    current_input=cur_peak,
+                    provider=str(self.live_params.get('provider') or ''),
+                )
+                candidates = []
+                if win and src != 'unknown':
+                    candidates.append((CONTEXT_WINDOW_SOURCE_RANK.get(src, 0), 10, win, src))
+                if self._observed_error_window:
+                    candidates.append((CONTEXT_WINDOW_SOURCE_RANK['error_limit'], 9, self._observed_error_window, 'error_limit'))
+                if self._observed_compact_ceiling and cur_peak <= int(self._observed_compact_ceiling * 1.15):
+                    candidates.append((CONTEXT_WINDOW_SOURCE_RANK['compaction'], 5, self._observed_compact_ceiling, 'compaction'))
+                if len(self._ratio_implied_samples) >= 2:
+                    s_list = list(self._ratio_implied_samples)
+                    s_min, s_max = min(s_list), max(s_list)
+                    if s_min > 0 and (s_max - s_min) / float(s_max) <= 0.025:
+                        derived = int(round(sum(s_list) / len(s_list)))
+                        candidates.append((CONTEXT_WINDOW_SOURCE_RANK['derived_ratio'], 4, derived, 'derived_ratio'))
+                if candidates:
+                    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                    _, _, self.context_window, self.context_window_source = candidates[0]
+                else:
+                    self.context_window = None
+                    self.context_window_source = 'unknown'
+        stored_peak = 0
+        if self._ctx_store is not None and self.model:
+            rec = self._ctx_store.get_record(self.adapter.key, self.model)
+            stored_peak = int(rec.get('peakInputTokens') or 0)
+        observed_peak_input = max(cur_peak, stored_peak) or None
         ratio = self.context_ratio
         if ratio is None and self.context_window and self.last_input_tokens:
             ratio = self.last_input_tokens / float(self.context_window)
@@ -3764,6 +4555,9 @@ class SessionState:
             'request_model': self.request_model,
             'effort': self.effort,
             'context_window': self.context_window,
+            'context_window_source': self.context_window_source,
+            'context_window_semantic': CWS.source_semantic(self.context_window_source),
+            'observed_peak_input': observed_peak_input,
             'live_params': dict(self.live_params),
             'running': bool(running),
             'process_running': bool(process_running),
@@ -3805,6 +4599,14 @@ class SessionState:
             'last_cache_rate': last_cache_rate,
             'avg_cache_rate': avg_cache_rate,
             'context_ratio': ratio,
+            'compactions': self._compaction_count,
+            'context_series': [
+                [round(ts, 3), round(min(100.0, max(0.0,
+                    (r_ov * 100.0) if r_ov is not None
+                    else (tok / float(self.context_window) * 100.0))), 2)]
+                for ts, tok, r_ov in list(self.context_history)[-60:]
+                if (r_ov is not None) or (self.context_window and tok)
+            ],
             'output_rate': rate,
             'output_tps': round(rate / 60.0, 2),
             'model_tps': model_tps,
@@ -3847,13 +4649,15 @@ class LiveAgentService:
     def __init__(self, adapters=ADAPTERS, interval=1.2, discovery_interval=6.0,
                  session_window=DEFAULT_SESSION_WINDOW,
                  sessions_per_adapter=DEFAULT_SESSIONS_PER_ADAPTER,
-                 on_refresh=None):
+                 on_refresh=None, ctx_store=None):
         self.adapters = tuple(adapters)
         self.interval = interval
         self.discovery_interval = discovery_interval
         self.session_window = session_window
         self.sessions_per_adapter = sessions_per_adapter
         self._on_refresh = on_refresh
+        self._ctx_store = ctx_store if ctx_store is not None else CWS.ContextWindowStore(':memory:')
+        self._history_hydrated_keys = set()
         self._lock = threading.RLock()
         self._states = {}
         self._processes = {}
@@ -3873,6 +4677,16 @@ class LiveAgentService:
         self._cached_at = 0.0
         self._paused = False
         self._scanning = False
+
+    def set_ctx_store(self, ctx_store):
+        """Attach a persistent ContextWindowStore without changing constructor kwargs."""
+        if ctx_store is None:
+            return
+        with self._lock:
+            self._ctx_store = ctx_store
+            self._history_hydrated_keys.clear()
+            for st in self._states.values():
+                st._ctx_store = ctx_store
 
     def sync_adapters(self, adapters):
         """Atomically update active adapters when newly discovered agents appear."""
@@ -4016,11 +4830,31 @@ class LiveAgentService:
                         state = self._states.get(key)
                         if state is None:
                             state = SessionState(adapter, row['path'], row['project'],
-                                                 row['session_id'])
+                                                 row['session_id'], ctx_store=self._ctx_store)
                             self._states[key] = state
                         state.read_new()
                 self._scanned = scanned
                 self._sqlite_sessions = sqlite_sessions
+                # One-time fast history hydration for adapters whose active model still lacks a known window
+                for adapter in self.adapters:
+                    if adapter.sqlite_db:
+                        continue
+                    for row in scanned.get(adapter.key, []):
+                        st = self._states.get((adapter.key, str(row['path'])))
+                        if st is None or st._explicit_context_window or not st.model or st.model == '—':
+                            continue
+                        h_key = (adapter.key, CWS.normalize_model_key(st.model, keep_tag=(adapter.key == 'ollama')))
+                        if h_key in self._history_hydrated_keys:
+                            continue
+                        self._history_hydrated_keys.add(h_key)
+                        w_chk, _s_chk = resolve_context_window(
+                            adapter, st.model, cwd=st.cwd,
+                            cmdline_window=(processes.get(adapter.key) or {}).get('cmdline_window'),
+                            ctx_store=self._ctx_store,
+                            current_input=max(st._model_peak_input, st.last_input_tokens),
+                        )
+                        if w_chk is None:
+                            self.scan_history_for_context(adapter.key, st.model, max_sessions=20, time_budget=1.5)
                 self._prune(now)
                 self._last_scan = now
                 self._scan_seq += 1
@@ -4230,7 +5064,19 @@ class LiveAgentService:
                     rate_val = tok / sp
                     model_peak = rate_val if model_peak is None else max(model_peak, rate_val)
                     speed_series.append([round(at, 3), round(rate_val, 2)])
-            ctx_win = infer_context_window(adapter, model_id)
+            oc_err_limit = CWS.extract_error_context_limit(oc_msg_error)
+            if oc_err_limit and self._ctx_store is not None and model_id and model_id != '—':
+                self._ctx_store.record_error_limit(adapter.key, model_id, oc_err_limit, observed_at=updated_s or now)
+            if latest_ctx_input and self._ctx_store is not None and model_id and model_id != '—':
+                self._ctx_store.record_peak(adapter.key, model_id, latest_ctx_input, observed_at=updated_s or now)
+            ctx_win, ctx_src = resolve_context_window(
+                adapter, model_id, cwd=str(directory or ''),
+                cmdline_window=(proc or {}).get('cmdline_window'),
+                ctx_store=self._ctx_store,
+                allow_runtime=bool(process_running),
+                current_input=latest_ctx_input,
+                provider=provider,
+            )
             busy_s = to_epoch(t_busy)
             idle_s = to_epoch(t_idle)
             is_busy = bool(busy_s and (not idle_s or busy_s > idle_s))
@@ -4320,6 +5166,10 @@ class LiveAgentService:
                 if (oc_cache is not None and oc_in_total > 0 and 0 <= oc_cache <= oc_in_total)
                 else None
             )
+            oc_peak = latest_ctx_input or oc_in_total
+            if self._ctx_store is not None and model_id and model_id != '—':
+                oc_rec = self._ctx_store.get_record(adapter.key, model_id)
+                oc_peak = max(oc_peak, int(oc_rec.get('peakInputTokens') or 0))
             items.append({
                 'id': f'{adapter.key}:{str(sid).lower()}',
                 'agent': adapter.key,
@@ -4335,6 +5185,9 @@ class LiveAgentService:
                 'request_model': '',
                 'effort': effort,
                 'context_window': ctx_win,
+                'context_window_source': ctx_src,
+                'context_window_semantic': CWS.source_semantic(ctx_src),
+                'observed_peak_input': oc_peak or None,
                 'live_params': live_params,
                 'running': session_running,
                 'process_running': bool(process_running),
@@ -4395,6 +5248,7 @@ class LiveAgentService:
             'request_model': '',
             'effort': '',
             'context_window': None,
+            'context_window_source': 'unknown',
             'live_params': {},
             'running': True,
             'status': 'waiting',
@@ -4488,7 +5342,7 @@ class LiveAgentService:
             'main_pid': None, 'exe': None, 'session_count': 0,
             'running_sessions': 0, 'last_event_at': None,
             'active_session': None, 'model': '—', 'effort': '',
-            'context_window': None, 'live_params': {}, 'status': 'offline',
+            'context_window': None, 'context_window_source': 'unknown', 'live_params': {}, 'status': 'offline',
         } for adapter in self.adapters]
         return {
             'generated_at': now, 'scan_seconds': self._scan_seconds,
@@ -4530,7 +5384,11 @@ class LiveAgentService:
                     state.session_id in active_ids
                     or bool(state._pending)
                     or (now - last_activity) <= ACTIVE_SESSION_GRACE_SECONDS)
-                item = state.snapshot(now, session_running, running)
+                item = state.snapshot(
+                    now, session_running, running,
+                    allow_runtime=bool(running),
+                    cmdline_window=proc.get('cmdline_window'),
+                )
                 item['agent_label'] = dyn_label
                 if runtime_channel:
                     item['runtime_channel'] = runtime_channel
@@ -4578,6 +5436,7 @@ class LiveAgentService:
                 'model': primary['model'] if primary else '—',
                 'effort': primary.get('effort', '') if primary else '',
                 'context_window': primary.get('context_window') if primary else None,
+                'context_window_source': primary.get('context_window_source', 'unknown') if primary else 'unknown',
                 'live_params': dict(primary.get('live_params') or {}) if primary else {},
                 'status': primary['status'] if primary else ('idle' if running else 'offline'),
             })
@@ -4650,6 +5509,61 @@ class LiveAgentService:
                     })
                 return rows
         return []
+
+    def scan_history_for_context(self, adapter_key, model='', *, max_sessions=24, max_age_seconds=30 * 86400, time_budget=2.5):
+        """Read-only bounded history scan to hydrate cross-session compaction, error limits, and peak input."""
+        akey = CWS.normalize_agent_key(adapter_key)
+        adapter = next((a for a in self.adapters if a.key == akey), None)
+        if adapter is None or adapter.sqlite_db:
+            return {'scanned': 0, 'compactionsFound': 0, 'errorLimitsFound': 0}
+        started = time.monotonic()
+        with self._lock:
+            proc = (self._processes or {}).get(adapter.key) or {}
+            scan_roots = self._resolve_scan_roots(adapter, proc)
+        rows = []
+        seen = set()
+        for s_root, s_subdir in scan_roots:
+            for row in scan_sessions(
+                s_root, max_age_seconds, max_sessions, set(),
+                s_subdir, adapter.session_id_sep, adapter.session_glob,
+            ):
+                rp = str(row['path']).lower()
+                if rp not in seen:
+                    seen.add(rp)
+                    rows.append(row)
+        rows.sort(key=lambda r: r['mtime'], reverse=True)
+        rows = rows[:max(1, int(max_sessions))]
+        scanned = 0
+        compactions_found = 0
+        errors_found = 0
+        wanted_keys = set(CWS.model_lookup_keys(akey, model)) if model else set()
+        for row in rows:
+            if time_budget and (time.monotonic() - started) >= float(time_budget):
+                break
+            st = SessionState(adapter, row['path'], row['project'], row['session_id'], ctx_store=self._ctx_store)
+            try:
+                st.read_new()
+            except Exception:
+                continue
+            scanned += 1
+            if not st.model or st.model == '—':
+                continue
+            if wanted_keys and not (wanted_keys & set(CWS.model_lookup_keys(akey, st.model))):
+                continue
+            peak = max(st._model_peak_input, st.last_input_tokens)
+            if peak > 0:
+                self._ctx_store.record_peak(akey, st.model, peak, observed_at=st.last_ts or row['mtime'])
+            if st._observed_compact_ceiling:
+                if self._ctx_store.record_compaction(akey, st.model, st._observed_compact_ceiling, observed_at=st._last_compaction_at or row['mtime']):
+                    compactions_found += 1
+            if st._observed_error_window:
+                if self._ctx_store.record_error_limit(akey, st.model, st._observed_error_window, observed_at=st.last_error_ts or row['mtime']):
+                    errors_found += 1
+        return {
+            'scanned': scanned,
+            'compactionsFound': compactions_found,
+            'errorLimitsFound': errors_found,
+        }
 
     def agent_snapshot(self, agent_key):
         for item in self.snapshot()['agents']:

@@ -36,17 +36,32 @@
   const unit = x => Math.max(0,Math.min(1,x));
   let needleOverlaySeq = 0;
 
+  function niceSpeedMax(peak, baseMax = 200) {
+    const floor = Math.max(20, Number(baseMax) || 200);
+    const val = Number(peak);
+    if (!Number.isFinite(val) || val <= floor) return floor;
+    const exp = Math.floor(Math.log10(val));
+    const base = Math.pow(10, exp);
+    for (const m of [1, 2, 4, 5, 8, 10]) {
+      const cand = m * base;
+      if (cand >= val) return Math.max(floor, Math.round(cand));
+    }
+    return Math.max(floor, Math.round(10 * base));
+  }
+
   class WeatherDial {
     constructor(canvas, {mode}) {
       this.canvas=canvas;
       this.ctx=canvas.getContext('2d');
       this._needleFilterId = 'dial-needle-shadow-' + (++needleOverlaySeq);
       this.speed=mode==='speed';
+      this.maxValue=200;
       this.seed=this.speed?0.13:0.61;
       this.time=this.seed*10;
       this.motionTime=0;
       this.target=this.shown=this.velocity=0;
       this.available=false;
+      this.hasReading=false;
       this.snow=Array.from({length:36},(_,i)=>({
         x:(i*.618+this.seed)%1, y:(i*.291+i*i*.031+this.seed)%1, v: .058+.013*(i%5),
         size:1+i%3*.32, crystal:i%9===1
@@ -54,9 +69,13 @@
       this.bank=Array.from({length:30},(_,i)=>({mass:1+.6*Math.sin(i*3.8+this.time),slip:0}));
     }
 
-    setData({fraction,valueText,unitText,statusText,available=true,warning=false,active=false}) {
+    setData({fraction,valueText,unitText,statusText,available=true,hasReading=false,warning=false,active=false,maxValue=null}) {
+      if (Number.isFinite(Number(maxValue)) && Number(maxValue) > 0) {
+        this.maxValue = Number(maxValue);
+      }
       this.target=available?unit(+fraction||0):0;
       this.available=available;
+      this.hasReading=Boolean(hasReading);
       this.valueText=valueText;
       this.unitText=unitText;
       this.statusText=statusText;
@@ -335,22 +354,23 @@
           if(Math.abs(this.end-ang)<.26){
             this.dot(x,yy,i?13:9,th.surface,'刻度留白');
           }
-          this.label(String(i*5),x,yy,12,11,th.muted,500);
+          const maxV = Number(this.maxValue) > 0 ? Number(this.maxValue) : 200;
+          this.label(String(Math.round(maxV * i / 40)),x,yy,12,11,th.muted,500);
         }
       }
-      const valColor = !this.available?th.faint:this.warning?th.warning:th.ink;
+      const valColor = (!this.available && !this.hasReading)?th.faint:this.warning?th.warning:th.ink;
       const valSize = Math.max(this.speed?35:37, 24/this.scale);
       if (this.domReadout) {
         const items = [{role:'value', value:this.valueText||'—', y, size:valSize, weight:700, fill:valColor, max:156}];
         if (this.speed || !this.available) {
-          items.push({role:'unit', value:this.available?this.unitText:'暂无采样', y:y+31,
+          items.push({role:'unit', value:(this.available || this.hasReading)?this.unitText:'暂无采样', y:y+31,
             size:Math.max(14,12/this.scale), weight:500, fill:th.muted, max:156});
         }
         this.syncReadoutOverlay(items, w, h, s, offsetY);
       } else {
         this.label(this.valueText||'—',0,y,this.speed?35:37,24,valColor,700);
         if(this.speed || !this.available)
-          this.label(this.available?this.unitText:'暂无采样',0,y+31,14,12,th.muted,500);
+          this.label((this.available || this.hasReading)?this.unitText:'暂无采样',0,y+31,14,12,th.muted,500);
       }
       g.restore();
     }
@@ -571,5 +591,5 @@
     ctx.restore();
   }
 
-  window.BenchGauges = { WeatherDial, drawSparkline, drawStartupRing };
+  window.BenchGauges = { WeatherDial, drawSparkline, drawStartupRing, niceSpeedMax };
 })();

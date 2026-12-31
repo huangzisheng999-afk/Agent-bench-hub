@@ -13,6 +13,8 @@ import secrets
 import time
 
 import bench_tasks as BT
+import fingerprint_evidence as FE
+import fingerprint_budget as FB
 import dubias_detector as DD
 import probe_runner as PB
 
@@ -30,15 +32,17 @@ def digest(item):
                           separators=(',', ':'), allow_nan=False).encode('utf-8')).hexdigest()
 
 
-@lru_cache(maxsize=5)
-def file_hash(path, modified, size):
+# The complete scorer set exceeds five files. Cache fingerprints rather than
+# constantly re-reading the numerical bank, and include replacement identity.
+@lru_cache(maxsize=128)
+def file_hash(path, modified, size, identity=None):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def ref_hash(path):
     path = Path(path)
     st = path.stat()
-    return file_hash(path, st.st_mtime_ns, st.st_size)
+    return file_hash(path, st.st_mtime_ns, st.st_size, (st.st_dev,st.st_ino,st.st_ctime_ns))
 
 
 def challenge_evidence(analysis, claim):
@@ -61,25 +65,25 @@ def family(mid):
 
 
 def _row_valid(row):
-    if not (row.get('accepted', True) and row.get('shapeOk') and row.get('winner')):
-        return False
-    if 'out_of_range_exceeded' in row:
-        return not row.get('out_of_range_exceeded')
-    return not DD.out_of_range_exceeded(
-        int(row.get('raw_out_of_range_count') or 0),
-        int(row.get('raw_total_count') or row.get('parsed_numbers') or 0),
-    )
+    return FE.row_valid(row)
 
 
-def number_quality(rows, min_valid=None):
-    digests = [x['sequenceDigest'] for x in rows if x.get('sequenceDigest')]
-    if len(set(digests)) != len(digests):
+def number_quality(rows, min_valid=None, *, include_prefix=True):
+    if FE.repeats(rows,include_prefix=include_prefix):
         return '数列重复'
     valid_count = sum(1 for x in rows if _row_valid(x))
     required = len(rows) if min_valid is None else min_valid
     if valid_count < required:
         return '无效题目'
     return ''
+
+
+def version_quality(rows, *, include_prefix=True):
+    scored = [d['scoredDigest'] for d in rows if d.get('scoredDigest')]
+    if len(scored) != len(set(scored)):
+        return '数列重复'
+    return (number_quality(rows,include_prefix=include_prefix)
+            or ('数值越界' if any(d.get('raw_out_of_range_count') for d in rows) else ''))
 
 
 def review_numbers(run, rows):
@@ -98,8 +102,16 @@ def review_numbers(run, rows):
     run['rankMargin'] = round(gap,5)
     run['routingFlag'] = 'differentFamilies' if has_conflict else ('neighbors' if split else 'single')
     # These are escalation heuristics, never calibrated error guarantees.
-    if number_quality(rows):
+    # Legacy aliases can display a limited, non-version batch comparison
+    # when only the length differs within the generator's natural range.
+    limited_alias = (claim and not FE.exact_claim(run.get('claimedModel'), claim)
+                     and not FE.repeats(rows) and len(rows)==3
+                     and all(r.get('shapeOk') and r.get('accepted') and 292<=r.get('parsed_numbers',0)<=332
+                             and set(r.get('issues',[])) <= {'short','long'} for r in rows))
+    if number_quality(rows) and not limited_alias:
         watch(run,number_quality(rows),'单题异常或返回相同数列。保留排名，不能确认独立性或版本。')
+    elif limited_alias and number_quality(rows):
+        run.update(canSnapshot=False, tone='warn', summary='仅别名候选排序，回答长度不符，不确认身份。')
     elif has_conflict or (winners and first not in winners):
         watch(run, '跨族分歧' if has_conflict else '聚合与单题冲突',
               '单题首选与汇总不一致，需独立复测。闭集权重不能解释为流量比例。')
@@ -213,6 +225,13 @@ def find_reference(claim):
     return matches[0] if len(matches)==1 else None
 
 
+def knowledge_question(domain, text):
+    template={'programming':'{} occurred in the year ___.',
+              'chinese_literature':'{}的数值是___。','chinese_geography':'{}的数值是___。'}.get(
+              domain,'The numerical value of {} is ___.')
+    return template.format(text)
+
+
 def knowledge(call, claim):
     ref=find_reference(claim)
     if not ref:
@@ -221,10 +240,7 @@ def knowledge(call, claim):
     for domain,items in ref['groups'].items():
         if not items:
             continue
-        template={'programming':'{} occurred in the year ___.',
-                  'chinese_literature':'{}的数值是___。','chinese_geography':'{}的数值是___。'}.get(
-                  domain,'The numerical value of {} is ___.')
-        questions=[template.format(x[0]) for x in items]
+        questions=[knowledge_question(domain,x[0]) for x in items]
         prompt='Return a JSON array of numbers only, one per question in order.\n'+'\n'.join(questions)
         result=call('知识 · '+DOMAINS[domain],prompt=prompt,max_tokens=192,temperature=0.0,
                     fixture={'text':json.dumps([x[1] for x in items])})
@@ -246,12 +262,14 @@ def knowledge(call, claim):
                 valid=sum(x['total'] for x in rows if x['match'] is not None),total=sum(x['total'] for x in rows))
 
 
-def tools_test(call, seed):
+def tools_test(call, seed, *, positions=None):
     """No external action: validate structured selections, including missing arguments."""
     rng=random.Random(seed)
     results=[]
     for i in range(6):
         key='B'+str(rng.randrange(1000,10000))
+        if positions is not None and str(i+1) not in positions:
+            continue
         missing=i in (2,5)
         equiv=i in (1,4)
         names=['lookup_book','find_book' if equiv else 'lookup_room']
@@ -275,8 +293,17 @@ def tools_test(call, seed):
         else:
             valid=len(cs)==1 and name in names and name!='lookup_room' and cs[0].get('args')=={'code':key}
         results.append(dict(test='缺参澄清' if missing else '等效选择' if equiv else '参数语义',
-                            picked=picked,passed=valid))
+                            picked=picked,passed=valid,choiceCount=len(cs),
+                            argumentsMatch=bool(len(cs)==1 and cs[0].get('args')=={'code':key}),
+                            askedForCode=bool(re.search('编号|code|identifier|book id',res.get('text',''),re.I))))
     return results
+
+
+def tokenizer_metadata(engine,result):
+    top=(result.get('topClasses') or [{}])[0].get('id')
+    classes=engine.tok_bank.classes
+    return dict(result,members=next((len(x['members']) for x in classes if x['id']==top),0),
+                classes=len(classes),models=engine.tokenizer_raw['source']['candidates'])
 
 
 def stability(engine, call, claim, scenario):
@@ -294,7 +321,9 @@ def stability(engine, call, claim, scenario):
         count = 14 + (int(classes[cls][bank.index[p]]) if p else 0)
         res = call('词表 · '+str(k+1),prompt=wrapper['prefix']+probes.get(p,'')+wrapper['suffix'],
                    temperature=0,max_tokens=8,fixture={'promptTokens':count})
-        values[p].append(res.get('promptTokens') or None)
+        measurement=FB.count(res.get('promptTokens'))
+        values[p].append(None if (res.get('failure') or res.get('truncated') or res.get('promptTokensEstimated')
+                                 or res.get('responseStatus','ok')!='ok') else measurement or None)
     base=values[None]
     repeats=[values[p] for p in ids[:2]]
     if any(not all(v) for v in values.values()):
@@ -315,7 +344,8 @@ def public_observations(entries):
     rows=[]
     for item in entries:
         row={k:item[k] for k in ('cell','repeat','index','stage','status','elapsedMs','answerDigest',
-                                'attempts','modelGroup','fingerprintGroup','order','httpStatus') if k in item}
+                                'attempts','modelGroup','fingerprintGroup','order','httpStatus',
+                                'inputTokens','outputTokens','metering','attemptId','kind') if k in item}
         value=item.get('responseModel')
         if value:
             row['modelGroup']=seen.setdefault(value,len(seen)+1)
@@ -330,7 +360,9 @@ def evidence(run):
             'checks','extraChecks','challengeEvidence','mixScreen','audit','rankMargin','routingFlag','protocol',
             'observations','referenceSource','profileLabel','referenceSet','simScenario','referenceMode',
             'setupDigest','claimStatus','claimedMatch','threshold','openSetRejected','sampling',
-            'calibration','tokenizerDigest','scorerDigest','canSnapshot','pairedComparison','confounderWarning')
+             'calibration','tokenizerDigest','scorerDigest','canSnapshot','pairedComparison','confounderWarning',
+             'versionReview','versionAudit','context','source','samples','independentCount',
+             'canSaveTrustedBaseline','transportBudget','tokenizerEvidence','qualitySummary','collectionQuality')
     result={key:run[key] for key in fields if key in run}
     if 'observations' in result:
         result['observations']=public_observations(result['observations'])
@@ -342,7 +374,7 @@ def evidence(run):
     tok=run.get('tokenizer') or {}
     result['tokenizer']={k:tok[k] for k in ('supported','baselines','repeatCounts','repeatChanges','repeatIncomplete','unknown','baselineDrift') if k in tok}
     result['schema']=VERSION
-    return result
+    return FE.scrub_export(result)
 
 
 def finish(owner, run):
@@ -368,13 +400,20 @@ def finish(owner, run):
     elif not run.get('referenceDigest'):
         run['referenceDigest']=digest({'bank':owner._combined_behavioral_models(),
                                        'calibration':owner.pamela.get('calibration')})
-    run['scorerDigest']=digest([ref_hash(DATA.parent/name) for name in
-         ('six_checks.py','model_identifier.py','dubias_detector.py','probe_runner.py',
-          'bench_tasks.py')])
+    sources=['fingerprint_evidence.py','six_checks.py','model_identifier.py','dubias_detector.py','probe_runner.py','bench_tasks.py']
+    version=run.get('versionReview')
+    if version:
+        sources.append('version_verifier.py')
+        sources.extend(('audit_sessions.py','audit_risk.py','audit_timeline.py','degradation_detector.py'))
+    if version or is_db:
+        sources.extend('dubias_kernel/'+n+'.py' for n in
+                       ('_context','_features','_ranker','_rerank','_sequence'))
+    run['scorerDigest']=digest([ref_hash(DATA.parent/name) for name in sources])
     run['tokenizerDigest']=digest(owner.tokenizer_raw) if tk.get('supported') else None
     run['setupDigest']=digest(dict(engine=run.get('engine'),schema=VERSION,
                                    tokenizer=run['tokenizerDigest'],scorer=run['scorerDigest'],
-                                   knowledge=(run.get('audit') or {}).get('knowledgeDigest')))
+                                    knowledge=(run.get('audit') or {}).get('knowledgeDigest'),
+                                    **({'versionSampling':run['sampling']} if version else {})))
     if (run.get('verdict')=='MATCHED_CLAIMED' and not (tk.get('baselineDrift') or tk.get('repeatChanges'))
             and ((tk.get('verdict') or {}).get('claim') or {}).get('status')=='inconsistent'):
         watch(run,'词表与行为不一致','数值或单字首选与声明接近，词表证据存在分歧。需核对模板和协议。')
@@ -382,7 +421,7 @@ def finish(owner, run):
     top=candidate.get('model')
     claim=run.get('claimedRef')
     run['referenceSource']='本机参考' if candidate.get('source')=='custom' else ('Dubias' if is_db else 'Pamela')
-    run['referenceMode']='unresolved' if not claim else ('exact' if (run.get('claimedModel') or '').lower().split('/')[-1]==claim.lower().split('/')[-1] else 'alias')
+    run['referenceMode']='unresolved' if not claim else ('exact' if FE.exact_claim(run.get('claimedModel'),claim) else 'alias')
     if run['referenceMode']=='alias' and run['verdict']=='MATCHED_CLAIMED':
         run.update(verdictLabel='仅与别名参考相容',tone='warn',
                    summary='行为接近映射的参考。声明使用别名，无法确认具体快照。')
@@ -395,13 +434,16 @@ def finish(owner, run):
     poor=state in ('NOT_MODEL_OUTPUT','INCONCLUSIVE') or run.get('openSetRejected') or not top
     flag=run.get('routingFlag')
     is_six=run.get('profile')=='six'
-    min_valid=SIX_CHECKS_MIN_VALID if is_six else 3
+    min_valid=SIX_CHECKS_MIN_VALID if is_six else len(seq) if version else 3
     valid_count=sum(1 for x in seq if _row_valid(x)) if seq else int(run.get('samplesValid') or 0)
     nq=number_quality(seq,min_valid=min_valid) if is_db else ''
     degraded=bool(run.get('degradedSamples')) or (is_db and is_six and not nq and bool(seq) and valid_count<len(seq))
     if is_db:
         run['calibration']=dict(mode='closedTriplet',singleCalibrated=False,
                                 oodCalibrated=False,quality=nq or ('partial' if degraded else 'ok'))
+        if version:
+            nq=version_quality(seq)
+            run['calibration'].update(mode='rerankedTriplets', tau=version['tau'], quality=nq or 'ok')
         if nq or valid_count<min_valid:
             run['canSnapshot']=False
             poor=True
@@ -415,7 +457,9 @@ def finish(owner, run):
     fp_attempted=bool(seq) or int(run.get('samplesRequested') or 0)>0 or bool(run.get('observedCells'))
     poor_level='异常' if fp_attempted else '未测'
     poor_tone='warn' if fp_attempted else 'muted'
-    if poor:
+    if version and version['status'] in ('outside','insufficient'):
+        row('参考不足', version['reason'], 'warn', '异常')
+    elif poor:
         row('参考不足','有效样本不足或存在异常题' if fp_attempted else '未获得可比较的库内结果',poor_tone,poor_level)
     elif candidate.get('source')=='custom':
         row('本机对照','自收录与本机历史比对，不作独立证明','warn','历史')
@@ -426,7 +470,11 @@ def finish(owner, run):
         row(candidate.get('vendorName') or family(top),
             ('与声明厂商相容' if same else '与声明厂商不同' if claim else '只有候选排序')+' · '+run['referenceSource'],
             'ok' if (same and not degraded) else 'warn' if claim else 'muted','有限' if degraded else '参考')
-    if poor:
+    if version:
+        confirmed=version['status']=='supported' and run['referenceMode']=='exact'
+        row(version['pair'][0] if confirmed else '无法确认', version['reason'],
+            'muted' if confirmed else 'warn', '参考' if confirmed else '有限')
+    elif poor:
         row('无法确认','有效样本不足或存在异常题' if fp_attempted else '声明未收录或样本不足',poor_tone,poor_level)
     elif not claim:
         row('无法确认','声明未收录或未指定声明模型','muted','未测')
@@ -439,7 +487,11 @@ def finish(owner, run):
     else:
         row('待复核','部分样本异常，保留归因结果待复测' if degraded else '近邻、混合或测量条件尚未排除','warn','有限' if degraded else '线索')
     mix=run.get('mixScreen') or {}
-    if state=='SUSPECTED_ROUTING':
+    if version:
+        route=version['routing']
+        row(route['label'], route['reason'], 'muted' if route['status']=='no_alert' else 'warn',
+            '线索' if route['status']=='suspected' else '有限')
+    elif state=='SUSPECTED_ROUTING':
         row('疑似混切','两批均有跨族分歧，尚未标定比例','alert','复现')
     elif tk.get('repeatIncomplete') or (tk.get('repeatCounts') and not tk.get('supported')):
         row('复测不完整','未获得完整的重复计量，不能判断稳定性','warn','异常')
@@ -469,6 +521,21 @@ def finish(owner, run):
             row(f'{passed}/{graded} 通过',label+(f' · 缺 {len(items)-graded}' if len(items)>graded else ''),
                 'ok' if passed==len(items) else 'warn','实测' if not run['simulated'] else '模拟')
     run['checks']=rows
+    if seq:
+        run['qualitySummary'] = dict(rankable=sum(bool(d.get('accepted') and d.get('shapeOk')) for d in seq),
+            complete=valid_count, duplicates=FE.repeats(seq), attempted=len(seq))
+    if tk:
+        counts = tk.get('baselines') or []
+        top = ((tk.get('verdict') or {}).get('top') or {}).get('id')
+        classes = owner.tokenizer_raw['classes']
+        item = next((c for c in classes if c['id']==top), {})
+        run['tokenizerEvidence'] = dict(candidates=owner.tokenizer_raw['source']['candidates'],
+            equivalenceClasses=len(classes), nearest=top,
+            shared=len(item.get('members') or item.get('models') or item.get('candidates') or [])>1 if item else None,
+            consistency=((tk.get('verdict') or {}).get('claim') or {}).get('status'),
+            baselineComplete=len(counts)>=2 and all(type(n) is int for n in counts),
+            baselines=counts, spread=max(counts)-min(counts) if counts and all(type(n) is int for n in counts) else None,
+            repeatChanges=tk.get('repeatChanges'), auxiliaryOnly=True)
     seal(run)
 
 
@@ -481,6 +548,8 @@ def sample_set(owner, scenario, mid, again=False):
     bank=(json.loads((DATA/'dubias_retest_samples.json').read_text(encoding='utf8'))
           if again else owner._dubias_demo_samples)
     mids=[mid]*3
+    if scenario=='ds1214_split' and again:
+        mids=['deepseek-v4.1-flash-1017']*3
     if scenario=='ds1214_mixed':
         mids[1:]=['deepseek-v4.1-flash-1017']*2
     elif scenario=='ds1214_triple':
@@ -503,7 +572,7 @@ def task_version():
     return digest([BT.VERSION,ref_hash(DATA.parent/'bench_tasks.py'),ref_hash(Path(__file__))])
 
 
-def paired_source(owner,source_id,sim,protocol,model):
+def paired_source(owner,source_id,sim,protocol,model,p):
     if not source_id:
         return None
     with owner._lock:
@@ -516,12 +585,28 @@ def paired_source(owner,source_id,sim,protocol,model):
             or not isinstance(a.get('seed'),int) or len(a.get('tasks',()))!=8 or len(a.get('tools',()))!=6
             or digest(evidence(previous))!=previous.get('evidenceDigest')):
         raise ValueError('同题对照需要相同声明、协议、题库版本和采样模式，且参考摘要完整')
+    source=FE.source_of(dict(mode='http',simulated=sim),p)
+    scope=FE.context(owner,dict(p,mode='http'),source=source,claim=model,ref=previous.get('claimedRef'),
+        protocol=protocol,reference='',scorer='',design=[],deployment=previous.get('environmentTags') or ())
+    if not FE.compatible(previous,dict(context=scope.export())):
+        raise ValueError('同题对照必须使用原渠道、端点、账号、部署、分组和推理配置')
     return previous
 
 
-def request_limit(model,include):
-    ref=find_reference(model)
+def request_limit(model,include,*,demo_knowledge=False):
+    ref=find_reference(model) if demo_knowledge else None
     return 20+(11 if include else 0)+(sum(bool(items) for items in ref['groups'].values()) if ref else 0)
+
+
+def combined_limit(p):
+    default={'gpt63_match':'gpt-6.3-astra','gemini4_neon_match':'gemini-4-neon'}.get(
+        p.get('simScenario'),'deepseek-v4.1-flash-1214')
+    p=dict(p,model=p.get('model') or default)
+    n=request_limit(p['model'],p.get('includeTokenizer',True),demo_knowledge=not p.get('endpoint'))
+    if p.get('includeSpecific') or p.get('includePollution'):
+        n+=FB.specific_steps(dict(p,includeMultimodal=bool(p.get('includeSpecific')),
+                                  includePollution=bool(p.get('includePollution'))))['count']
+    return n
 
 
 def _extract_http_error(exc: Exception, api_key: str) -> tuple[int | None, str]:
@@ -581,12 +666,19 @@ def _batch_zero_failure_message(
     return '首批请求均失败（网络连接中断），请核对端点或网络环境，未继续联检。'
 
 
-def six(owner,p,allow_network,progress,cancel):
+def six(owner,p,allow_network,progress,cancel,*,version_engine=None):
     """Explicit, bounded HTTP run. Two independently scored triplets, never a six-shot softmax."""
-    from concurrent.futures import ThreadPoolExecutor
+    from fingerprint_budget import Pool as ThreadPoolExecutor
     import threading
     started=time.monotonic()
-    deadline=started+240
+    version=p.get('versionCheck') is True
+    if version:
+        VV = version_engine
+        if VV is None:
+            raise ValueError('缺少版本评分器')
+        budget=VV.budget(p) + VV.refill_limit(p)
+    timeout=max(240,budget*15) if version else 240
+    deadline=started+timeout
     endpoint=str(p.get('endpoint') or '').strip()
     sim=not allow_network and not PB._is_loopback_url(endpoint)
     scenario=str(p.get('simScenario') or 'ds1214_match') if sim else ''
@@ -601,14 +693,22 @@ def six(owner,p,allow_network,progress,cancel):
         model=model or {'gpt63_match':'gpt-6.3-astra','gemini4_neon_match':'gemini-4-neon'}.get(
                          scenario,'deepseek-v4.1-flash-1214')
     include=bool(p.get('includeTokenizer',True))
-    previous=paired_source(owner,p.get('pairRunId'),sim,protocol,model)
-    limit=request_limit(model,include)
+    previous=paired_source(owner,p.get('pairRunId'),sim,protocol,model,p)
+    # The legacy knowledge test compares against one model, not an independently
+    # supported pair. Only retain its old example transcript in offline demos.
+    demo_knowledge=sim and not p.get('endpoint')
+    original_limit=(budget+int(p.get('versionKnowledge') is True) if version else
+                    request_limit(model,include,demo_knowledge=demo_knowledge))
+    limit = original_limit if version else combined_limit(dict(p,model=model))
+    if FB.ACTIVE.get():
+        limit = min(limit,FB.ACTIVE.get().policy['limit'])
+    main_limit=min(limit,original_limit)
     api_key=str(p.get('apiKey') or '')
     lock=threading.Lock()
     observations=[]
     error_details=[]
     fp_groups={}
-    session=PB._new_opencode_session_id() if not sim and PB._is_opencode_url(endpoint) else None
+    needs_session=not sim and PB._is_opencode_url(endpoint)
     closed=False
 
     def check():
@@ -619,7 +719,8 @@ def six(owner,p,allow_network,progress,cancel):
         nonlocal closed
         check()
         with lock:
-            if closed or time.monotonic()>=deadline or len(observations)>=limit:
+            if (closed or time.monotonic()>=deadline or len(observations)>=main_limit
+                    or (FB.ACTIVE.get() and FB.ACTIVE.get().stop())):
                 return dict(failure='skipped')
             entry={'index':len(observations)+1,'stage':tag}
             observations.append(entry)
@@ -628,8 +729,15 @@ def six(owner,p,allow_network,progress,cancel):
             if sim:
                 resp=dict(fixture or {},responseModel=model)
             else:
-                resp=PB._http_call(protocol=protocol,endpoint=endpoint,model=model,api_key=api_key,
-                                   timeout=55,deadline=deadline,single_attempt=True,session_id=session,**opts)
+                resp=FB.send(PB._http_call,tag,kind='refill' if tag.startswith('数值 · 补') else 'inference',
+                                   protocol=protocol,endpoint=endpoint,model=model,api_key=api_key,
+                                   timeout=55,deadline=deadline,single_attempt=True,
+                                   session_id=PB._new_opencode_session_id() if needs_session else None,**opts)
+        except FB.Stopped as exc:
+            with lock:
+                observations.remove(entry)
+                closed=True
+            return dict(failure=exc.reason)
         except TimeoutError:
             resp=dict(failure='timeout',timedOut=True)
         except PB.ProbeTlsError:
@@ -649,6 +757,10 @@ def six(owner,p,allow_network,progress,cancel):
                     closed = True
         check()
         with lock:
+            if version and resp.get('failure') not in (None, '', 'timeout'):
+                closed = True
+            entry.update(inputTokens=resp.get('promptTokens'), outputTokens=resp.get('completionTokens'),
+                         metering='simulation' if sim else FB.tokens(resp)[2])
             if http_err[0] is not None:
                 error_details.append(http_err)
             entry.update(status=resp.get('failure') or ('truncated' if resp.get('truncated') else 'ok'),
@@ -663,16 +775,47 @@ def six(owner,p,allow_network,progress,cancel):
 
     mid={'ds1214_stale_1017':'deepseek-v4.1-flash-1017','gemini4_neon_match':'gemini-4-neon',
          'gpt63_match':'gpt-6.3-astra'}.get(scenario,'deepseek-v4.1-flash-1214')
-    batches=[]
-    for no in (0,1):
+    spare=VV.refill_limit(p) if version and not sim else 0
+    def collect(no):
+        nonlocal spare
         cases=sample_set(owner,scenario,mid,bool(no)) if sim else DD.generate_dubias_challenges(count=3)
-        def number(pair):
+        def number(pair, refill=False):
             i,c=pair
-            resp=call(f'数值 · {no+1}.{i+1}',prompt=c.get('prompt',''),max_tokens=8192,temperature=1,
+            marker='补' if refill else ''
+            resp=call(f'数值 · {marker}{no+1}.{i+1}',prompt=c.get('prompt',''),max_tokens=8192,temperature=1,
                       fixture={'text':c.get('text','')})
-            return dict(text=resp.get('text','') if not resp.get('truncated') else '',expected_count=c['expected_count'])
+            out=dict(text=resp.get('text',''),truncated=bool(resp.get('truncated')),failure=resp.get('failure'),
+                     expected_count=c['expected_count'])
+            out['_auditMeta']=FE.transport_info(resp,model)
+            if spare and (resp.get('truncated') or resp.get('failure')=='timeout'):
+                out['replaceable']=True
+            return out
         with ThreadPoolExecutor(max_workers=3) as ex:
             outputs=list(ex.map(number,enumerate(cases)))
+            # Never resample a valid dissenting reply, range/shape error or
+            # duplicate. All attempts, including replaced slots, remain in audit.
+            while spare and not closed and time.monotonic()<deadline:
+                slots=[i for i,o in enumerate(outputs) if o.pop('replaceable',False)][:spare]
+                if not slots:
+                    break
+                fresh=DD.generate_dubias_challenges(count=len(slots))
+                for i,replacement in zip(slots,ex.map(lambda x:number(x,True),zip(slots,fresh))):
+                    outputs[i]=replacement
+                spare-=len(slots)
+        if version and no==0 and observations and all(x.get('status') in
+                ('http','transport','tls','protocol','invalid_response','timeout','truncated') for x in observations):
+            raise ValueError(_batch_zero_failure_message(observations, error_details))
+        return outputs
+
+    if version:
+        return VV.run(owner,p,model=model,endpoint=endpoint,protocol=protocol,
+                      scenario=scenario,simulated=sim,collect=collect,call=call,check=check,
+                      observations=observations,limit=limit,started=started,timeout=timeout)
+    batches=[]
+    metadata=[]
+    for no in (0,1):
+        outputs=collect(no)
+        metadata.extend(row['_auditMeta'] for row in outputs)
         batches.append(owner.dubias.analyze_outputs(outputs,allow_partial=True))
         if no == 0 and not batches[0]['used_outputs'] and observations and all(
             x.get('status') in ('http', 'transport', 'tls', 'protocol', 'invalid_response', 'timeout', 'truncated') for x in observations
@@ -693,7 +836,7 @@ def six(owner,p,allow_network,progress,cancel):
             passed=None if resp.get('failure') or resp.get('truncated') else BT.grade(resp.get('text',''),task['expected'])
             tasks.append(dict(test=BT.NAMES[key],group=j+1,passed=passed))
     tools=tools_test(call,seed)
-    kb=knowledge(call,model)
+    kb=knowledge(call,model) if demo_knowledge else None
     check()
     b0_valid=sum(1 for d in batches[0].get('diagnostics',[]) if _row_valid(d))
     b1_valid=sum(1 for d in batches[1].get('diagnostics',[]) if _row_valid(d))
@@ -735,10 +878,20 @@ def six(owner,p,allow_network,progress,cancel):
                samplesValid=valid_total,cellsRequested=6,
                audit=dict(seed=seed,version=BT.VERSION,taskVersion=task_version(),tasks=tasks,tools=tools,
                           knowledge=kb,knowledgeDigest=ref_hash(KBF) if kb else None,
+                          knowledgeNote='离线示例，不针对服务计分' if kb else '成对知识参考不足，未请求单方知识题',
                           requests=len(observations),limit=limit,observations=public_observations(observations),
                           batches=ranked,batchTops=batch_tops,batchConflict=conflict,
                           identifiers=dict(models=len(run['responseModels']),fingerprints=len(fp_groups)),
                           stopped=closed or time.monotonic()>=deadline))
+    run['collectionQuality']=FE.collection_quality(metadata,rows)
+    if not sim:
+        run['environmentTags']=sorted(digest([m.get('deployment'),m.get('model'),m.get('wire')])
+                                      for m in metadata)
+    if previous and (previous.get('environmentTags')!=run.get('environmentTags')
+                     or (not sim and (FE.collection_issue(run['collectionQuality'])
+                         or FE.collection_issue(previous.get('collectionQuality') or {})))):
+        run['confounderWarning']='部署、独立性或响应模板有变化，本轮仅保留记录，不作同题对照'
+        previous=None
     if previous:
         old=previous['audit']
         run['pairedComparison']=dict(referenceId=previous['id'],referenceDigest=previous['evidenceDigest'],
@@ -759,10 +912,7 @@ def six(owner,p,allow_network,progress,cancel):
     elif degraded:
         run['canSnapshot']=False
         run['degradedSamples']=True
-        if run.get('verdict') not in ('SUSPECTED_SWAP','SUSPECTED_ROUTING'):
-            watch(run,'部分样本异常',f'有效 {valid_total}/6 题（已达 4 题有效底线），保留归因结果但建议复测；禁止存为快照。')
-        else:
-            run['summary']=f'有效 {valid_total}/6 题（部分样本异常，禁止存快照）；'+(run.get('summary') or '')
+        watch(run,'部分样本异常',f'有效 {valid_total}/6 题，缺少完整双批对照；不判换模，不保存快照。')
     elif any(x.get('raw_out_of_range_count',0) for x in rows):
         # Parsing tolerates stray values, but an exact identity claim must not.
         watch(run,'数值越界','存在范围外数字，保留排名供复核，不确认身份或保存快照。')
@@ -802,11 +952,23 @@ def six(owner,p,allow_network,progress,cancel):
             'allowFilesApi': bool(p.get('allowFilesApi', False)),
             'simScenario': str(p.get('specificSimScenario') or spec_sim_map.get(scenario, 'astra63_native_clean')) if sim else '',
         }
+        spec_payload.update({k:p[k] for k in ('selectedProbes','selectedPollution','retentionDepth',
+             'deepCacheCheck','allowAdapt','allowContextRetry','enableAudioComposite',
+             '_overridesPath','_endpointMetadata') if k in p})
+        offset=len(observations)
+        def advance(done,_total,stage):
+            if progress:
+                progress(offset+done,limit,stage)
         spec_res = SP.run_specific_suite(
             spec_payload,
-            allow_network=allow_network,
+            allow_network=allow_network, on_progress=advance,
             cancel_event=cancel,
         )
+        check()
+        extra=spec_res['observations']
+        run['audit'].update(mainRequests=offset, mainLimit=original_limit, extraLimit=limit-main_limit)
+        run['audit']['observations'].extend(dict(o,index=offset+j+1) for j,o in enumerate(extra))
+        run['audit']['requests']=offset+len(extra)
         run['specificAudit'] = spec_res
         extra_checks = []
         if inc_specific:

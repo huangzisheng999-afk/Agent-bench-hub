@@ -736,6 +736,60 @@ def test_dubias_v2_bank_ds1214_holdouts_and_anti_spoof():
     assert fake_res['decision'] == 'not_model'
 
 
+def test_dubias_default_shared_rerank_v2_and_fallback(tmp_path, monkeypatch):
+    import dubias_detector as DD
+    import model_identifier as MI
+    from dubias_kernel._ranker import Ranker
+
+    det = DD.DubiasDetector()
+    art = det._ensure_loaded()
+    info = det.summary()
+    assert info['method'] == 'shared-rerank-v2'
+    assert info['tau'] == round(float(art['calibration']['transition_tau']), 3)
+
+    demo = json.loads((DEMO / 'app' / 'data' / 'dubias_demo_samples.json').read_text(encoding='utf-8'))
+    sample = demo['deepseek-v4.1-flash-1214']['outputs']
+
+    # Default path uses shared-rerank-v2 and matches explicit Ranker kernel
+    default_res = det.analyze_outputs(sample, allow_partial=True)
+    explicit_res = det.analyze_outputs(sample, allow_partial=True, kernel=Ranker(art))
+    assert default_res['method'] == 'shared-rerank-v2'
+    assert default_res['prediction'] == explicit_res['prediction']
+    assert default_res['probability'] == explicit_res['probability']
+    assert default_res['results'][:5] == explicit_res['results'][:5]
+
+    # Explicit kernel=None keeps legacy pure-Python base ranker
+    legacy_res = det.analyze_outputs(sample, allow_partial=True, kernel=None)
+    assert legacy_res['method'] == 'shared-detector-v2'
+
+    # Partial (2 replies) stays uncalibrated partial mode
+    partial_res = det.analyze_outputs(sample[:2], allow_partial=True)
+    assert partial_res['decision'] == 'partial'
+    assert partial_res['method'] == 'shared-ranker-partial-v1'
+    assert partial_res['probability'] is None
+
+    # Desktop scoring & standard blind test default to shared-rerank-v2
+    ident = MI.ModelIdentifier(
+        custom_bank_path=tmp_path / 'custom-bank.json',
+        runs_store_path=tmp_path / 'ident-runs.json',
+    )
+    desktop_res = ident.score_dubias_outputs(sample, claimed_model='deepseek-v4.1-flash-1214', record=False)
+    assert desktop_res['scoringMethod'] == 'shared-rerank-v2'
+    blind_res = ident.run_identification(
+        {'engine': 'dubias', 'mode': 'http', 'simScenario': 'ds1214_match', 'model': 'deepseek-v4.1-flash-1214'},
+        record=False,
+    )
+    assert blind_res['scoringMethod'] == 'shared-rerank-v2'
+
+    # Unbound calibration must never apply base tau to reranked scores; falls back safely
+    masked_ids = [f'm-{i}' for i in range(len(art['model_ids']))]
+    unbound_art = dict(art, model_ids=masked_ids)
+    monkeypatch.setattr(det, '_ensure_loaded', lambda: unbound_art)
+    assert det._ensure_kernel() is None
+    fb_res = det.analyze_outputs(sample, allow_partial=True)
+    assert fb_res['method'] == 'shared-detector-v2'
+    assert fb_res['probability'] is None
+
 
 def test_loopback_ds1214_http_and_stale_1017_detection(tmp_path):
     """Real 127.0.0.1 loopback server serving real ds1214 vs 1017 holdout replies + deepseek-v3 tokenizer."""

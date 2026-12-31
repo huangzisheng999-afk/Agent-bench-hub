@@ -161,9 +161,17 @@ body[data-active-page="monitor"] #topbar-model-chip { display:none; }
   .sidebar { width:68px; }
   .brand-header, .nav-item { justify-content:center; padding:0; }
   .brand-copy,.nav-item span,.sidebar-status span:not(.status-dot) { display:none; }
-  .sidebar-status { justify-content:center; }
+  .sidebar-status { justify-content:center; flex-direction:column; gap:4px; }
+  button.mini-round-btn.sidebar-uninstall-btn { margin-inline:auto; }
+  .sidebar-update-row { flex-direction:column; }
+  .sidebar-update-row .sidebar-btn { flex:none; }
   .sidebar-btn { font-size:0; }
   .sidebar-btn::after { content:"目录"; font-size:13px; }
+  #btn-installer::after { content:"更新"; }
+  #btn-desktop-shortcut::after { content:"快捷"; }
+  #installer-fallback-link::after { content:"下载"; }
+  .sidebar-btn.sidebar-update-download { margin-inline:auto; }
+  .sidebar-btn.sidebar-update-download::after { content:none; }
   .dual-gauge-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .analysis-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .tool-line { gap:6px; grid-template-columns:85px minmax(30px,1fr) auto 44px; }

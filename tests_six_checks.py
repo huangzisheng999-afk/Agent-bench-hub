@@ -66,10 +66,11 @@ def test_quick_triplet(bench, scenario, verdict, top):
     assert len(r['challengeEvidence']) == 3
     assert all('probability' not in x and x['distance']>0 for x in r['challengeEvidence'])
     assert not bench.ident_runs
+    assert r['scoringMethod'] == 'shared-rerank-v2'
     if scenario == 'ds1214_mixed':
         assert .10 < r['claimedMatch']['probability'] < .25
     if scenario == 'ds1214_triple':
-        assert r['claimedMatch']['probability'] > .89 and r['routingFlag']=='differentFamilies'
+        assert .75 < r['claimedMatch']['probability'] < .90 and r['routingFlag']=='differentFamilies'
 
 
 @pytest.mark.parametrize('scenario,verdict', [
@@ -488,4 +489,119 @@ def test_quick_tokenizer_repeats_after_confident_first_four(bench,monkeypatch):
     assert r['repeatChanges']>=1 and r['verdict']['top']['id']=='o200k'
     assert all(len(counts)==2 for counts in r['repeatCounts'])
 
+
+def test_radar_tokenizer_treats_residual_unknown_probability_as_measured():
+    import shutil
+    import subprocess
+
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node runtime not available')
+    fp_path = Path(__file__).resolve().parent / 'web' / 'fingerprint.js'
+    script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const start = src.indexOf('function _runTopPct(');
+const end = src.indexOf('function _getFpVizMode(');
+if (start < 0 || end <= start) throw new Error('radar helpers not found');
+const ctx = {};
+vm.runInNewContext(src.slice(start, end) + '\nthis._radarMetrics = _radarMetrics;', ctx);
+const evalTok = (tok) => ctx._radarMetrics({
+  engine: 'dubias',
+  verdict: 'MATCHED_CLAIMED',
+  topMatches: [{ model: 'gpt-6.3-astra', probabilityPct: 99 }],
+  checks: [],
+  tokenizer: tok,
+}).find((d) => d.label === '词表');
+
+const cases = {
+  residualExact: evalTok({
+    supported: true,
+    baselines: [13, 13, 13],
+    baselineDrift: false,
+    baselineDriftDelta: 0,
+    repeatChanges: 0,
+    unknown: 0.030714,
+    topClasses: [{ id: 'o200k', exact: 0.969282, related: 0.030708, total: 0.99999 }],
+    verdict: { kind: 'exact', claim: { vendor: 'OpenAI', probability: 0.9693, status: 'consistent' } },
+  }),
+  verdictUnknown: evalTok({
+    supported: true,
+    baselines: [13, 13],
+    baselineDrift: false,
+    unknown: 0.99,
+    verdict: { kind: 'unknown', claim: { vendor: 'Anthropic', probability: 0.99, status: 'consistent' } },
+  }),
+  baselineDrift: evalTok({
+    supported: true,
+    baselines: [13, 21],
+    baselineDrift: true,
+    baselineDriftDelta: 8,
+    unknown: 0.01,
+    verdict: { kind: 'exact', claim: { vendor: 'OpenAI', probability: 0.99, status: 'consistent' } },
+  }),
+  repeatChanges: evalTok({
+    supported: true,
+    baselines: [13, 13, 13],
+    baselineDrift: false,
+    repeatChanges: 2,
+    unknown: 0.01,
+    verdict: { kind: 'exact', claim: { vendor: 'OpenAI', probability: 0.99, status: 'consistent' } },
+  }),
+  repeatIncomplete: evalTok({
+    supported: true,
+    baselines: [13, 13],
+    baselineDrift: false,
+    repeatIncomplete: true,
+    unknown: 0.01,
+    verdict: { kind: 'exact', claim: { vendor: 'OpenAI', probability: 0.99, status: 'consistent' } },
+  }),
+  baselinesIncomplete: evalTok({
+    supported: true,
+    baselines: [13],
+    baselineDrift: false,
+    unknown: 0.01,
+    verdict: { kind: 'exact', claim: { vendor: 'OpenAI', probability: 0.99, status: 'consistent' } },
+  }),
+  fallbackLowUnknown: evalTok({
+    supported: true,
+    baselines: [13, 13],
+    baselineDrift: false,
+    unknown: 0.03,
+    topClasses: [{ id: 'o200k', total: 0.97 }],
+  }),
+  fallbackHighUnknown: evalTok({
+    supported: true,
+    baselines: [13, 13],
+    baselineDrift: false,
+    unknown: 0.95,
+  }),
+};
+console.log(JSON.stringify(cases));
+"""
+    proc = subprocess.run([node, '-e', script, str(fp_path)], capture_output=True, text=True, encoding='utf-8', check=True)
+    res = json.loads(proc.stdout)
+
+    assert res['residualExact']['state'] == 'measured'
+    assert res['residualExact']['measured'] is True
+    assert round(res['residualExact']['v'] * 100) == 97
+
+    assert res['verdictUnknown']['state'] == 'anomaly'
+    assert res['verdictUnknown']['reason'] == '词表未识别'
+
+    assert res['baselineDrift']['state'] == 'anomaly'
+    assert '+8 tok' in res['baselineDrift']['reason']
+
+    assert res['repeatChanges']['state'] == 'anomaly'
+    assert '2 题' in res['repeatChanges']['reason']
+
+    assert res['repeatIncomplete']['state'] == 'anomaly'
+    assert res['repeatIncomplete']['reason'] == '复测不完整'
+
+    assert res['baselinesIncomplete']['state'] == 'anomaly'
+    assert res['baselinesIncomplete']['reason'] == '基线不完整'
+
+    assert res['fallbackLowUnknown']['state'] == 'measured'
+    assert res['fallbackHighUnknown']['state'] == 'anomaly'
 
