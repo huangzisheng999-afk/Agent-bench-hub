@@ -823,7 +823,7 @@ function runScenario(mode, updateResp) {
   // 2) Live mode with update available -> 1 silent startup call, icon visible with version, download + manual force=1 + fallback works
   const updUrl = 'https://github.com/huangzisheng999-afk/Agent-bench-hub/releases/download/v9.9.9/AgentBench-Setup-9.9.9-win-x64.exe';
   const liveUpd = runScenario('live', {
-    ok: true, hasUpdate: true, currentVersion: '1.2.2', latestVersion: '9.9.9',
+    ok: true, hasUpdate: true, currentVersion: '1.2.3', latestVersion: '9.9.9',
     assetName: 'AgentBench-Setup-9.9.9-win-x64.exe', downloadUrl: updUrl, releaseUrl: updUrl, directInstaller: true,
   });
   await liveUpd.advance(2500);
@@ -853,7 +853,7 @@ function runScenario(mode, updateResp) {
 
   // 2b) Live mode download fallback link shown when browser open returns 502
   const liveFailOpen = runScenario('live', {
-    ok: true, hasUpdate: true, currentVersion: '1.2.2', latestVersion: '9.9.9',
+    ok: true, hasUpdate: true, currentVersion: '1.2.3', latestVersion: '9.9.9',
     assetName: 'AgentBench-Setup-9.9.9-win-x64.exe', downloadUrl: updUrl, releaseUrl: updUrl, directInstaller: true,
     __failOpen: true,
   });
@@ -885,7 +885,7 @@ function runScenario(mode, updateResp) {
   };
 
   // 4) Live mode when up-to-date -> 1 silent call, icon hidden, 0 toasts
-  const liveCurrent = runScenario('live', { ok: true, hasUpdate: false, currentVersion: '1.2.2', latestVersion: '1.2.2' });
+  const liveCurrent = runScenario('live', { ok: true, hasUpdate: false, currentVersion: '1.2.3', latestVersion: '1.2.3' });
   await liveCurrent.advance(2500);
   results.liveCurrent = {
     autoCalls: liveCurrent.fetches.filter(f => f.url.startsWith('/api/update/check')).length,
