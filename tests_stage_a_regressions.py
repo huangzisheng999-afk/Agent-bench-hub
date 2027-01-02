@@ -210,6 +210,52 @@ def test_f1_active_run_and_stale_ratio_and_explicit_log_switch(tmp_path, monkeyp
     assert snap2['last_input_tokens'] == 16000
 
 
+def test_f1_idle_to_active_and_uncertain_alias_not_merged(monkeypatch):
+    monkeypatch.setattr(BC, '_catalog_entry', lambda _model: {})
+
+    # Uncertain aliases / distinct tags must NOT be merged
+    assert BC._same_model_identity('qwen3:14b', 'qwen3:32b', 'ollama') is False
+    assert BC._same_model_identity('llama3:8b', 'qwen3:8b', 'ollama') is False
+    assert BC._same_model_identity('provA/model-x', 'provB/model-x', 'codex') is False
+    assert BC._same_model_identity('qwen3:latest', 'qwen3', 'ollama') is True
+
+    # Idle process -> active session on different model -> stopped: never leaks old window
+    base = {
+        'agent': 'ollama',
+        'configured_model': 'qwen3:14b',
+        'context_window': 64000,
+        'context_window_source': 'endpoint',
+    }
+    idle_snap = {'sources': [{'key': 'ollama', 'running': True, 'main_pid': 42}], 'agents': []}
+    res_idle = BC.resolve_agent_model_state(base, idle_snap)
+    assert res_idle['runtime_state'] == 'idle_process'
+    assert res_idle['context_window'] == 64000
+    assert res_idle['context_ratio'] is None
+
+    active_other_tag = {
+        'sources': [{'key': 'ollama', 'running': True, 'main_pid': 42}],
+        'agents': [{
+            'agent': 'ollama', 'running': True, 'model': 'qwen3:32b',
+            'last_input_tokens': 16000, 'context_window': None, 'context_window_source': 'unknown',
+        }],
+    }
+    res_active = BC.resolve_agent_model_state(base, active_other_tag)
+    assert res_active['active_model'] == 'qwen3:32b'
+    assert res_active['context_window'] is None
+    assert res_active['context_window_source'] == 'unknown'
+    assert res_active['context_ratio'] is None
+    assert res_active['last_input_tokens'] == 16000
+
+
+def test_f1_frontend_model_card_and_monitor_unknown_window_display():
+    app_js = (ROOT / 'web' / 'app.js').read_text(encoding='utf-8')
+    # Ensure distinct labels for config, catalog/endpoint, explicit log, and inferred sources
+    for marker in ('配置值', '目录声明', '日志实报', '推断值', '未知 · 已用'):
+        assert marker in app_js
+    assert "tok.context_window ? fmtInt(tok.context_window) : '未知'" in app_js
+    assert 'Boolean(tok.context_window) && tok.context_ratio != null' in app_js
+
+
 # ===========================================================================
 # F2 / A03: Scoped monitor window cache, revocation, ordering & safety
 # ===========================================================================
@@ -849,3 +895,168 @@ function runScenario(mode, updateResp) {
     assert res['liveCurrent']['autoCalls'] == 1
     assert res['liveCurrent']['dlHidden'] is True
     assert res['liveCurrent']['toasts'] == []
+
+
+# ===========================================================================
+# F4 / A05: Hot config reload (64k -> 128k) on existing, new, log, switch & restart
+# ===========================================================================
+
+def test_f4_hot_config_reload_64k_to_128k_matrix(tmp_path, monkeypatch):
+    monkeypatch.delenv('CODEX_MODEL_CONTEXT_WINDOW', raising=False)
+    monkeypatch.delenv('CLAUDE_CODE_MAX_CONTEXT_TOKENS', raising=False)
+    monkeypatch.setattr(BC, '_catalog_entry', lambda _model: {})
+
+    cx_root = tmp_path / 'codex-hot'
+    sess_dir = cx_root / 'sessions' / '2027' / '01' / '02'
+    sess_dir.mkdir(parents=True)
+    cfg_path = cx_root / 'config.toml'
+    cfg_path.write_text('model = "synth-A"\nmodel_context_window = 64000\n', encoding='utf-8')
+
+    now_s = time.time()
+    # Existing session without explicit log window
+    s1_file = sess_dir / 'rollout-existing.jsonl'
+    s1_file.write_text('\n'.join(json.dumps(e) for e in [
+        {'type': 'turn_context', 'timestamp': now_s - 20, 'payload': {'model': 'synth-A'}},
+        {'type': 'event_msg', 'timestamp': now_s - 10, 'payload': {
+            'type': 'token_count',
+            'info': {'last_token_usage': {'input_tokens': 16000, 'output_tokens': 100}},
+        }},
+    ]) + '\n', encoding='utf-8')
+
+    # Existing session WITH explicit log window (200k) -> must NOT be overwritten by config
+    s_log_file = sess_dir / 'rollout-explicit-log.jsonl'
+    s_log_file.write_text('\n'.join(json.dumps(e) for e in [
+        {'type': 'turn_context', 'timestamp': now_s - 18, 'payload': {'model': 'synth-A'}},
+        {'type': 'event_msg', 'timestamp': now_s - 8, 'payload': {
+            'type': 'token_count',
+            'info': {
+                'model_context_window': 200000,
+                'last_token_usage': {'input_tokens': 20000, 'output_tokens': 100},
+            },
+        }},
+    ]) + '\n', encoding='utf-8')
+
+    ad = LA.Adapter(
+        'codex', 'Codex', ('codex.exe',), '.codex',
+        root=cx_root, sessions_subdir='sessions', session_glob='*/*/*/rollout-*.jsonl',
+    )
+    db_path = tmp_path / 'f4-store.sqlite3'
+    store1 = CWS.ContextWindowStore(db_path)
+    monkeypatch.setattr(
+        LA, 'discover_processes',
+        lambda _adapters: {'codex': {'running': True, 'main_pid': 9001, 'pids': [9001], 'session_ids': set()}},
+    )
+
+    svc1 = LA.LiveAgentService(adapters=(ad,))
+    svc1.set_ctx_store(store1)
+    svc1.refresh_once()
+    snap_before = svc1.snapshot()
+    by_sid_before = {a['session_id']: a for a in snap_before['agents']}
+    assert by_sid_before['rollout-existing']['context_window'] == 64000
+    assert by_sid_before['rollout-existing']['context_window_source'] == 'config'
+    assert by_sid_before['rollout-existing']['context_ratio'] == pytest.approx(16000 / 64000, rel=1e-5)
+    assert by_sid_before['rollout-explicit-log']['context_window'] == 200000
+    assert by_sid_before['rollout-explicit-log']['context_window_source'] == 'log'
+    assert by_sid_before['rollout-explicit-log']['context_ratio'] == pytest.approx(20000 / 200000, rel=1e-5)
+
+    # Hot-edit config.toml from 64000 -> 128000 (without modifying s1_file!)
+    cfg_path.write_text('model = "synth-A"\nmodel_context_window = 128000\n', encoding='utf-8')
+    # Also create a brand-new session s2 after the config edit
+    s2_file = sess_dir / 'rollout-new.jsonl'
+    s2_file.write_text('\n'.join(json.dumps(e) for e in [
+        {'type': 'turn_context', 'timestamp': now_s - 5, 'payload': {'model': 'synth-A'}},
+        {'type': 'event_msg', 'timestamp': now_s - 2, 'payload': {
+            'type': 'token_count',
+            'info': {'last_token_usage': {'input_tokens': 16000, 'output_tokens': 80}},
+        }},
+    ]) + '\n', encoding='utf-8')
+
+    svc1.refresh_once()
+    snap_after = svc1.snapshot()
+    by_sid_after = {a['session_id']: a for a in snap_after['agents']}
+    # 1) Existing session without explicit log updates to 128k on next refresh
+    assert by_sid_after['rollout-existing']['context_window'] == 128000
+    assert by_sid_after['rollout-existing']['context_window_source'] == 'config'
+    assert by_sid_after['rollout-existing']['context_ratio'] == pytest.approx(16000 / 128000, rel=1e-5)
+    # 2) New session immediately gets 128k
+    assert by_sid_after['rollout-new']['context_window'] == 128000
+    assert by_sid_after['rollout-new']['context_window_source'] == 'config'
+    assert by_sid_after['rollout-new']['context_ratio'] == pytest.approx(16000 / 128000, rel=1e-5)
+    # 3) Explicit log session is NOT overwritten by config hot-reload
+    assert by_sid_after['rollout-explicit-log']['context_window'] == 200000
+    assert by_sid_after['rollout-explicit-log']['context_window_source'] == 'log'
+    assert by_sid_after['rollout-explicit-log']['context_ratio'] == pytest.approx(20000 / 200000, rel=1e-5)
+
+    # 3b) Even if cached config_snapshot in BenchCore still holds old 64k/config,
+    #     resolve_agent_model_state picks up the live hot-reloaded 128k/config!
+    stale_base = {
+        'agent': 'codex',
+        'configured_model': 'synth-A',
+        'context_window': 64000,
+        'context_window_source': 'config',
+    }
+    merged_hot = BC.resolve_agent_model_state(
+        stale_base,
+        {'sources': snap_after['sources'], 'agents': [by_sid_after['rollout-existing']]},
+        ctx_store=store1,
+    )
+    assert merged_hot['context_window'] == 128000
+    assert merged_hot['context_window_source'] == 'config'
+    assert merged_hot['context_ratio'] == pytest.approx(16000 / 128000, rel=1e-5)
+
+    # 4) Model switch after hot-reload using per-model config (Qoder settings.json)
+    q_root = tmp_path / 'qoder-hot'
+    q_proj = q_root / 'projects' / 'p1'
+    q_proj.mkdir(parents=True)
+    q_cfg = q_root / 'settings.json'
+    q_cfg.write_text(json.dumps({
+        'providers': {'p': {'models': [{'id': 'q-model-a', 'contextWindow': 64000}]}},
+    }), encoding='utf-8')
+    q_file = q_proj / 's-hot.jsonl'
+    q_file.write_text('\n'.join(json.dumps(e) for e in [
+        {'type': 'assistant', 'timestamp': now_s - 10, 'uuid': 'u1', 'message': {
+            'model': 'q-model-a', 'usage': {'input_tokens': 16000, 'output_tokens': 50, 'request_id': 'req1'},
+            'content': [{'type': 'text', 'text': 'hi'}],
+        }},
+    ]) + '\n', encoding='utf-8')
+    q_ad = LA.Adapter('qoder', 'Qoder', ('Qoder.exe',), '.qoder', root=q_root)
+    q_st = LA.SessionState(q_ad, q_file, 'p1', 's-hot', ctx_store=store1)
+    q_st.read_new()
+    assert q_st.snapshot(now_s, running=True)['context_window'] == 64000
+
+    # Hot-edit q-model-a: 64000 -> 128000
+    q_cfg.write_text(json.dumps({
+        'providers': {'p': {'models': [{'id': 'q-model-a', 'contextWindow': 128000}]}},
+    }), encoding='utf-8')
+    q_snap2 = q_st.snapshot(now_s, running=True)
+    assert q_snap2['context_window'] == 128000
+    assert q_snap2['context_ratio'] == pytest.approx(16000 / 128000, rel=1e-5)
+
+    # Switch to unconfigured q-model-b -> unknown (never inherits 128k)
+    with q_file.open('a', encoding='utf-8') as fh:
+        fh.write(json.dumps({
+            'type': 'assistant', 'timestamp': now_s - 2, 'uuid': 'u2', 'message': {
+                'model': 'q-model-b', 'usage': {'input_tokens': 16000, 'output_tokens': 50, 'request_id': 'req2'},
+                'content': [{'type': 'text', 'text': 'hi2'}],
+            },
+        }) + '\n')
+    q_st.read_new()
+    q_snap3 = q_st.snapshot(now_s, running=True)
+    assert q_snap3['model'] == 'q-model-b'
+    assert q_snap3['context_window'] is None
+    assert q_snap3['context_window_source'] == 'unknown'
+    assert q_snap3['context_ratio'] is None
+    assert q_snap3['last_input_tokens'] == 16000
+
+    # 5) Across cold restart (brand-new LiveAgentService & ContextWindowStore on same db/files)
+    store2 = CWS.ContextWindowStore(db_path)
+    svc2 = LA.LiveAgentService(adapters=(ad,))
+    svc2.set_ctx_store(store2)
+    svc2.refresh_once()
+    by_sid_restart = {a['session_id']: a for a in svc2.snapshot()['agents']}
+    assert by_sid_restart['rollout-existing']['context_window'] == 128000
+    assert by_sid_restart['rollout-existing']['context_window_source'] == 'config'
+    assert by_sid_restart['rollout-new']['context_window'] == 128000
+    assert by_sid_restart['rollout-explicit-log']['context_window'] == 200000
+    assert by_sid_restart['rollout-explicit-log']['context_window_source'] == 'log'
+
