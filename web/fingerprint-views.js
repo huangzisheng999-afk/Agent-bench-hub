@@ -255,34 +255,141 @@
     return `CLI 启动尝试 ${l.attempts} 次 · 实际启动 ${l.cliLaunches} 次 · 有效返回 ${l.cliResponses??0} 次（内部请求数未知）`;
   }
 
-  function costText(p) {
-    const f=p.forecast;
-    if (p.source==='simulation') return `本地模拟（最多 ${p.budget.limit} 步 · 不联网不计费）`;
-    if (p.mode==='desktop') return `桌面手动回采（Bench 不发送请求）`;
-    const unit=p.mode==='cli'?'次启动':'次请求';
-    return `上限 ${p.budget.limit} ${unit} · 费用${Number.isFinite(f.estimatedCost)?'约 '+number(f.estimatedCost):'按渠道计费'}`;
+  const COST_STATUSES = new Set(['local_free', 'estimated', 'unknown_price', 'unmetered_modality', 'host_unobservable']);
+
+  function costMetaOf(p, ticketOrMeta = null) {
+    const raw = ticketOrMeta?.costMeta || ticketOrMeta;
+    if (raw && typeof raw === 'object' && COST_STATUSES.has(raw.status)) {
+      return {
+        status: raw.status,
+        priceKnown: Boolean(raw.priceKnown),
+        estimatedCost: Number.isFinite(Number(raw.estimatedCost)) ? Number(raw.estimatedCost) : null,
+        label: String(raw.label || ''),
+        disclaimer: String(raw.disclaimer || ''),
+      };
+    }
+    if (!p) {
+      return { status: 'unknown_price', priceKnown: false, estimatedCost: null, label: '费用未知（按渠道计费）', disclaimer: '' };
+    }
+    if (p.source === 'simulation' || p.mode === 'desktop') {
+      return {
+        status: 'local_free',
+        priceKnown: true,
+        estimatedCost: 0,
+        label: p.mode === 'desktop' ? '桌面手动（Bench 不发请求）' : '本地模拟（不联网不计费）',
+        disclaimer: '',
+      };
+    }
+    if (p.mode === 'cli') {
+      return {
+        status: 'host_unobservable',
+        priceKnown: false,
+        estimatedCost: null,
+        label: '费用未知（CLI 内部请求数未知）',
+        disclaimer: 'CLI 宿主内部实际发起的模型请求数与费用均不可观测，不按免费或 0 元处理',
+      };
+    }
+    const hasMedia = Array.isArray(p.design?.media) && p.design.media.length > 0;
+    const hasUpload = Boolean(p.flags?.allowFilesApi || p.parts?.auxiliary);
+    const hasPrice = p.budget?.inputPrice != null && p.budget?.outputPrice != null;
+    const est = Number.isFinite(p.forecast?.estimatedCost) ? p.forecast.estimatedCost : null;
+    if (hasMedia || hasUpload) {
+      return {
+        status: 'unmetered_modality',
+        priceKnown: false,
+        estimatedCost: est,
+        label: hasPrice && est != null ? `文本约 ${number(est)}（媒体/思考费用未知）` : '费用未知（含媒体 · 按渠道计费）',
+        disclaimer: '含媒体上传或隐藏思考 Token，无法按纯文本完整估价，未知部分不按免费或 0 元处理',
+      };
+    }
+    if (hasPrice && est != null) {
+      return {
+        status: 'estimated',
+        priceKnown: true,
+        estimatedCost: est,
+        label: `约 ${number(est)}`,
+        disclaimer: '按所填单价估算，最终以渠道实际账单为准',
+      };
+    }
+    return {
+      status: 'unknown_price',
+      priceKnown: false,
+      estimatedCost: null,
+      label: '费用未知（按渠道计费）',
+      disclaimer: '未填写单价，未知价格不按免费或 0 元处理',
+    };
   }
 
-  function cost(p) {
-    const f=p.forecast;
-    const est=f.secondsEstimate?f.secondsEstimate.map(dur).join('–'):(f.localOnly?'本地计算':'未知');
-    const limText=p.mode==='desktop'?'手动回采':p.source==='simulation'?`${p.budget.limit} 步`:`${p.budget.limit} 次`;
-    const feeText=f.localOnly?'不计费':(Number.isFinite(f.estimatedCost)?'约 '+number(f.estimatedCost):'按渠道');
-    const sub=p.mode==='desktop'
-      ? '桌面手动回采 · Bench 不主动发送模型请求'
-      : f.localOnly
-      ? '本地演示样本 · 不联网不计费'
-      : (p.design.d2 ? '独立实验 · 不自动重试' : p.mode==='cli' ? 'CLI 内部请求数未知' : '含重试与按需补采 · 确认后才会发送');
+  function formatDiffVal(v) {
+    if (v == null || v === '') return '未设';
+    if (Array.isArray(v)) return v.length ? v.map((x) => t(x)).join('、') : '无';
+    if (typeof v === 'boolean') return v ? '开启' : '关闭';
+    return String(v);
+  }
+
+  function planDiffBox(planDiff, { title = '计划已更新' } = {}) {
+    if (!planDiff?.changed || !Array.isArray(planDiff.reasons) || !planDiff.reasons.length) return '';
+    const rows = planDiff.reasons.map((r) => {
+      const hasChange = r.before !== undefined || r.after !== undefined;
+      const changeSpan = hasChange
+        ? `<span class="sa-plan-diff-delta ab-mono">${esc(formatDiffVal(r.before))} → ${esc(formatDiffVal(r.after))}</span>`
+        : '';
+      return `<li><span>${esc(r.label || r.code || '配置已变化')}</span>${changeSpan}</li>`;
+    }).join('');
+    return `<div class="sa-plan-diff-card" data-changed="true">
+      <div class="sa-plan-diff-head"><strong>${esc(title)}</strong>${tag(`${planDiff.reasons.length} 项变更`, 'warn')}</div>
+      <ul class="sa-plan-diff-list">${rows}</ul>
+    </div>`;
+  }
+
+  function costText(p, ticket = null) {
+    const cm = costMetaOf(p, ticket);
+    if (cm.status === 'local_free') {
+      return p.mode === 'desktop' ? '桌面手动回采（Bench 不发送请求）' : `本地模拟（最多 ${p.budget.limit} 步 · 不联网不计费）`;
+    }
+    const unit = p.mode === 'cli' ? '次启动' : '次请求';
+    return `推理上限 ${p.budget.limit} ${unit} · ${cm.label || '费用未知（按渠道计费）'}`;
+  }
+
+  function cost(p, ticket = null, fallbackCatalogCount = 0) {
+    const f = p.forecast;
+    const cm = costMetaOf(p, ticket);
+    const est = f.secondsEstimate ? f.secondsEstimate.map(dur).join('–') : (cm.status === 'local_free' ? '本地计算' : '未知');
+    const limText = p.mode === 'desktop' ? '手动回采' : p.source === 'simulation' ? `${p.budget.limit} 步` : `${p.budget.limit} 次`;
+    const feeText = cm.status === 'local_free'
+      ? (p.mode === 'desktop' ? 'Bench 不计费' : '不计费')
+      : cm.status === 'estimated' && cm.estimatedCost != null
+      ? `约 ${number(cm.estimatedCost)}`
+      : cm.status === 'host_unobservable'
+      ? '未知（CLI）'
+      : cm.status === 'unmetered_modality'
+      ? (cm.estimatedCost != null ? `文本约 ${number(cm.estimatedCost)} + 媒体未知` : '费用未知（含媒体）')
+      : '费用未知（按渠道）';
+    const sub = cm.disclaimer
+      || (p.mode === 'desktop'
+        ? '桌面手动回采 · Bench 不主动发送模型请求'
+        : cm.status === 'local_free'
+        ? '本地演示样本 · 不联网不计费'
+        : (p.design.d2 ? '独立实验 · 不自动重试' : '含重试与按需补采 · 确认后才会发送'));
+    const catCounter = ticket?.catalogCounter || null;
+    const catReqs = Number(catCounter?.sessionCatalogRequests ?? fallbackCatalogCount ?? 0) || 0;
+    const catInf = Number(catCounter?.catalogInferenceRequests ?? 0) || 0;
+    const showCatalog = p.mode === 'http' && p.source !== 'simulation';
+    const catLine = showCatalog
+      ? `<div class="sa-catalog-line"><span>目录查询 <strong class="num">${catReqs}</strong> 次（推理 ${catInf} 次）</span><small>${esc(catCounter?.note || '不计入本次推理预算上限')}</small></div>`
+      : '';
     return `<div class="fp-time-grid">
-        <span>请求上限<strong>${esc(limText)}</strong></span>
+        <span>推理上限<strong>${esc(limText)}</strong></span>
         <span>预计耗时<strong>${esc(est)}</strong></span>
-        <span>计费说明<strong class="sa-cost-accent">${esc(feeText)}</strong></span>
+        <span>计费口径<strong class="sa-cost-accent" data-cost-status="${esc(cm.status)}">${esc(feeText)}</strong></span>
       </div>
-      <div class="sa-line"><small>${esc(sub)}</small>${link('budget','预算明细')}</div>`;
+      ${catLine}
+      <div class="sa-line"><small>${esc(sub)}</small>${link('budget', '预算明细')}</div>`;
   }
 
   function breakdown(p, opts={}) {
     const f=p.forecast, b=p.budget;
+    const cm=costMetaOf(p, opts.costMeta);
     const activeParts=Object.entries(p.parts).filter(([,n])=>n);
     const totalParts=activeParts.reduce((a,[,n])=>a+n,0);
     const unit=p.mode==='desktop'?'手动步骤':p.source==='simulation'?'模拟步数':p.mode==='cli'?'启动尝试':'请求尝试';
@@ -296,11 +403,11 @@
       (f.secondsEstimate?f.secondsEstimate.map(dur).join('–'):'未知');
     const timeSub=(p.mode==='desktop'||p.source==='simulation')?'无网络超时限制':`超时上限 ${dur(b.seconds)}`;
     const tokenVal=`${number(f.textInputEstimate)} / ${number(f.textOutputEstimate)}`;
-    const feeVal=f.localOnly?'不计费':(Number.isFinite(f.estimatedCost)?'约 '+number(f.estimatedCost):'按渠道计费');
+    const feeVal=cm.label || (cm.status==='local_free'?'不计费':'费用未知（按渠道计费）');
     const hasCustomLimits=b.maxCost!=null||b.maxInputTokens!=null||b.maxOutputTokens!=null||b.inputPrice!=null||b.outputPrice!=null;
     const feeSub=b.maxCost!=null?`费用上限 ${number(b.maxCost)}`:
       (b.maxInputTokens!=null||b.maxOutputTokens!=null)?`Token 上限 ${b.maxInputTokens??'不限'} / ${b.maxOutputTokens??'不限'}`:
-      '费用上限 未设置';
+      (cm.status==='unknown_price'?'未知价格不按免费或 0 元处理':cm.status==='host_unobservable'?'CLI 内部请求数未知':'费用上限 未设置');
 
     const metaBits=[
       opts.providerName?`${opts.providerName}（${p.binding.channel}）`:p.binding.channel,
@@ -308,19 +415,28 @@
       p.parentId?`增量目的：${p.intent==='routing'?'追加混用采样':t(p.intent)}`:'',
     ].filter(Boolean);
 
+    const catCounter=opts.catalogCounter||null;
+    const catReqs=Number(catCounter?.sessionCatalogRequests??opts.localCatalogCount??0)||0;
+    const catRow=(p.mode==='http'&&p.source!=='simulation')
+      ? pair('本次会话目录查询（0 推理）', `${catReqs} 次 · 不计入推理预算上限`)
+      : '';
+
     const detailRows=
       pair('渠道 / 载体',p.binding.channel)+
+      catRow+
       (p.design.d2?pair('独立实验',p.design.d2.name):pair('型号匹配',t(p.alias)))+
       pair('完整方案上界（含可选项）',`${totalParts} ${unit}`)+
-      (f.numericOutputScenario&&!f.localOnly?pair('仅数值题 · 按每题输出上限',`${number(f.numericOutputScenario)} Token · 估计费用 ${number(f.numericCostScenario)}`):'')+
+      (f.numericOutputScenario&&cm.status!=='local_free'?pair('仅数值题 · 按每题输出上限',`${number(f.numericOutputScenario)} Token · 估计费用 ${number(f.numericCostScenario)}`):'')+
       pair('总输入 / 输出 Token 上限',`${b.maxInputTokens??'未设'} / ${b.maxOutputTokens??'未设'}`)+
       pair('单价（每百万 Token）',`${number(b.inputPrice)} 输入 · ${number(b.outputPrice)} 输出`)+
       pair('费用上限',b.maxCost??'未设置')+
+      (cm.disclaimer?message(cm.disclaimer):'')+
       (p.mode==='http'&&p.source!=='simulation'?message('耗时、Token 与费用按本机规则估算，媒体与隐藏思考 Token 可能不计入估算；服务端账单以渠道实际结算为准。'):'')+
       (!f.localOnly&&f.basis?message(f.basis):'')+
       (p.notes?.length?list(p.notes):'');
 
-    return `<div class="sa-bd-hero" data-brand="${esc(logo.key)}"${styleAttr}>
+    return `${planDiffBox(opts.planDiff, { title: opts.diffTitle || '计划变更说明（请重新核对）' })}
+      <div class="sa-bd-hero" data-brand="${esc(logo.key)}"${styleAttr}>
         <div class="sa-bd-hero-top">
           <span class="sa-bd-logo" aria-hidden="true">${uniqueLogoSvg(logo.svg)}</span>
           <div class="sa-bd-hero-main">
@@ -336,7 +452,7 @@
       </div>
       <div class="sa-bd-kpis">
         <div class="sa-bd-kpi">
-          <span>授权硬上限</span>
+          <span>推理授权硬上限</span>
           <strong>${esc(limitVal)}</strong>
           <small>${esc(limitSub)}</small>
         </div>
@@ -352,10 +468,11 @@
         </div>
         <div class="sa-bd-kpi">
           <span>费用与限额</span>
-          <strong class="sa-cost-accent">${esc(feeVal)}</strong>
+          <strong class="sa-cost-accent" data-cost-status="${esc(cm.status)}">${esc(feeVal)}</strong>
           <small>${esc(feeSub)}</small>
         </div>
       </div>
+      ${p.mode==='http'&&p.source!=='simulation'?`<div class="sa-catalog-line sa-catalog-line-dialog"><span>目录查询计数（独立于推理）：<strong class="num">${catReqs}</strong> 次 · 触发推理 0 次</span><small>${esc(catCounter?.note||'目录查询不消耗推理预算上限')}</small></div>`:''}
       ${activeParts.length?`<div class="sa-bd-scope">
         <div class="sa-line">
           <b>采样构成</b>
@@ -769,23 +886,269 @@
     </div>`;
   }
 
-  function progress(data,p) {
-    const done=Number(data.completed)||0,total=Number(data.total)||p?.budget.limit||0;
-    const pct=total?Math.min(100,Math.round(done*100/total)):0;
-    const completed=data.completedItems||{};
-    const plannedKeys=p?Object.entries(p.parts).filter(([k,n])=>n&&!['retry','auxiliary','followup'].includes(k)).map(([k])=>k):Object.keys(completed);
-    const modCards=plannedKeys.map(k=>{
-      const hit=completed[k] || (k==='numbers'?completed.identity:null);
-      const tone=hit?(hit.failed?'warn':'ok'):(done?'accent':'muted');
-      const val=hit?(hit.failed?'未完成':(hit.nearest?`${hit.nearest} · `:'')+`${hit.valid} / ${hit.planned}`):(done?'采样中…':'等待队列');
-      return `<div class="six-item" data-tone="${tone}"><div class="six-key"><i></i><span>${esc(k==='d2'?(p?.design?.d2?.name||'DeepSeek 实验'):t(k))}</span></div><b>${esc(val)}</b></div>`;
-    }).join('');
-    return `<div class="fp-progress-box">
-        <div class="fp-progress-top"><strong>${esc(data.stage||'正在初始化采样')}</strong><span class="num"><b>${done}</b> / ${total||'—'}（${pct}%）</span></div>
-        <div class="fp-progress-track"><div class="fp-progress-fill" style="width:${pct}%"></div></div>
-        <div class="fp-progress-times"><span>已用 ${Math.round(data.elapsedSec||0)} 秒 · 分母为授权上限，按需跳过不补满</span><span>点左侧「取消检测」立即停止新请求</span></div>
+  function accountingCostLabel(acc, isCli = false) {
+    const st = acc?.costStatus || (isCli ? 'host_unobservable' : 'unknown_price');
+    if (st === 'local_free') return '本地不计费';
+    if (st === 'estimated' && Number.isFinite(Number(acc?.estimatedCost))) return `约 ${number(Number(acc.estimatedCost))}`;
+    if (st === 'host_unobservable' || isCli) return '费用未知（CLI 内部请求数未知）';
+    if (st === 'unmetered_modality') return '费用未知（含媒体/思考项）';
+    return '费用未知（按渠道计费）';
+  }
+
+  function accountingGrid(acc, opts = {}) {
+    if (!acc || typeof acc !== 'object') return '';
+    const isCli = opts.mode === 'cli' || Boolean(acc.cliProviderRequestsUnknown) || acc.costStatus === 'host_unobservable';
+    const dispatched = Number(acc.dispatched ?? acc.completed ?? 0) || 0;
+    const succeeded = Number(acc.succeeded ?? 0) || 0;
+    const invalid = Number(acc.invalid ?? 0) || 0;
+    const inFlight = Number(acc.inFlight ?? 0) || 0;
+    const notDispatched = Number(acc.notDispatched ?? Math.max(0, (Number(acc.limit) || 0) - dispatched)) || 0;
+    const catalogReqs = Number(acc.catalogRequests ?? 0) || 0;
+    const feeText = accountingCostLabel(acc, isCli);
+    const unit = isCli ? '次启动' : '次';
+    return `<div class="sa-accounting-wrap">
+      <div class="sa-accounting-grid" aria-label="实时分列账单">
+        <div class="sa-acc-cell"><span>已派发</span><strong class="num">${dispatched} ${unit}</strong></div>
+        <div class="sa-acc-cell" data-tone="ok"><span>有效完成</span><strong class="num">${succeeded}</strong></div>
+        <div class="sa-acc-cell" data-tone="${invalid ? 'warn' : 'muted'}"><span>无效 / 失败</span><strong class="num">${invalid}</strong></div>
+        <div class="sa-acc-cell" data-tone="${inFlight ? 'accent' : 'muted'}"><span>在途结算</span><strong class="num">${inFlight}</strong></div>
+        <div class="sa-acc-cell"><span>未派发</span><strong class="num">${notDispatched}</strong></div>
+        <div class="sa-acc-cell" data-tone="${acc.costStatus === 'local_free' ? 'ok' : 'warn'}"><span>费用口径</span><strong>${esc(feeText)}</strong></div>
       </div>
-      ${modCards?`<div class="sa-live-mods">${modCards}</div>`:''}`;
+      <div class="sa-accounting-foot">
+        <span>目录查询：<strong class="num">${catalogReqs}</strong> 次（独立于推理）${acc.retries ? ` · 重试 ${acc.retries}` : ''}${acc.auxiliary ? ` · 辅助清理 ${acc.auxiliary}` : ''}</span>
+        ${isCli ? '<small>CLI 宿主内部实际模型请求数不可观测（未知，不记为 0）。</small>' : ''}
+      </div>
+    </div>`;
+  }
+
+  function eventBanner(activeEvent, opts = {}) {
+    const hasReturn = Boolean(opts.hasReturnAnchor);
+    const view = opts.view || 'detect';
+    if (!activeEvent?.eventRef) {
+      if (!hasReturn) return '';
+      return `<div class="sa-event-banner-inner" data-event-status="anchor-only">
+        <div class="sa-event-main">
+          <span class="sa-event-label">已从监控页进入模型指纹工作台</span>
+        </div>
+        <div class="sa-event-actions">
+          ${button('return-monitor', '← 返回监控', 'title="返回监控原位置 (Alt+Left)"', 'fp-mini-btn sa-return-monitor-btn')}
+        </div>
+      </div>`;
+    }
+    const ref = activeEvent.eventRef;
+    const res = activeEvent.resolution || {};
+    const status = opts.effectiveStatus || res.status || 'active';
+    const S = window.BenchFingerprintState;
+    const labelsMap = S?.ANOMALY_LABELS || {};
+    const anomTags = (ref.anomalyKinds || []).map((k) => labelsMap[k] || k);
+    const chLabel = ref.channelHint === 'desktop' ? '桌面端' : (ref.channelHint === 'cli' ? 'CLI' : '端别待定');
+    const obsTime = ref.observedAt ? hhmm(ref.observedAt) : '—';
+    const modelStr = ref.observedModel || ref.declaredModel || '';
+    const statusMeta = {
+      active: { badge: '来自监控事件', tone: 'accent', hint: '' },
+      ambiguous: { badge: '多实例待确认', tone: 'warn', hint: '同 Agent 存在多个候选实例或渠道，请显式确认核查对象（不自动绑定）。' },
+      target_missing: { badge: '原会话已结束 · 仅保留摘要', tone: 'warn', hint: '原监控会话已结束或目标暂不可用；仅保留当时脱敏观察摘要，禁止自动绑定执行。' },
+      expired: { badge: '监控事件已过期 · 已失效', tone: 'warn', hint: '事件已超过 30 分钟 TTL 或服务已重启；仅保留当时脱敏观察摘要，禁止自动绑定执行。' },
+    }[status] || { badge: '来自监控事件', tone: 'accent', hint: '' };
+
+    const metaBits = [
+      ref.agentKey ? `${ref.agentKey} (${chLabel})` : '',
+      `观察 ${obsTime}`,
+      modelStr ? `模型 ${modelStr}` : '',
+      anomTags.length ? anomTags.join(' · ') : '',
+    ].filter(Boolean);
+
+    const actions = [];
+    if (hasReturn) {
+      actions.push(button('return-monitor', '← 返回监控', 'title="返回监控原位置 (Alt+Left)"', 'fp-mini-btn sa-return-monitor-btn'));
+    }
+    if (status === 'expired' || status === 'target_missing') {
+      actions.push(button('event-manual-select', '手动选择复测对象', '', 'fp-mini-btn'));
+      actions.push(button('event-view-history', '查看同模型历史', '', 'fp-mini-btn'));
+    } else if (view === 'passive' && !opts.offline) {
+      actions.push(button('event-confirm-detect', '确认检测对象 →', '', 'soft-btn primary sa-compact-btn'));
+    }
+    actions.push(button('event-clear', '关闭条', 'aria-label="关闭监控事件条"', 'fp-mini-btn'));
+
+    return `<div class="sa-event-banner-inner" data-event-status="${esc(status)}">
+      <div class="sa-event-main">
+        <div class="sa-event-head">
+          ${tag(statusMeta.badge, statusMeta.tone)}
+          <strong class="sa-event-summary" title="${esc(metaBits.join(' · '))}">${esc(metaBits.join(' · ') || '监控异常复核')}</strong>
+        </div>
+        ${statusMeta.hint ? `<small class="sa-event-hint">${esc(statusMeta.hint)}</small>` : ''}
+      </div>
+      <div class="sa-event-actions">${actions.join('')}</div>
+    </div>`;
+  }
+
+  function disambigBar(disambig, opts = {}) {
+    if (!disambig) return '';
+    const blocked = Boolean(disambig.blocked);
+    const confirmed = Boolean(opts.confirmed);
+    const selectedMode = opts.selectedMode || '';
+    const selectedProviderId = opts.selectedProviderId || '';
+    const selectedClient = opts.selectedClient || '';
+    const selectedInstance = opts.selectedInstance || '';
+    const referenceOnly = Boolean(opts.referenceOnly);
+    const instances = Array.isArray(disambig.instances) ? disambig.instances : [];
+    const candidates = Array.isArray(disambig.candidates) ? disambig.candidates : [];
+    const savedProviders = Array.isArray(disambig.savedProviders) ? disambig.savedProviders : [];
+
+    const heading = blocked
+      ? (disambig.reason === 'expired'
+        ? '原监控事件已过期，请手动选定本次检测渠道'
+        : '原监控会话已结束或目标缺失，请手动选定本次检测渠道')
+      : disambig.multiInstance
+      ? '检测到多个活跃实例，请显式选定核查对象与执行渠道'
+      : '首次主动核查前请显式选择本次检测渠道';
+
+    const instHtml = instances.length > 1 ? `<div class="sa-disambig-group">
+      <span class="sa-disambig-label">1. 选择监控实例（脱敏摘要）</span>
+      <div class="sa-disambig-options" role="radiogroup" aria-label="选择要核查的实例">
+        ${instances.map((inst) => {
+          const on = selectedInstance === inst.rowKey;
+          const ch = inst.channel === 'desktop' ? '桌面端' : 'CLI';
+          const text = `${ch}${inst.observedModel ? ' · ' + inst.observedModel : ''}${inst.runtimeActive ? ' · 运行中' : ''}`;
+          return `<button type="button" class="sa-disambig-opt" role="radio" aria-checked="${String(on)}" data-disambig-instance="${esc(inst.rowKey)}">
+            <strong>${esc(text)}</strong>
+            <small>${esc(t(inst.riskLevel || 'observe'))}</small>
+          </button>`;
+        }).join('')}
+      </div>
+    </div>` : '';
+
+    const chanBtns = [];
+    for (const c of candidates) {
+      if (!c) continue;
+      if (c.mode === 'cli') {
+        const on = confirmed && selectedMode === 'cli' && selectedClient === c.client;
+        chanBtns.push(`<button type="button" class="sa-disambig-opt" role="radio" aria-checked="${String(on)}" data-disambig-mode="cli" data-disambig-client="${esc(c.client || '')}"${c.supported ? '' : ' disabled'}>
+          <strong>${esc(c.label || '本机 CLI')}${c.sameOriginProven ? ' · 同源' : ''}</strong>
+          <small>${esc(c.reason || '本机 CLI 宿主启动（内部请求数未知）')}</small>
+        </button>`);
+      } else if (c.mode === 'desktop') {
+        const on = confirmed && selectedMode === 'desktop' && selectedClient === c.client;
+        chanBtns.push(`<button type="button" class="sa-disambig-opt" role="radio" aria-checked="${String(on)}" data-disambig-mode="desktop" data-disambig-client="${esc(c.client || '')}"${c.supported ? '' : ' disabled'}>
+          <strong>${esc(c.label || '桌面手动回采')}</strong>
+          <small>${esc(c.reason || '桌面手动回采（Bench 不发请求）')}</small>
+        </button>`);
+      }
+    }
+    const httpCand = candidates.find((c) => c && c.mode === 'http');
+    if (httpCand && httpCand.supported) {
+      for (const prov of savedProviders) {
+        const on = confirmed && selectedMode === 'http' && selectedProviderId === prov.id;
+        chanBtns.push(`<button type="button" class="sa-disambig-opt" role="radio" aria-checked="${String(on)}" data-disambig-mode="http" data-disambig-provider="${esc(prov.id)}" data-disambig-revision="${esc(prov.revision || '')}">
+          <strong>HTTP · ${esc(prov.name)}</strong>
+          <small>独立对照（reference_only · 无法证明与监控同一上游）</small>
+        </button>`);
+      }
+      chanBtns.push(`<button type="button" class="sa-disambig-opt sa-disambig-add" data-act="disambig-add-provider">
+        <strong>+ 新增 / 管理自定义 HTTP 服务商</strong>
+        <small>${savedProviders.length ? '或添加新的 HTTP 核查接口' : '当前尚未保存自定义 HTTP 接口'}</small>
+      </button>`);
+    }
+    if (!opts.isLive && !opts.offline) {
+      const on = confirmed && selectedMode === 'http' && selectedProviderId === 'demo';
+      chanBtns.push(`<button type="button" class="sa-disambig-opt" role="radio" aria-checked="${String(on)}" data-disambig-mode="http" data-disambig-provider="demo">
+        <strong>离线演示样本</strong>
+        <small>本地夹具模拟 · 不联网不计费</small>
+      </button>`);
+    }
+
+    const refBanner = referenceOnly ? `<div class="sa-ref-only-banner" role="status">
+      ${tag('独立对照 · reference_only', 'warn')}
+      <span>无法证明所选 HTTP 服务商与监控会话使用同一上游，本次结果仅作独立对照（reference_only），不直接归因于监控异常。</span>
+    </div>` : '';
+
+    const statusLine = !confirmed
+      ? `<div class="sa-disambig-warn" role="alert">未显式选定渠道前已禁用「开始检测」，严禁静默沿用上次服务商账号或按模型同名猜测绑定。</div>`
+      : '';
+
+    return `<div class="sa-disambig-inner" data-confirmed="${String(confirmed)}">
+      <div class="sa-line">
+        <div class="sa-heading-wrap"><strong>${esc(heading)}</strong>${tag(confirmed ? '已显式确认' : '待显式选择', confirmed ? 'ok' : 'warn')}</div>
+        ${confirmed ? button('disambig-change', '重新选择渠道') : ''}
+      </div>
+      ${instHtml}
+      <div class="sa-disambig-group">
+        <span class="sa-disambig-label">${instances.length > 1 ? '2. ' : ''}选择执行渠道（需手动点击确认）</span>
+        <div class="sa-disambig-options" role="radiogroup" aria-label="选择本次检测渠道">${chanBtns.join('')}</div>
+      </div>
+      ${refBanner}
+      ${statusLine}
+    </div>`;
+  }
+
+  function recoveryBanner(recovery) {
+    if (!recovery) return '';
+    const items = Array.isArray(recovery.items) ? recovery.items : [];
+    const listHtml = items.length ? `<div class="sa-recovery-list">${items.slice(0, 5).map((x) => `
+      <div class="sa-line sa-recovery-item">
+        <span><strong class="ab-mono">${esc(x.model || '—')}</strong> · ${esc(x.channel || '—')} · ${esc(time(x.at))} · ${esc(x.title || t(x.status))}</span>
+        ${button('read', '查看记录', `data-id="${esc(x.id)}"`)}
+      </div>`).join('')}</div>` : '<small>最近历史记录为空，请先核对上游渠道控制台账单。</small>';
+    return `<div class="sa-recovery-inner">
+      <div class="sa-line">
+        <strong>${esc(recovery.title || '断连期间检测状态待核 · 已停止自动重发')}</strong>
+        ${button('dismiss-recovery', '知道了')}
+      </div>
+      <p class="sa-copy">${esc(recovery.message || '上次检测在断连或刷新期间中断，状态待核；本工具绝不自动重跑或补发请求，请先核对最近历史记录与渠道账单。')}</p>
+      ${listHtml}
+    </div>`;
+  }
+
+  function receiptBanner(receipt, meta = {}) {
+    if (!receipt || typeof receipt !== 'object') return '';
+    const stopTxt = receipt.stop ? ` · 结束原因：${t(receipt.stop)}` : '';
+    const title = meta.recovered
+      ? `断连期间检测已完成，已自动加载落库结果（未重跑${stopTxt}）`
+      : `本轮执行回执${stopTxt}`;
+    return `<div class="sa-receipt-inner">
+      <div class="sa-line">
+        <strong>${esc(title)}</strong>
+        ${button('dismiss-receipt', '收起')}
+      </div>
+      ${accountingGrid(receipt, { mode: meta.mode || (receipt.cliProviderRequestsUnknown ? 'cli' : 'http') })}
+    </div>`;
+  }
+
+  function progress(data, p) {
+    const done = Number(data.completed) || 0;
+    const total = Number(data.total) || p?.budget.limit || 0;
+    const pct = total ? Math.min(100, Math.round(done * 100 / total)) : 0;
+    const cancelling = Boolean(data.cancelling);
+    const completed = data.completedItems || {};
+    const plannedKeys = p
+      ? Object.entries(p.parts).filter(([k, n]) => n && !['retry', 'auxiliary', 'followup'].includes(k)).map(([k]) => k)
+      : Object.keys(completed);
+    const modCards = plannedKeys.map((k) => {
+      const hit = completed[k] || (k === 'numbers' ? completed.identity : null);
+      const tone = hit ? (hit.failed ? 'warn' : 'ok') : (done ? 'accent' : 'muted');
+      const val = hit ? (hit.failed ? '未完成' : (hit.nearest ? `${hit.nearest} · ` : '') + `${hit.valid} / ${hit.planned}`) : (done ? '采样中…' : '等待队列');
+      return `<div class="six-item" data-tone="${tone}"><div class="six-key"><i></i><span>${esc(k === 'd2' ? (p?.design?.d2?.name || 'DeepSeek 实验') : t(k))}</span></div><b>${esc(val)}</b></div>`;
+    }).join('');
+    const accHtml = data.accounting
+      ? accountingGrid(data.accounting, { mode: data.mode || p?.mode })
+      : '';
+    const cancelNote = cancelling
+      ? '已请求取消，等待在途请求结算… 仅停止未派发请求，在途请求可能已产生渠道计费。'
+      : '取消仅停止未派发请求，在途请求可能已产生渠道计费。';
+    return `<div class="fp-progress-box">
+        <div class="fp-progress-top">
+          <strong>${esc(cancelling ? '已请求取消，等待在途结束…' : (data.stage || '正在初始化采样'))}</strong>
+          <div class="sa-progress-head-right">
+            <span class="num"><b>${done}</b> / ${total || '—'}（${pct}%）</span>
+            ${button('cancel-run', cancelling ? '等待在途结束…' : '取消检测', cancelling ? 'disabled' : '', 'fp-mini-btn sa-progress-cancel-btn')}
+          </div>
+        </div>
+        <div class="fp-progress-track"><div class="fp-progress-fill" style="width:${pct}%"></div></div>
+        <div class="fp-progress-times"><span>已用 ${Math.round(data.elapsedSec || 0)} 秒 · 分母为授权上限，按需跳过不补满</span><span>${esc(cancelNote)}</span></div>
+      </div>
+      ${accHtml}
+      ${modCards ? `<div class="sa-live-mods">${modCards}</div>` : ''}`;
   }
 
   function tally(x) {
@@ -1574,5 +1937,6 @@
   }
 
   window.BenchServiceViews={esc,icon,tag,button,link,t,time,hhmm,dur,pair,detail,message,list,number,
-    heroVisual,working,cost,costText,breakdown,ready,desktopStandby,desktopWorkbench,desktopCounts,progress,report,batchTree,compareDocs,paintCoverageRadar,history,libraryView,registry,registryList};
+    heroVisual,working,costMetaOf,cost,costText,planDiffBox,breakdown,ready,desktopStandby,desktopWorkbench,desktopCounts,
+    eventBanner,disambigBar,accountingGrid,recoveryBanner,receiptBanner,progress,report,batchTree,compareDocs,paintCoverageRadar,history,libraryView,registry,registryList};
 })();

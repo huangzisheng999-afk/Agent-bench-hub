@@ -552,6 +552,241 @@
     }
   }
 
+  function inferMonitorChannelHint(viewOrDetail, agentKey) {
+    const raw = String(viewOrDetail?.channel || viewOrDetail?.client_type || viewOrDetail?.kind || '').toLowerCase();
+    if (raw === 'desktop' || raw.includes('桌面')) return 'desktop';
+    if (raw === 'cli') return 'cli';
+    const rows = (state.fingerprint?.rows || []).filter((r) => r && r.agent === agentKey && r.installed !== false);
+    if (rows.length === 1 && (rows[0].channel === 'desktop' || rows[0].channel === 'cli')) {
+      return rows[0].channel;
+    }
+    return 'unknown';
+  }
+
+  function collectMonitorAnomalies(view) {
+    const out = [];
+    const deg = view?.degradation || {};
+    const health = view?.health || {};
+    const ctx = view?.tokens?.context_ratio;
+    const toolErrs = Math.max(0, Number(health.tool_failures ?? view?.tools?.failed ?? 0) || 0);
+    const rawApiErrs = Math.max(0, Number(health.api_errors || 0) || 0);
+    const totalErrs = Math.max(0, Number(health.errors || 0) || 0);
+    const modelErrs = rawApiErrs > 0 ? rawApiErrs : Math.max(0, totalErrs - toolErrs);
+    if (deg.identityMatched === false) out.push('identity_mismatch');
+    if (deg.riskLevel === 'degraded') out.push('degraded_risk');
+    else if (deg.riskLevel === 'watch') out.push('watch_risk');
+    if (deg.drift?.status === 'drifted') out.push('drift_down');
+    if (deg.cusum?.direction === 'up' && deg.cusum?.status === 'drifted') out.push('cusum_up');
+    if (ctx != null && ctx >= 0.8) out.push('context_high');
+    if (toolErrs > 0) out.push('tool_errors');
+    if (modelErrs > 0) out.push('model_errors');
+    if (health.stalled) out.push('stalled');
+    if (['high', 'suspected', 'confirmed'].includes(health.loop_state)) out.push('loop_suspected');
+    return out;
+  }
+
+  function buildFallbackMonitorEvent({ sourceType, agentKey, channelHint, view, returnAnchor }) {
+    const S = window.BenchFingerprintState;
+    const sanitize = (v, max = 160) => (S ? S.sanitizePublicName(v, max) : (v ? String(v).trim().slice(0, max) : null));
+    const deg = view?.degradation || {};
+    const fp = state.fingerprint || {};
+    const allRows = (fp.rows || []).filter((r) => r && r.agent === agentKey && r.installed !== false);
+    const exactRows = (channelHint === 'desktop' || channelHint === 'cli')
+      ? allRows.filter((r) => r.channel === channelHint)
+      : allRows;
+    const matchedRows = exactRows.length ? exactRows : allRows;
+    const primaryRow = matchedRows[0] || null;
+    const observedModel = sanitize(deg.observedModel || view?.model || primaryRow?.observedModel);
+    const declaredModel = sanitize(deg.declaredModel || primaryRow?.declaredModel);
+    const anomalyKinds = collectMonitorAnomalies(view);
+    const now = Date.now();
+    const issuedAt = new Date(now).toISOString();
+    const expiresAt = new Date(now + 1800 * 1000).toISOString();
+    const resolvedChannel = (channelHint === 'desktop' || channelHint === 'cli')
+      ? channelHint
+      : (matchedRows.length === 1 && (matchedRows[0].channel === 'desktop' || matchedRows[0].channel === 'cli') ? matchedRows[0].channel : 'unknown');
+    const eventRef = {
+      schema: 'bench-event-ref-1',
+      eventId: '',
+      agentKey: String(agentKey || '').trim().toLowerCase(),
+      channelHint: resolvedChannel,
+      sessionRef: null,
+      observedAt: issuedAt,
+      issuedAt,
+      expiresAt,
+      ttlSeconds: 1800,
+      observedModel,
+      declaredModel,
+      sourceType: sourceType || 'monitor_health',
+      anomalyKinds,
+      clues: {
+        providerHint: sanitize(primaryRow?.provider, 64),
+        protocolHint: ['openai', 'responses', 'anthropic', 'gemini'].includes(primaryRow?.protocol) ? primaryRow.protocol : null,
+        effortHint: sanitize(view?.effort || primaryRow?.effort, 32),
+        riskLevel: ['normal', 'watch', 'degraded', 'insufficient'].includes(deg.riskLevel || primaryRow?.riskLevel)
+          ? (deg.riskLevel || primaryRow?.riskLevel) : null,
+        riskScore: Number.isFinite(Number(deg.riskScore ?? primaryRow?.riskScore))
+          ? Math.round(Number(deg.riskScore ?? primaryRow?.riskScore)) : null,
+        contextWindowSource: sanitize(view?.tokens?.context_window_source, 32),
+        activeInstanceCount: matchedRows.length,
+      },
+    };
+
+    const instances = matchedRows.map((r) => ({
+      rowKey: r.rowKey || `${r.agent}:${r.channel || 'cli'}`,
+      agent: r.agent,
+      channel: r.channel || 'cli',
+      sessionRef: null,
+      observedModel: sanitize(r.observedModel),
+      riskLevel: r.riskLevel || 'insufficient',
+      runtimeActive: Boolean(r.runtimeActive),
+    }));
+
+    const cliOpt = (fp.cliOptions || []).find((o) => o.key === agentKey && (!fp.useLiveHost || o.installed));
+    const deskOpt = (fp.desktopHarvest?.clients || []).find((c) => c.key === agentKey);
+    const savedProviders = (fp.customProviders?.profiles || []).map((p) => ({
+      id: p.id, name: p.name, revision: p.revision || '',
+    }));
+    const offlineMode = Boolean(fp.installed && !fp.useLiveHost);
+    const channelCandidates = [];
+    if (cliOpt) {
+      channelCandidates.push({
+        mode: 'cli', client: cliOpt.key, label: cliOpt.label || `${agentKey} CLI`,
+        supported: !offlineMode, sameOriginProven: true,
+        reason: '本机 CLI 宿主直接启动（内部请求数未知）',
+      });
+    }
+    if (deskOpt) {
+      channelCandidates.push({
+        mode: 'desktop', client: deskOpt.key, label: deskOpt.label || `${agentKey} 桌面端`,
+        supported: !offlineMode, sameOriginProven: true,
+        reason: offlineMode ? '离线安装模式不支持桌面回采' : '桌面手动回采（Bench 不发请求）',
+      });
+    }
+    channelCandidates.push({
+      mode: 'http', providerId: null, label: '自定义 HTTP 服务商（需手动选择）',
+      supported: !offlineMode, sameOriginProven: false, requiresExplicitPick: true,
+      savedProviders,
+      reason: '无法证明与监控会话同一上游，结果仅作独立对照（reference_only）',
+    });
+
+    const status = !matchedRows.length ? 'target_missing'
+      : (matchedRows.length > 1 && resolvedChannel === 'unknown' ? 'ambiguous' : 'active');
+    const observedBits = [];
+    if (declaredModel && observedModel && declaredModel !== observedModel) {
+      observedBits.push(`请求声明 ${declaredModel}，实际观察到 ${observedModel}`);
+    } else if (observedModel) {
+      observedBits.push(`观察到模型 ${observedModel}`);
+    }
+    if (anomalyKinds.length && S?.ANOMALY_LABELS) {
+      observedBits.push(`异常信号：${anomalyKinds.map((k) => S.ANOMALY_LABELS[k] || k).join('、')}`);
+    }
+    const hasL0Base = primaryRow?.tpsMedian != null || (deg.drift?.samples || 0) > 0;
+    const resolution = {
+      status,
+      eventRef,
+      summary: {
+        observed: observedBits.join(' · ') || '来自监控页的会话健康与模型标识观察',
+        baselineOrigin: hasL0Base
+          ? '基于本机 L0 历史观测基线 · 尚无同渠道主动评测可信基线'
+          : '暂无本机 L0 基线 · 本次仅作单点观测',
+        missingEvidence: [
+          '尚无同条件主动数值与能力证据',
+          '尚未确认与监控会话同一上游渠道',
+        ],
+      },
+      instances,
+      channelCandidates,
+    };
+    return { eventRef, resolution, returnAnchor };
+  }
+
+  function buildReturnAnchor(focusId = '') {
+    const page = state.page || 'monitor';
+    const pageEl = $('page-' + page);
+    const mon = state.monitor || {};
+    const anchor = {
+      page,
+      source: mon.source || 'auto',
+      sessionId: mon.view?.agent_id || mon.view?.session_id || '',
+      scrollTop: pageEl ? Math.round(pageEl.scrollTop || 0) : 0,
+      focusId: focusId || '',
+      savedAt: Date.now(),
+    };
+    return window.BenchFingerprintState?.saveReturnAnchor(anchor) || anchor;
+  }
+
+  async function handoffToFingerprint({ sourceType, agentKey, channelHint, rawSessionKey, view, focusId }) {
+    const key = String(agentKey || '').trim().toLowerCase();
+    if (!key) return;
+    const anchor = buildReturnAnchor(focusId);
+    const hint = channelHint || inferMonitorChannelHint(view, key);
+    let payload = null;
+    try {
+      const res = await fetch('/api/fingerprint/service/event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Bench-Fingerprint': '1' },
+        body: JSON.stringify({
+          action: 'issue',
+          sourceType: sourceType || 'monitor_health',
+          agentKey: key,
+          channelHint: hint,
+          rawSessionKey: rawSessionKey || '',
+        }),
+      });
+      if (res.ok) {
+        const body = await res.json().catch(() => null);
+        if (body && body.eventRef) {
+          payload = { eventRef: body.eventRef, resolution: body.resolution || null, returnAnchor: anchor };
+        }
+      }
+    } catch (_) {
+      /* graceful degradation to sanitized local projection */
+    }
+    if (!payload) {
+      payload = buildFallbackMonitorEvent({ sourceType, agentKey: key, channelHint: hint, view, returnAnchor: anchor });
+    }
+    if (state.drawerOpen) closeTaskDrawer({ restoreFocus: false });
+    // Activate fingerprint page FIRST so layout & sliding pills render in visible state.
+    selectPage('fingerprint');
+    window.BenchFingerprint?.focusAgent(payload);
+  }
+
+  async function returnToMonitor(explicitAnchor) {
+    const anchor = explicitAnchor || window.BenchFingerprintState?.loadReturnAnchor() || null;
+    const targetPage = anchor?.page && PAGE_TITLES[anchor.page] ? anchor.page : 'monitor';
+    selectPage(targetPage);
+    if (targetPage === 'monitor' && anchor) {
+      const sources = state.monitor?.sources || [];
+      if (anchor.source && sources.some((s) => s.key === anchor.source) && state.monitor?.source !== anchor.source) {
+        await chooseSource(anchor.source);
+      }
+      if (anchor.sessionId) {
+        const sessions = state.monitor?.sessions || [];
+        const hit = sessions.find((s) => s.id === anchor.sessionId || s.session_id === anchor.sessionId);
+        if (hit) {
+          const curId = state.monitor?.view?.agent_id || state.monitor?.view?.session_id || '';
+          if (curId !== hit.id && curId !== hit.session_id) {
+            await selectSession(hit.id, 0);
+          }
+        } else {
+          showToast('原会话已结束，已返回监控原数据源位置');
+        }
+      }
+    }
+    requestAnimationFrame(() => {
+      const pageEl = $('page-' + targetPage);
+      if (pageEl && anchor) pageEl.scrollTop = Math.max(0, Number(anchor.scrollTop) || 0);
+      const focusTarget = (anchor?.focusId && $(anchor.focusId))
+        || (targetPage === 'monitor' ? ($('monitor-source-rail')?.querySelector('button[aria-selected="true"]') || $('topbar-title')) : $('topbar-title'));
+      if (focusTarget && typeof focusTarget.focus === 'function') {
+        if (focusTarget.tabIndex < 0 && !focusTarget.matches('button,a,input,select,textarea')) focusTarget.tabIndex = -1;
+        focusTarget.focus({ preventScroll: true });
+      }
+    });
+  }
+  window.BenchMonitorReturn = returnToMonitor;
+
   function renderAnalysis(view) {
     const tools = view.tools || {};
     renderSlidingRail($('tool-mode'), [{key:'category',label:'分类'}, {key:'name',label:'名称'}], state.toolMode,
@@ -619,8 +854,14 @@
     + `<div class="health-deg-bar"><span class="health-deg-summary" title="${escHtml(deg.summary || '')}">${escHtml(deg.summary || '行为与指纹基线监测中')}</span><button type="button" class="health-deg-link" id="btn-health-goto-fp">模型指纹 →</button></div>`;
     const gotoFp = $('btn-health-goto-fp');
     if (gotoFp) gotoFp.onclick = () => {
-      window.BenchFingerprint?.focusAgent(view.agent);
-      selectPage('fingerprint');
+      handoffToFingerprint({
+        sourceType: 'monitor_health',
+        agentKey: view.agent,
+        channelHint: inferMonitorChannelHint(view, view.agent),
+        rawSessionKey: view.session_id || view.agent_id || '',
+        view,
+        focusId: 'btn-health-goto-fp',
+      });
     };
   }
 
@@ -1271,9 +1512,14 @@
     }
     const tokens = d.tokens || {};
     const calls = d.calls || [];
+    const drawerAgent = String(d.agent || (state.selectedTaskKey?.startsWith('session:') ? state.monitor?.view?.agent : '') || '').trim().toLowerCase();
+    const fpActionHtml = drawerAgent
+      ? `<div class="drawer-section drawer-fp-handoff"><button type="button" id="btn-drawer-goto-fp" class="soft-btn primary">前往模型指纹复核 →</button></div>`
+      : '';
     $('drawer-body').innerHTML = `
       ${issue?'<strong data-alert="true">'+escHtml(issue)+'</strong>':''}
       <h3>${escHtml(d.title || '任务详情')}</h3>
+      ${fpActionHtml}
       <div class="drawer-section">
         <div class="drawer-section-title">运行概览</div>
         <div class="agent-kv-table" style="border:none;padding:0">
@@ -1300,6 +1546,20 @@
     },true);
     appendRecords('事件时间线', d.timeline || [], e =>
       `<div class="drawer-event"><span class="num">${fmtDur(e.t)}</span><span data-alert="${e.tone === 'error'}">${escHtml(e.title || e.type)}</span></div>`,true);
+    const drawerFpBtn = $('btn-drawer-goto-fp');
+    if (drawerFpBtn && drawerAgent) {
+      drawerFpBtn.onclick = () => {
+        const monView = state.monitor?.view && state.monitor.view.agent === drawerAgent ? state.monitor.view : d;
+        handoffToFingerprint({
+          sourceType: 'session_drawer',
+          agentKey: drawerAgent,
+          channelHint: inferMonitorChannelHint(monView, drawerAgent),
+          rawSessionKey: d.display_id || d.session_id || d.run_id || monView?.session_id || monView?.agent_id || '',
+          view: monView,
+          focusId: state.page === 'monitor' ? 'session-detail' : '',
+        });
+      };
+    }
   }
 
   async function openTaskDrawer(taskKey) {
@@ -1383,7 +1643,7 @@
     $('btn-drawer-close').focus({ preventScroll: true });
   }
 
-  function closeTaskDrawer() {
+  function closeTaskDrawer({ restoreFocus = true } = {}) {
     if (!state.drawerOpen) return;
     ++drawerReqSeq;
     const key = state.selectedTaskKey;
@@ -1393,9 +1653,11 @@
     const heading = document.querySelector('#task-drawer .drawer-title');
     if (heading) heading.textContent = '任务详情';
     if (state.page === 'agent') updateTaskTablePill(true);
-    const row = Array.from($('agent-task-tbody').rows).find(r => r.dataset.key === key);
-    const target = state.page === 'agent' ? row || $('agent-search-input') : drawerOrigin;
-    target?.focus({preventScroll:true});
+    if (restoreFocus) {
+      const row = Array.from($('agent-task-tbody').rows).find(r => r.dataset.key === key);
+      const target = state.page === 'agent' ? row || $('agent-search-input') : drawerOrigin;
+      target?.focus({preventScroll:true});
+    }
     state.drawerOpen = false;
     lastFrameMs=performance.now();
     ensureAnimLoop();
@@ -2062,6 +2324,7 @@
           if (socket !== ws || socket.readyState !== WebSocket.OPEN) return;
           applySnapshot(boot);
           setRefreshingUi(boot.refreshing);
+          window.BenchFingerprint?.onReconnect?.();
         } catch (_) {
           socket.close();
           return;
@@ -2453,6 +2716,15 @@
     window.addEventListener('keydown',e=>{
       cancelPressWave();
       const inEditable = Boolean(e.target?.closest?.('input, textarea, select, [contenteditable="true"]'));
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft' && !inEditable && state.page === 'fingerprint') {
+        const anchor = window.BenchFingerprintState?.loadReturnAnchor?.();
+        const modalOpen = Boolean($('sa-dialog')?.open || ($('fp-provider-modal') && !$('fp-provider-modal').hidden));
+        if (anchor && !modalOpen) {
+          e.preventDefault();
+          returnToMonitor(anchor);
+          return;
+        }
+      }
       const isNavKey = !e.ctrlKey && !e.altKey && !e.metaKey && KEYBOARD_NAV_KEYS.has(e.key)
         && (!inEditable || e.key === 'Tab');
       if (isNavKey) inputMode(true);
@@ -3249,7 +3521,7 @@
     state.agentMonitor = boot.agentMonitor;
     state.models = boot.models;
     state.fingerprint = boot.fingerprint;
-    window.BenchFingerprint?.bind({ onToast: showToast });
+    window.BenchFingerprint?.bind({ onToast: showToast, onReturnMonitor: returnToMonitor });
     window.BenchFingerprint?.render(state.fingerprint);
 
     applyThemeVars(currentTheme());

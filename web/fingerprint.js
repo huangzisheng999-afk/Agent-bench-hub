@@ -69,6 +69,8 @@
     providerModels: {},
     providerBusy: false,
     providerModalOpen: false,
+    providerModalOrigin: null,
+    providerUnlocked: false,
     editingProviderId: '',
     clearKeyFlag: false,
     activeTab: 'identify', // 'identify' | 'probe' | 'specific'
@@ -127,6 +129,7 @@
     fetchedModels: { identify: [], probe: [], specific: [] },
     fetchingModels: false,
     onToast: () => {},
+    onReturnMonitor: null,
   };
 
   function riskTone(level) {
@@ -553,6 +556,50 @@
     }
   }
 
+  function buildThreeQuestionData(row) {
+    const S = fpState();
+    const ev = S?.getState?.().activeEvent || null;
+    const res = ev?.resolution || null;
+    const rk = rowKey(row);
+    const evMatchesRow = Boolean(
+      ev?.eventRef && (
+        ev.eventRef.agentKey === row.agent
+        && (ev.eventRef.channelHint === 'unknown' || ev.eventRef.channelHint === row.channel)
+      )
+    );
+    const summary = (evMatchesRow && res?.summary) ? res.summary : null;
+    const observed = summary?.observed || (() => {
+      const parts = [];
+      if (row.observedModel && row.observedModel !== '未上报') {
+        if (row.declaredModel && row.declaredModel !== '未配置' && row.declaredModel !== row.observedModel) {
+          parts.push(`声明 ${row.declaredModel}，实际观察到 ${row.observedModel}`);
+        } else {
+          parts.push(`观察到模型 ${row.observedModel}`);
+        }
+      } else {
+        parts.push('当前暂无模型上报记录');
+      }
+      if (row.identityState === 'mismatch') parts.push('标识不一致');
+      if (row.drift?.status === 'drifted') parts.push(`吞吐下降漂移 (PH ${row.drift.stat})`);
+      else if (row.riskLevel === 'degraded' || row.riskLevel === 'watch') parts.push(`${row.riskLabel}（风险 ${row.riskScore}）`);
+      return parts.join(' · ');
+    })();
+    const hasL0Base = row.tpsMedian != null || (row.drift?.samples || 0) > 0;
+    const baselineOrigin = summary?.baselineOrigin || (
+      hasL0Base
+        ? `基于本机 L0 历史观测基线（中位 ${fmtNum(row.tpsMedian, ' tok/s')}）· 尚无同渠道主动评测可信基线`
+        : '暂无本机 L0 基线 · 本次仅作单点观测'
+    );
+    const missingEvidence = Array.isArray(summary?.missingEvidence) && summary.missingEvidence.length
+      ? summary.missingEvidence
+      : [
+          '尚无同条件主动数值与能力证据（被动日志仅提供 L0 观测线索）',
+          '尚未确认与监控会话同一上游渠道',
+        ];
+    const instances = (evMatchesRow && Array.isArray(res?.instances) && res.instances.length > 1) ? res.instances : [];
+    return { observed, baselineOrigin, missingEvidence, instances, activeRowKey: rk, eventStatus: evMatchesRow ? (res?.status || 'active') : null };
+  }
+
   function renderDetail(row) {
     const panel = $('fp-detail-panel');
     if (!panel) return;
@@ -569,7 +616,36 @@
       </div>
     `).join('') || '<p class="muted-label">该 Agent 当前暂无活跃会话日志，仅显示配置摘要。</p>';
 
+    const threeQ = buildThreeQuestionData(row);
+    const instancesHtml = threeQ.instances.length ? `
+      <div class="sa-passive-instances" role="group" aria-label="切换同 Agent 候选实例">
+        <span class="muted-label">检测到多个实例，请确认核查对象：</span>
+        ${threeQ.instances.map((inst) => `
+          <button type="button" class="fp-mini-btn sa-instance-chip" data-fp-pick-instance="${esc(inst.rowKey)}" aria-pressed="${String(inst.rowKey === threeQ.activeRowKey)}">
+            ${esc(inst.channel === 'desktop' ? '桌面端' : 'CLI')}${inst.observedModel ? ' · ' + esc(inst.observedModel) : ''}${inst.runtimeActive ? ' · 运行中' : ''}
+          </button>
+        `).join('')}
+      </div>
+    ` : '';
+    const threeQHtml = `
+      <div class="sa-passive-3q" aria-label="异常三问摘要">
+        <div class="sa-passive-q">
+          <span class="sa-passive-q-label">观察到什么</span>
+          <p>${esc(threeQ.observed)}</p>
+        </div>
+        <div class="sa-passive-q">
+          <span class="sa-passive-q-label">对照来自哪里</span>
+          <p>${esc(threeQ.baselineOrigin)}</p>
+        </div>
+        <div class="sa-passive-q">
+          <span class="sa-passive-q-label">还缺什么</span>
+          <ul>${threeQ.missingEvidence.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
+        </div>
+      </div>
+    `;
+
     const kindTag = row.kind ? ` (${esc(row.kind)})` : '';
+    const offlineDis = isOfflineInstalled() ? ' disabled title="离线安装模式不发起主动采样"' : '';
     panel.innerHTML = `
       <div class="fp-detail-head">
         <div>
@@ -577,11 +653,16 @@
         </div>
         <div class="fp-row-actions">
           <span class="fp-badge" data-tone="${riskTone(row.riskLevel)}">${esc(row.riskLabel)} · 风险 ${row.riskScore}</span>
-          <button type="button" class="fp-mini-btn" data-fp-fill="${esc(row.agent)}" data-fp-channel="${esc(row.channel || '')}">带入模型检测</button>
+          <button type="button" class="soft-btn primary sa-compact-btn" data-fp-confirm-target="${esc(row.agent)}" data-fp-channel="${esc(row.channel || '')}"${offlineDis}>确认检测对象 →</button>
         </div>
       </div>
+      ${instancesHtml}
+      ${threeQHtml}
       <div class="fp-signal-grid">${signalsHtml}</div>
     `;
+    panel.querySelectorAll('[data-fp-pick-instance]').forEach((btn) => {
+      btn.addEventListener('click', () => selectMatrixRow(btn.dataset.fpPickInstance));
+    });
   }
 
   function fpState() {
@@ -870,25 +951,39 @@
     if ($('fp-set-delete')) $('fp-set-delete').disabled = !!local.providerBusy;
   }
 
+  function setProviderUnlockedVisual(unlocked) {
+    local.providerUnlocked = Boolean(unlocked);
+    renderProviderUI();
+  }
+
   function renderProviderUI() {
-    const cur = activeProvider();
+    const cur = local.providerUnlocked ? null : activeProvider();
     const nameEl = $('fp-provider-name');
     const subEl = $('fp-provider-sub');
     const toggle = $('fp-provider-toggle');
     const drawer = $('fp-provider-drawer');
-    if (nameEl) nameEl.textContent = cur ? cur.name : '未配置接口';
-    if (subEl) {
-      const subText = cur ? `${cur.endpoint}${cur.hasKey ? ' · 已配 Key' : ''}` : '点击右侧设置添加';
-      subEl.textContent = subText;
-      subEl.title = cur ? cur.endpoint : '';
-    }
-    if (toggle) {
-      toggle.setAttribute('aria-label', cur ? `切换自定义 API 配置，当前 ${cur.name}` : '未配置自定义 API，点击设置添加');
+    if (local.providerUnlocked) {
+      if (nameEl) nameEl.textContent = '请选择本次检测渠道（未锁定）';
+      if (subEl) {
+        subEl.textContent = '请先显式选定渠道，不自动沿用上次账号';
+        subEl.title = '';
+      }
+      if (toggle) toggle.setAttribute('aria-label', '请选择本次检测渠道（当前未锁定）');
+    } else {
+      if (nameEl) nameEl.textContent = cur ? cur.name : '未配置接口';
+      if (subEl) {
+        const subText = cur ? `${cur.endpoint}${cur.hasKey ? ' · 已配 Key' : ''}` : '点击右侧设置添加';
+        subEl.textContent = subText;
+        subEl.title = cur ? cur.endpoint : '';
+      }
+      if (toggle) {
+        toggle.setAttribute('aria-label', cur ? `切换自定义 API 配置，当前 ${cur.name}` : '未配置自定义 API，点击设置添加');
+      }
     }
     if (drawer) {
       const checkSvg = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8 3.5 3.5 6.5-7"/></svg>';
       const rows = local.providers.map((p) => (
-        `<button type="button" data-provider-id="${esc(p.id)}" aria-pressed="${String(p.id === local.activeProviderId)}" title="${esc(p.endpoint)}">${esc(p.name)}${checkSvg}</button>`
+        `<button type="button" data-provider-id="${esc(p.id)}" aria-pressed="${String(!local.providerUnlocked && p.id === local.activeProviderId)}" title="${esc(p.endpoint)}">${esc(p.name)}${checkSvg}</button>`
       )).join('');
       drawer.innerHTML = `${rows}<button type="button" class="fp-provider-add-row" data-provider-action="new">+ 新增 / 管理接口</button>`;
     }
@@ -956,6 +1051,7 @@
 
   function openProviderModal(editId) {
     if ($('fp-provider-drawer') && !$('fp-provider-drawer').hidden) setProviderOpen(false);
+    local.providerModalOrigin = document.activeElement;
     local.providerModalOpen = true;
     local.clearKeyFlag = false;
     local.editingProviderId = editId !== undefined ? editId : (local.activeProviderId || '');
@@ -971,7 +1067,10 @@
     const modal = $('fp-provider-modal');
     if (modal) modal.hidden = true;
     if ($('fp-set-key')) $('fp-set-key').value = '';
-    $('fp-provider-settings-btn')?.focus({ preventScroll: true });
+    const origin = local.providerModalOrigin;
+    local.providerModalOrigin = null;
+    if (origin && origin.isConnected && typeof origin.focus === 'function') origin.focus({ preventScroll: true });
+    else $('fp-provider-settings-btn')?.focus({ preventScroll: true });
   }
 
   function resetFetchedModelPickers() {
@@ -1004,6 +1103,7 @@
         apiKey,
         clearKey: local.clearKeyFlag,
       });
+      local.providerUnlocked = false;
       applyCustomProvidersPayload(body);
       resetFetchedModelPickers();
       closeProviderModal();
@@ -1049,6 +1149,7 @@
 
   async function selectProviderById(nextId) {
     if ($('fp-provider-toggle')?.disabled || local.providerBusy) return;
+    local.providerUnlocked = false;
     const prevId = local.activeProviderId;
     if (prevId !== nextId) {
       for (const [scope, field, mode] of [
@@ -3720,9 +3821,10 @@
     }
   }
 
-  function bind({ onToast } = {}) {
+  function bind({ onToast, onReturnMonitor } = {}) {
     bindProvider();
     if (typeof onToast === 'function') local.onToast = onToast;
+    if (typeof onReturnMonitor === 'function') local.onReturnMonitor = onReturnMonitor;
     window.addEventListener('ab:fp-viz-mode', () => {
       if (window.BenchService) return window.BenchService.repaint();
       if (local.data?.identification) renderIdentResult(local.data.identification);
@@ -3763,11 +3865,12 @@
         $('page-fingerprint')?.querySelectorAll('.fp-seg-bar').forEach((bar) => segRo.observe(bar));
       }
       requestAnimationFrame(() => syncAllSegPills(true));
-      window.BenchService.bind({ onToast: local.onToast, apiPost, copyText, activeProvider, selectMatrixRow,
-        panel: openProviderModal, selectProviderById, renderProviderUI, mode: _getFpVizMode,
+      window.BenchService.bind({ onToast: local.onToast, onReturnMonitor: local.onReturnMonitor, apiPost, copyText, activeProvider, selectMatrixRow,
+        panel: openProviderModal, selectProviderById, renderProviderUI, setProviderUnlockedVisual, mode: _getFpVizMode,
         syncSegPills: syncAllSegPills,
         clearPassiveFilter,
-        closeProviderDrawer: () => setProviderOpen(false) });
+        isProviderDrawerOpen: () => Boolean($('fp-provider-drawer') && !$('fp-provider-drawer').hidden),
+        closeProviderDrawer: (restore = false) => setProviderOpen(false, restore) });
       return;
     }
 
@@ -4322,6 +4425,9 @@
       syncProviderLock();
       if (window.BenchService) return window.BenchService.progress(local.progress);
       renderProgressBox();
+    },
+    onReconnect() {
+      window.BenchService?.onReconnect?.();
     },
     clearPassiveFilter,
     focusAgent(target) {
