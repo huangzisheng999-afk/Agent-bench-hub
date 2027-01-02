@@ -51,7 +51,7 @@ def main():
         sha=hashlib.sha256(dest.read_bytes()).hexdigest()
         checksums.append(f'{sha}  {dest.name}\n')
         print(kind,len(names),dest.name,sha)
-    (out/'SHA256SUMS.txt').write_text(''.join(checksums),encoding='utf-8')
+    (out/'SHA256SUMS.txt').write_text(''.join(checksums),encoding='utf-8',newline='\n')
 
 
 if __name__=='__main__':

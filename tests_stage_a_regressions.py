@@ -1109,6 +1109,7 @@ def test_a06_release_tag_gate_and_workflow_contract(tmp_path):
     assert '--release-gate' in wf
     assert 'provenance.json' in wf
     assert 'environment:' in wf
+    assert "! grep -q $'\\r' dist/SHA256SUMS.txt" in wf
 
     # 5) Sync CONTRIBUTING.md reference bank count with tools/banks.json
     banks = json.loads((ROOT / 'tools' / 'banks.json').read_text(encoding='utf-8'))
@@ -1165,7 +1166,8 @@ def test_a06_dynamic_inventory_provenance_and_tamper_blocking(tmp_path):
     out_dir.mkdir()
 
     def _build_bundle(tag: str, *, omit: set[str] | None = None, tamper_content: dict[str, bytes] | None = None,
-                      corrupt_exe: bool = False, bad_sums: bool = False, leak_prov_path: bool = False):
+                      corrupt_exe: bool = False, bad_sums: bool = False, leak_prov_path: bool = False,
+                      crlf_sums: bool = False):
         omit = omit or set()
         tamper_content = tamper_content or {}
         d = out_dir / tag
@@ -1206,18 +1208,26 @@ def test_a06_dynamic_inventory_provenance_and_tamper_blocking(tmp_path):
         )
         if leak_prov_path:
             prov['leakedNote'] = str(Path.home())
-        prov_path.write_text(json.dumps(prov, indent=2), encoding='utf-8')
+        prov_path.write_text(json.dumps(prov, indent=2) + '\n', encoding='utf-8', newline='\n')
 
         sums_text = (
             f"{'0' * 64 if bad_sums else bi._sha256(exe_path)}  {exe_path.name}\n"
             f"{bi._sha256(zip_path)}  {zip_path.name}\n"
             f"{bi._sha256(prov_path)}  {prov_path.name}\n"
         )
-        sums_path.write_text(sums_text, encoding='utf-8')
+        if crlf_sums:
+            sums_path.write_bytes(sums_text.replace('\n', '\r\n').encode('utf-8'))
+        else:
+            sums_path.write_text(sums_text, encoding='utf-8', newline='\n')
         return exe_path, zip_path, sums_path, prov_path
 
-    # Positive baseline: full dynamic inventory + embedded payload + provenance passes
+    # Positive baseline: full dynamic inventory + embedded payload + provenance + pure-LF checksums passes
     exe_ok, zip_ok, sums_ok, prov_ok = _build_bundle('ok')
+    assert b'\r' not in sums_ok.read_bytes()
+    assert b'\r' not in prov_ok.read_bytes()
+    bi_src = (ROOT / 'tools' / 'build_installer.py').read_text(encoding='utf-8')
+    assert "checksums_path.write_text(checksums, encoding='utf-8', newline='\\n')" in bi_src
+    assert "provenance_path.write_text(" in bi_src and "newline='\\n'" in bi_src.split("provenance_path.write_text(", 1)[1][:160]
     res = bi.verify_release_artifacts(
         exe_ok, zip_ok, sums_ok,
         expected_version='1.2.3',
@@ -1276,6 +1286,16 @@ def test_a06_dynamic_inventory_provenance_and_tamper_blocking(tmp_path):
         bi.verify_release_artifacts(
             exe_l, zip_l, sums_l,
             expected_version='1.2.3', provenance_path=prov_l,
+            verify_full_inventory=True, source_root=repo, verify_embedded_payload=True,
+        )
+
+    # Negative 6: CRLF line endings in SHA256SUMS.txt (breaks GNU sha256sum -c on Ubuntu) -> BLOCKED
+    exe_c, zip_c, sums_c, prov_c = _build_bundle('crlf-sums', crlf_sums=True)
+    assert b'\r\n' in sums_c.read_bytes()
+    with pytest.raises(SystemExit, match='CR/CRLF'):
+        bi.verify_release_artifacts(
+            exe_c, zip_c, sums_c,
+            expected_version='1.2.3', provenance_path=prov_c,
             verify_full_inventory=True, source_root=repo, verify_embedded_payload=True,
         )
 

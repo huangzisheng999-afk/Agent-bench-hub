@@ -640,7 +640,10 @@ def stage_payload(staging: Path, version: str, icon: Path,
         'embeddedPythonVersion': EMBEDDED_PYTHON_VERSION if embedded_python_zip is not None else None,
     }
     (staging / 'install-manifest.json').write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
+        encoding='utf-8',
+        newline='\n',
+    )
     return files
 
 
@@ -712,8 +715,11 @@ def verify_release_artifacts(
     if errors:
         raise SystemExit('Release gate failed:\n' + '\n'.join(errors))
 
-    # Verify SHA256SUMS.txt matches actual files
-    sum_lines = [ln.strip() for ln in checksums_path.read_text('utf-8').splitlines() if ln.strip()]
+    # Verify SHA256SUMS.txt uses pure LF line endings (no CR/CRLF) and matches actual files
+    raw_checksums = checksums_path.read_bytes()
+    if b'\r' in raw_checksums:
+        errors.append('SHA256SUMS.txt contains CR/CRLF line endings (must be pure LF for sha256sum -c)')
+    sum_lines = [ln.strip() for ln in raw_checksums.decode('utf-8').splitlines() if ln.strip()]
     expected_sums = {
         setup_path.name: _sha256(setup_path),
         portable_path.name: _sha256(portable_path),
@@ -1056,6 +1062,7 @@ def build(version: str, output_dir: Path, skip_host: bool = False,
     provenance_path.write_text(
         json.dumps(provenance_data, ensure_ascii=False, indent=2) + '\n',
         encoding='utf-8',
+        newline='\n',
     )
 
     checksums = (
@@ -1064,7 +1071,7 @@ def build(version: str, output_dir: Path, skip_host: bool = False,
         f'{_sha256(provenance_path)}  {provenance_name}\n'
     )
     checksums_path = output_dir / 'SHA256SUMS.txt'
-    checksums_path.write_text(checksums, encoding='utf-8')
+    checksums_path.write_text(checksums, encoding='utf-8', newline='\n')
     gate_info = verify_release_artifacts(
         setup_path,
         portable_path,

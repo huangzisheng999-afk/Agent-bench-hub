@@ -414,6 +414,7 @@ class TestP102ReleaseGatePortability:
         sums_path.write_text(
             f'{_sha256(setup_path)}  {setup_path.name}\n{_sha256(zip_path)}  {zip_path.name}\n',
             encoding='utf-8',
+            newline='\n',
         )
         with pytest.raises(SystemExit) as ei:
             verify_release_artifacts(setup_path, zip_path, sums_path, expected_version='1.1.5', require_embedded_python=False)

@@ -2164,6 +2164,7 @@ def test_verify_release_artifacts_allows_upstream_ci_home_in_prebuilt_pyd_only(t
             f'{build_installer._sha256(setup)}  {setup.name}\n'
             f'{build_installer._sha256(portable)}  {portable.name}\n',
             encoding='utf-8',
+            newline='\n',
         )
         return setup, portable, checksums
 
