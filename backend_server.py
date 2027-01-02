@@ -3202,6 +3202,14 @@ def create_app(state: BenchBackendState) -> FastAPI:
 
     @api.post('/api/action/open-installer-release')
     async def post_open_installer_release(payload: dict[str, Any] | None = None):
+        if not state.allow_update_check:
+            return JSONResponse({
+                'ok': False,
+                'offline': True,
+                'blocked': True,
+                'reason': 'offline_mode',
+                'error': '离线演示模式禁止自动打开外部发布页或下载地址；请切换到实时模式（--live）或安装版后再试。',
+            }, status_code=403, headers={'Cache-Control': 'no-store'})
         requested_url = (payload or {}).get('url') if isinstance(payload, dict) else None
         if requested_url is not None:
             if not installer_support.is_allowed_release_url(str(requested_url)):

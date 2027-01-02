@@ -36,10 +36,39 @@ def _make_state() -> BenchBackendState:
     )
 
 
+def _make_live_state(monkeypatch, tmp_path: Path, *, installed: bool = True) -> BenchBackendState:
+    import agent_registry as AR
+    import live_agents as LA
+
+    class _StubLive:
+        def __init__(self, *, adapters, on_refresh):
+            self._snapshot = {'generated_at': time.time(), 'sources': [], 'agents': [], 'events': [], 'totals': {}}
+        def set_ctx_store(self, _store): pass
+        def sync_adapters(self, _adapters): pass
+        def start(self): pass
+        def stop(self): pass
+        def refresh_once(self): pass
+        def snapshot(self): return self._snapshot
+
+    monkeypatch.setattr(AR, 'refresh_registry', lambda scan_host=True, **kw: {})
+    monkeypatch.setattr(LA, 'LiveAgentService', _StubLive)
+    return BenchBackendState(
+        use_live_host=True,
+        installed=installed,
+        initial_season='spring',
+        initial_weather='snowy',
+        auto_weather=False,
+        allow_geo_sync=False,
+        is_capture=False,
+        is_smoke=False,
+        live_home=tmp_path / 'live-home',
+    )
+
+
 def test_installer_metadata_and_download_endpoint(tmp_path, monkeypatch):
     monkeypatch.delenv('AGENT_BENCH_INSTALLER', raising=False)
     monkeypatch.setenv('AGENT_BENCH_DESKTOP_DIR', str(tmp_path / 'desktop'))
-    state = _make_state()
+    state = _make_live_state(monkeypatch, tmp_path, installed=True)
     state.install_root = tmp_path
     artifact = tmp_path / 'dist' / f'AgentBench-Setup-{APP_VERSION}-win-x64.exe'
     artifact.parent.mkdir(parents=True)
@@ -92,7 +121,7 @@ def test_installer_metadata_and_download_endpoint(tmp_path, monkeypatch):
 def test_installer_release_browser_failure_reports_real_download_link(
         tmp_path, monkeypatch, failure):
     monkeypatch.delenv('AGENT_BENCH_INSTALLER', raising=False)
-    state = _make_state()
+    state = _make_live_state(monkeypatch, tmp_path, installed=True)
     state.install_root = tmp_path
     release_url = f'https://github.com/{RELEASE_REPO}/releases/latest'
 

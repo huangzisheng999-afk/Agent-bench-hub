@@ -466,6 +466,45 @@ def test_f3_backend_offline_modes_block_update_check_with_zero_outbound(monkeypa
         state.stop()
 
 
+@pytest.mark.parametrize('mode_kwargs', [
+    {'use_live_host': False, 'installed': False, 'is_capture': False, 'is_smoke': False},
+    {'use_live_host': False, 'installed': False, 'is_capture': True, 'is_smoke': False},
+    {'use_live_host': True, 'installed': False, 'is_capture': False, 'is_smoke': True},
+    {'use_live_host': True, 'installed': True, 'is_capture': False, 'is_smoke': True},
+    {'use_live_host': False, 'installed': True, 'is_capture': False, 'is_smoke': False},
+])
+def test_f3_backend_offline_modes_block_open_installer_release(monkeypatch, tmp_path, mode_kwargs):
+    calls = {'open_release_page': 0, 'webbrowser_open': 0}
+
+    def forbidden_open_release_page(*args, **kwargs):
+        calls['open_release_page'] += 1
+        raise AssertionError('open_release_page must never execute in offline mode')
+
+    def forbidden_webbrowser_open(*args, **kwargs):
+        calls['webbrowser_open'] += 1
+        raise AssertionError('webbrowser.open must never execute in offline mode')
+
+    monkeypatch.setattr(installer_support, 'open_release_page', forbidden_open_release_page)
+    monkeypatch.setattr(installer_support.webbrowser, 'open', forbidden_webbrowser_open)
+    monkeypatch.setattr(BC, 'APP_HOME', tmp_path / 'offline-open-home')
+
+    exe_url = f'https://github.com/{RELEASE_REPO}/releases/download/v9.9.9/AgentBench-Setup-9.9.9-win-x64.exe'
+    state = BS.BenchBackendState(auto_weather=False, allow_geo_sync=False, **mode_kwargs)
+    try:
+        with TestClient(BS.create_app(state)) as client:
+            for req_kwargs in ({}, {'json': {'url': exe_url}}):
+                resp = client.post('/api/action/open-installer-release', **req_kwargs)
+                assert resp.status_code == 403
+                data = resp.json()
+                assert data['ok'] is False
+                assert data['offline'] is True
+                assert data['blocked'] is True
+                assert data.get('error')
+            assert calls == {'open_release_page': 0, 'webbrowser_open': 0}
+    finally:
+        state.stop()
+
+
 @pytest.mark.parametrize('installed', [False, True])
 def test_f3_backend_live_and_installed_allow_update_check_via_stub(monkeypatch, tmp_path, installed):
     import agent_registry as AR
