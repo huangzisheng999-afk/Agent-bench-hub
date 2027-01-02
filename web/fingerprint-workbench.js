@@ -62,9 +62,308 @@
     drafts:{},bhUi:{},wordsExplicit:false,budgetEdit:null,advOpen:false,onlyAbnormal:false,
     compareIds:[],comparePair:null,libTab:'numeric',libQuery:'',modelDrawerTimer:null,bhCollapseTimer:null,
     supplementing:null,changedMetricKeys:new Set(),changedMetricTimer:null,batchReturnDoc:null,batchViewRaw:false,
+    dialogOrigin:null,disambig:null,disambigPending:false,disambigInstance:'',referenceOnlyBanner:false,
+    lastPlanId:'',lastPlanSnapshot:null,lastPlanDiff:null,lastCostMeta:null,lastCatalogCounter:null,
+    localCatalogRequests:0,submittingRun:false,attachedRun:false,cancelling:false,
+    recoveryPoll:0,recovering:false,recoveryBannerData:null,receiptData:null,receiptMeta:null,
+    staleConfirmCtx:null,diffViewData:null,diffTargetReport:null,
   };
   const SUPPLEMENT_INTENTS=new Set(['missing','anomalies','version','routing']);
   const isSupplementIntent=intent=>SUPPLEMENT_INTENTS.has(intent);
+  const fpState=()=>window.BenchFingerprintState||null;
+
+  function newAttemptId(){
+    try{
+      if(typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function')return crypto.randomUUID();
+    }catch{/* fallback */}
+    return `att-${Date.now().toString(36)}-${Math.random().toString(16).slice(2,10)}`;
+  }
+
+  function summarizePlan(plan){
+    if(!plan)return null;
+    return {
+      planId:plan.planId||'',
+      model:plan.model||'',
+      channel:plan.binding?.channel||'',
+      protocol:plan.protocol||'',
+      limit:plan.budget?.limit??null,
+      media:[...(plan.design?.media||[])],
+      contextProbes:[...(plan.design?.contextProbes||[])],
+      reference:plan.reference||'',
+    };
+  }
+
+  function deriveFallbackPlanDiff(prev,nextPlan){
+    if(!prev||!nextPlan||!prev.planId||prev.planId===nextPlan.planId)return null;
+    const reasons=[];
+    if(prev.channel!==(nextPlan.binding?.channel||'')){
+      reasons.push({code:'channel_changed',field:'binding.channel',label:'检测渠道变更',before:prev.channel,after:nextPlan.binding?.channel||''});
+    }
+    if(prev.model!==(nextPlan.model||'')){
+      reasons.push({code:'model_changed',field:'model',label:'目标模型变更',before:prev.model,after:nextPlan.model||''});
+    }
+    if(prev.protocol!==(nextPlan.protocol||'')){
+      reasons.push({code:'protocol_changed',field:'protocol',label:'接口协议变更',before:prev.protocol,after:nextPlan.protocol||''});
+    }
+    if(prev.limit!==(nextPlan.budget?.limit??null)){
+      reasons.push({code:'budget_changed',field:'budget.limit',label:'推理请求硬上限变更',before:prev.limit,after:nextPlan.budget?.limit??null});
+    }
+    const nextMedia=[...(nextPlan.design?.media||[])];
+    if(JSON.stringify(prev.media)!==JSON.stringify(nextMedia)){
+      reasons.push({code:'catalog_changed',field:'design.media',label:'多模态探针项已调整',before:prev.media,after:nextMedia});
+    }
+    const nextCtx=[...(nextPlan.design?.contextProbes||[])];
+    if(JSON.stringify(prev.contextProbes)!==JSON.stringify(nextCtx)){
+      reasons.push({code:'context_changed',field:'design.contextProbes',label:'上下文探针项已调整',before:prev.contextProbes,after:nextCtx});
+    }
+    if(prev.reference&&nextPlan.reference&&prev.reference!==nextPlan.reference){
+      reasons.push({code:'reference_changed',field:'reference',label:'参考库版本已更新',before:prev.reference.slice(0,8),after:nextPlan.reference.slice(0,8)});
+    }
+    if(!reasons.length){
+      reasons.push({code:'plan_changed',field:'planId',label:'检测参数已更新，需重新核对预算'});
+    }
+    return {changed:true,previousPlanId:prev.planId,reasons};
+  }
+
+  function effectiveEventStatus(activeEvent){
+    if(!activeEvent?.eventRef)return null;
+    if(fpState()?.isEventExpired?.(activeEvent.eventRef))return 'expired';
+    return activeEvent.resolution?.status||'active';
+  }
+
+  function renderEventBanner(){
+    const el=get('event-banner');
+    if(!el)return;
+    const S=fpState();
+    const activeEvent=S?.getState?.().activeEvent||null;
+    const hasReturnAnchor=Boolean(S?.loadReturnAnchor?.());
+    const effStatus=activeEvent?effectiveEventStatus(activeEvent):null;
+    const html=V.eventBanner(activeEvent,{view:s.view,hasReturnAnchor,effectiveStatus:effStatus,offline:offline()});
+    el.hidden=!html;
+    el.innerHTML=html||'';
+  }
+
+  function renderDisambigBar(){
+    const el=get('disambig-bar');
+    if(!el)return;
+    const show=Boolean(s.disambig&&s.view==='detect'&&(s.disambigPending||s.referenceOnlyBanner));
+    if(!show){
+      el.hidden=true;
+      el.replaceChildren();
+      s.api?.setProviderUnlockedVisual?.(false);
+      return;
+    }
+    if(s.disambigPending){
+      const strip=get('target-strip');
+      if(strip)strip.dataset.narrowCollapsed='false';
+      get('target-toggle')?.setAttribute('aria-expanded','true');
+      s.api?.setProviderUnlockedVisual?.(s.mode==='http'&&!local());
+    }else{
+      s.api?.setProviderUnlockedVisual?.(false);
+    }
+    const exp=fpState()?.getState?.().explicitTarget||{};
+    el.hidden=false;
+    el.innerHTML=V.disambigBar(s.disambig,{
+      confirmed:!s.disambigPending,
+      selectedMode:exp.mode||s.mode,
+      selectedProviderId:exp.providerId||(local()?'demo':s.provider?.id||''),
+      selectedClient:exp.client||(s.mode==='cli'?$('fp-id-cli-select')?.value:$('fp-desk-client')?.value)||'',
+      selectedInstance:s.disambigInstance,
+      referenceOnly:s.referenceOnlyBanner,
+      isLive:live(),
+      offline:offline(),
+    });
+  }
+
+  function renderPlanDiff(){
+    const el=get('plan-diff');
+    if(!el)return;
+    const html=V.planDiffBox(s.lastPlanDiff);
+    el.hidden=!html;
+    el.innerHTML=html||'';
+  }
+
+  function renderRecoveryAndReceipt(){
+    const recEl=get('recovery-banner');
+    if(recEl){
+      const html=V.recoveryBanner(s.recoveryBannerData);
+      recEl.hidden=!html;
+      recEl.innerHTML=html||'';
+    }
+    const rcpEl=get('receipt-banner');
+    if(rcpEl){
+      const html=V.receiptBanner(s.receiptData,s.receiptMeta||{});
+      rcpEl.hidden=!html;
+      rcpEl.innerHTML=html||'';
+    }
+  }
+
+  async function resolveActiveEvent(){
+    const S=fpState();
+    const activeEvent=S?.getState?.().activeEvent;
+    if(!activeEvent?.eventRef)return;
+    if(S.isEventExpired(activeEvent.eventRef)){
+      S.updateEventResolution({...(activeEvent.resolution||{}),status:'expired',eventRef:activeEvent.eventRef});
+      renderEventBanner();
+      return;
+    }
+    if(!activeEvent.eventRef.eventId||activeEvent.eventRef.legacy)return;
+    try{
+      const resolved=await service('event',{action:'resolve',eventId:activeEvent.eventRef.eventId});
+      if(resolved&&resolved.status){
+        S.updateEventResolution(resolved);
+        renderEventBanner();
+        if(s.view==='passive'&&s.data?.rows)window.BenchFingerprint?.render?.(s.data);
+      }
+    }catch{/* graceful fallback: keep local/initial resolution */}
+  }
+
+  function buildResolutionForRow(agentKey,channelHint){
+    const S=fpState();
+    const active=S?.getState?.().activeEvent;
+    if(active?.resolution&&active.eventRef?.agentKey===agentKey){
+      const eff=effectiveEventStatus(active);
+      return {...active.resolution,status:eff||active.resolution.status};
+    }
+    const rows=(s.data?.rows||[]).filter(r=>r&&r.agent===agentKey&&r.installed!==false);
+    const matched=channelHint?rows.filter(r=>r.channel===channelHint):rows;
+    const instances=(matched.length?matched:rows).map(r=>({
+      rowKey:r.rowKey||`${r.agent}:${r.channel||'cli'}`,
+      agent:r.agent,
+      channel:r.channel||'cli',
+      sessionRef:null,
+      observedModel:S?.sanitizePublicName?.(r.observedModel)||null,
+      riskLevel:r.riskLevel||'insufficient',
+      runtimeActive:Boolean(r.runtimeActive),
+    }));
+    const cliOpt=(s.data?.cliOptions||[]).find(o=>o.key===agentKey&&(!live()||o.installed));
+    const deskOpt=(s.data?.desktopHarvest?.clients||[]).find(c=>c.key===agentKey);
+    const savedProviders=(s.data?.customProviders?.profiles||[]).map(p=>({id:p.id,name:p.name,revision:p.revision||''}));
+    const candidates=[];
+    if(cliOpt)candidates.push({mode:'cli',client:cliOpt.key,label:cliOpt.label||`${agentKey} CLI`,supported:!offline(),sameOriginProven:true,reason:'本机 CLI 宿主直接启动（内部请求数未知）'});
+    if(deskOpt)candidates.push({mode:'desktop',client:deskOpt.key,label:deskOpt.label||`${agentKey} 桌面端`,supported:!offline(),sameOriginProven:true,reason:'桌面手动回采（Bench 不发请求）'});
+    candidates.push({
+      mode:'http',providerId:null,label:'自定义 HTTP 服务商（需手动选择）',
+      supported:!offline(),sameOriginProven:false,requiresExplicitPick:true,savedProviders,
+    });
+    return {
+      status:instances.length>1&&!channelHint?'ambiguous':(instances.length?'active':'target_missing'),
+      instances,
+      channelCandidates:candidates,
+    };
+  }
+
+  function confirmTargetFromPassive(agentKey,channelHint=''){
+    if(s.busy)return;
+    const S=fpState();
+    const active=S?.getState?.().activeEvent;
+    const key=String(agentKey||active?.eventRef?.agentKey||'').trim().toLowerCase();
+    const rows=s.data?.rows||[];
+    const row=rows.find(r=>r.agent===key&&(!channelHint||r.channel===channelHint))||rows.find(r=>r.agent===key)||null;
+    const resolution=buildResolutionForRow(key,channelHint);
+    const disambig=S
+      ? S.requiresChannelDisambiguation(resolution,{intent:'new',parentId:'',isLive:live(),providers:s.data?.customProviders?.profiles||[]})
+      : {required:false,blocked:false,instances:[],candidates:[],savedProviders:[]};
+
+    const mName=S?.sanitizePublicName?.(
+      active?.eventRef?.observedModel||active?.eventRef?.declaredModel||row?.observedModel||row?.declaredModel
+    )||'';
+
+    if(disambig.required){
+      s.disambig=disambig;
+      s.disambigPending=true;
+      s.referenceOnlyBanner=false;
+      s.disambigInstance=(key&&channelHint)?`${key}:${channelHint}`:(disambig.instances?.[0]?.rowKey||'');
+      if(mName)$('fp-id-model').value=mName;
+      s.mode=live()?'http':(channelHint==='desktop'?'desktop':channelHint==='cli'?'cli':'http');
+      if(s.mode==='http'&&live())get('demo').checked=false;
+      S?.setExplicitTarget?.({mode:null,providerId:null,client:'',model:mName,explicitConfirmed:false,sameOriginProven:null,referenceOnly:false});
+      selectView('detect');
+      changed();
+      renderDisambigBar();
+      pulseTargetStrip();
+      scrollTop();
+      toast('请在目标对象条下方显式确认本次检测渠道后再开始检测。');
+      return;
+    }
+
+    s.disambig=null;
+    s.disambigPending=false;
+    s.referenceOnlyBanner=false;
+    const uniq=disambig.uniqueCandidate;
+    const chosenMode=uniq?.mode||(channelHint==='desktop'?'desktop':'cli');
+    const chosenClient=uniq?.client||key;
+    const selector=$(chosenMode==='desktop'?'fp-desk-client':'fp-id-cli-select');
+    if(chosenMode!=='http'&&selector&&![...selector.options].some(x=>x.value===chosenClient)){
+      toast('该客户端暂不支持独立采样，请改选 HTTP 独立对照渠道。');
+      return;
+    }
+    s.mode=chosenMode;
+    if(chosenMode!=='http'&&selector){selector.value=chosenClient;refresh(selector);}
+    S?.setExplicitTarget?.({mode:chosenMode,providerId:null,client:chosenClient,model:mName,explicitConfirmed:true,sameOriginProven:true,referenceOnly:false});
+    selectView('detect');
+    changeSource();
+    if(mName)$('fp-id-model').value=mName;
+    changed();
+    renderDisambigBar();
+    pulseTargetStrip();
+    scrollTop();
+    toast(`已带入 ${key||chosenClient}${mName?' · '+mName:''}，已预览预算，确认后才会发起请求。`);
+  }
+
+  async function pickDisambigCandidate(el){
+    const S=fpState();
+    if(el.dataset.disambigInstance){
+      s.disambigInstance=el.dataset.disambigInstance;
+      S?.setSelectedPassiveRowKey?.(s.disambigInstance);
+      const hit=(s.disambig?.instances||[]).find(i=>i.rowKey===s.disambigInstance);
+      if(hit?.observedModel)$('fp-id-model').value=hit.observedModel;
+      renderDisambigBar();
+      return;
+    }
+    const mode=el.dataset.disambigMode;
+    if(!mode)return;
+    if(mode==='http'){
+      const pid=el.dataset.disambigProvider||'';
+      const prevModel=model();
+      s.mode='http';
+      if(pid==='demo'){
+        get('demo').checked=true;
+        s.disambigPending=false;
+        s.referenceOnlyBanner=false;
+        s.api?.setProviderUnlockedVisual?.(false);
+        S?.setExplicitTarget?.({mode:'http',providerId:'demo',providerRevision:'',client:'',model:prevModel,explicitConfirmed:true,sameOriginProven:false,referenceOnly:false});
+      }else{
+        if(live())get('demo').checked=false;
+        const found=(s.data?.customProviders?.profiles||[]).find(p=>p.id===pid)||null;
+        if(found)s.provider=found;
+        s.disambigPending=false;
+        s.referenceOnlyBanner=true;
+        s.api?.setProviderUnlockedVisual?.(false);
+        if(found&&s.api?.activeProvider?.()?.id!==pid&&typeof s.api?.selectProviderById==='function'){
+          await s.api.selectProviderById(pid);
+        }
+        if(prevModel)$('fp-id-model').value=prevModel;
+        S?.setExplicitTarget?.({mode:'http',providerId:pid,providerRevision:found?.revision||'',client:'',model:model(),explicitConfirmed:true,sameOriginProven:false,referenceOnly:true});
+      }
+      renderDisambigBar();
+      changed();
+      return;
+    }
+    const cid=el.dataset.disambigClient||'';
+    const sel=$(mode==='desktop'?'fp-desk-client':'fp-id-cli-select');
+    if(sel&&cid){sel.value=cid;refresh(sel);}
+    const prevModel=model();
+    s.mode=mode;
+    s.disambigPending=false;
+    s.referenceOnlyBanner=false;
+    s.api?.setProviderUnlockedVisual?.(false);
+    S?.setExplicitTarget?.({mode,providerId:null,providerRevision:'',client:cid,model:prevModel,explicitConfirmed:true,sameOriginProven:true,referenceOnly:false});
+    renderDisambigBar();
+    changeSource();
+    if(prevModel)$('fp-id-model').value=prevModel;
+    changed();
+  }
 
   function affectedMetricKeys(plan){
     const keys=new Set(['supplements']);
@@ -159,6 +458,7 @@
   }
 
   function openAdvDrawer(open){
+    const wasOpen=s.advOpen;
     s.advOpen=!!open;
     const ov=get('adv-overlay'), dr=get('adv-drawer');
     if(!ov||!dr)return;
@@ -169,6 +469,8 @@
     if(s.advOpen){
       updateOverrideBadges();
       get('adv-close')?.focus({preventScroll:true});
+    }else if(wasOpen){
+      get('adv-trigger')?.focus({preventScroll:true});
     }
   }
 
@@ -194,7 +496,7 @@
     const ovNote=get('adv-override');
     if(ovNote)ovNote.textContent=n?`已自定义 ${n} 项参数`:'当前为方案默认配置';
     const bdg=get('adv-budget');
-    if(bdg&&s.ticket?.plan)bdg.textContent=V.costText(s.ticket.plan);
+    if(bdg&&s.ticket?.plan)bdg.textContent=V.costText(s.ticket.plan,s.ticket);
   }
 
   function applyPreset(name,reset=false){
@@ -330,6 +632,7 @@
       $('fp-provider-sub').textContent='离线样本 · 不连接外部接口';
       $('fp-provider-toggle').setAttribute('aria-label','管理接口，当前使用离线样本');
     }else if(s.mode==='http'){
+      s.api.setProviderUnlockedVisual?.(Boolean(s.disambigPending));
       s.api.renderProviderUI();
     }
 
@@ -420,12 +723,23 @@
     const before=s.provider;
     s.provider=provider;
     s.data.customProviders={activeId:provider?.id||'',profiles:items};
+    s.ticket=null;s.pending=null;
+    if(s.disambigPending&&provider){
+      s.disambigPending=false;
+      s.referenceOnlyBanner=Boolean(fpState()?.getState?.().activeEvent);
+      s.api?.setProviderUnlockedVisual?.(false);
+      fpState()?.setExplicitTarget?.({
+        mode:'http',providerId:provider.id,providerRevision:provider.revision||'',client:'',
+        model:model(),explicitConfirmed:true,sameOriginProven:false,referenceOnly:s.referenceOnlyBanner,
+      });
+      renderDisambigBar();
+    }
     if(before?.id!==provider?.id&&live()&&provider)get('demo').checked=false;
     if(s.mode==='http'&&!s.busy)changeSource();
   }
 
   function disabled(canStart){
-    get('start').disabled=!canStart||s.busy||offline();
+    get('start').disabled=!canStart||s.busy||offline()||s.disambigPending;
   }
 
   function rememberConfig(id,cfg){
@@ -443,20 +757,25 @@
   function changed(initial=false){
     if(s.busy||!s.data)return;
     const n=++s.version;
-    s.ticket=null;s.config=null;
+    s.ticket=null;s.config=null;s.pending=null;
     clearTimeout(s.timer);disabled(false);
-    const hadOverlay=!!(s.report||s.guide||s.comparePair);
+    const hadOverlay=!!(s.report||s.guide||s.comparePair||s.diffViewData);
     if(!initial){
       clearTimeout(s.bhCollapseTimer);
       if(s.report)s.lastReport=s.report;
-      s.report=null;s.guide=null;s.currentDoc=null;s.comparePair=null;s.onlyAbnormal=false;guideView();
+      s.report=null;s.guide=null;s.currentDoc=null;s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;s.onlyAbnormal=false;guideView();
     }
     showChannel();
     showError('');
-    get('cost').innerHTML=message(offline()?'离线安装模式不发起检测':'正在计算预算…');
+    renderDisambigBar();
+    get('cost').innerHTML=message(offline()?'离线安装模式不发起检测':s.disambigPending?'请先在上方消歧条显式选择检测渠道，再预览预算。':'正在计算预算…');
     const startSpan=get('start')?.querySelector('span');
     if(startSpan&&s.mode!=='desktop')startSpan.textContent='开始检测';
     if(s.mode==='desktop'&&!s.guide)guideView();
+    if(s.disambigPending){
+      if(!s.report&&!s.guide&&!s.comparePair)repaint();
+      return;
+    }
     const p=config();
     const err=offline()?'当前为离线安装模式，仅可查看历史记录。':
       !client()?'请先在上方对象条连接服务商或选择客户端。':
@@ -469,17 +788,41 @@
     }
     if((hadOverlay || !get('report').innerHTML.trim()) && !s.report && !s.guide && !s.comparePair)repaint();
     s.savedChoices[channel()]=p.model;
+    fpState()?.setExplicitTarget?.({
+      mode:s.mode,
+      providerId:s.mode==='http'&&!local()?client():null,
+      providerRevision:s.mode==='http'&&!local()?(s.provider?.revision||''):'',
+      client:s.mode==='http'?'':client(),
+      model:p.model,
+    });
     s.timer=setTimeout(()=>prepare(n,p),120);
   }
 
   async function prepare(n,p){
     try{
-      const data=await service('plan',p);
+      const planReq={...p};
+      if(s.lastPlanId)planReq.previousPlanId=s.lastPlanId;
+      const activeEv=fpState()?.getState?.().activeEvent;
+      if(activeEv?.eventRef?.eventId&&!activeEv.eventRef.legacy&&effectiveEventStatus(activeEv)!=='expired'){
+        planReq.eventId=activeEv.eventRef.eventId;
+      }
+      const data=await service('plan',planReq);
       if(n!==s.version || s.busy)return;
       s.ticket=data;s.config=p;
       const plan=data.plan;
+      const prevSnap=s.lastPlanSnapshot;
+      s.lastPlanDiff=data.planDiff||deriveFallbackPlanDiff(prevSnap,plan);
+      s.lastPlanId=plan.planId||'';
+      s.lastPlanSnapshot=summarizePlan(plan);
+      s.lastCostMeta=data.costMeta||V.costMetaOf(plan);
+      s.lastCatalogCounter=data.catalogCounter||{
+        sessionCatalogRequests:s.localCatalogRequests,
+        catalogInferenceRequests:0,
+        note:'目录查询不计入本次推理预算上限',
+      };
       if(!s.wordsExplicit&&p.engine==='auto')get('distribution').checked=plan.flags.distribution;
-      get('cost').innerHTML=V.cost(plan);
+      get('cost').innerHTML=V.cost(plan,data,s.localCatalogRequests);
+      renderPlanDiff();
       if(plan.source==='loopback')get('source').textContent='本机接口';
       if(s.mode==='http'&&!plan.design.d2&&plan.protocol!==get('protocol').value){
         get('engine-summary').textContent=`按端点自动采用 ${plan.protocol}`;
@@ -520,12 +863,14 @@
   function repaint(){
     if(!s.data||(s.busy&&!s.supplementing))return;
     const compEl=get('compare'), rptEl=get('report'), headActs=get('report-head-actions');
-    if(s.comparePair){
-      get('phase').textContent='双报告对比';
-      get('phase').dataset.tone='accent';
+    if(s.diffViewData||s.comparePair){
+      const diffData=s.diffViewData||V.buildFallbackDiffView(s.comparePair[0],s.comparePair[1],'pair');
+      const lvl=diffData.comparability?.level||'insufficient_evidence';
+      get('phase').textContent=diffData.comparability?.label||'差异解释';
+      get('phase').dataset.tone=lvl==='comparable'?'ok':(lvl==='reference_only'?'warn':'muted');
       headActs.innerHTML='';
       compEl.hidden=false;
-      compEl.innerHTML=V.compareDocs(s.comparePair[0],s.comparePair[1]);
+      compEl.innerHTML=V.diffView(diffData,{offline:offline(),busy:s.busy});
       rptEl.hidden=true;
       return;
     }
@@ -570,13 +915,141 @@
   }
 
   function progress(data){
-    if(data?.kind!=='service'||!data.active||!s.busy)return;
-    get('progress').hidden=false;
-    get('progress').innerHTML=V.progress(data,s.pending?.ticket.plan);
+    if(data?.kind!=='service')return;
+    if(data.active){
+      if(!s.busy){
+        attachActiveProgress(data);
+        return;
+      }
+      s.cancelling=Boolean(data.cancelling);
+      get('progress').hidden=false;
+      get('progress').innerHTML=V.progress(data,s.pending?.ticket?.plan||null);
+      if(s.cancelling){
+        get('cancel').disabled=true;
+        get('cancel').textContent='已请求取消，等待在途结束…';
+      }
+    }
   }
 
-  function dialog(title,content,key,footer=''){
+  function stopRecoveryPoll(){
+    if(s.recoveryPoll){clearInterval(s.recoveryPoll);s.recoveryPoll=0;}
+  }
+
+  function attachActiveProgress(prog){
+    if(!prog||!prog.active)return;
+    s.attachedRun=true;
+    s.cancelling=Boolean(prog.cancelling);
+    s.recoveryBannerData=null;
+    renderRecoveryAndReceipt();
+    if(s.view!=='detect')selectView('detect');
+    const inPlace=Boolean(prog.parentId&&s.report?.evidence?.id===prog.parentId);
+    busy(true,{inPlace,attachedProg:prog});
+    get('progress').hidden=false;
+    get('progress').innerHTML=V.progress(prog,s.pending?.ticket?.plan||null);
+    if(s.cancelling){
+      get('cancel').disabled=true;
+      get('cancel').textContent='已请求取消，等待在途结束…';
+    }
+    stopRecoveryPoll();
+    let reading=false;
+    s.recoveryPoll=setInterval(async()=>{
+      if(reading||!s.attachedRun)return;
+      reading=true;
+      try{
+        const res=await service('progress');
+        const next=res?.progress||{active:false};
+        if(next.active){
+          s.cancelling=Boolean(next.cancelling);
+          get('progress').hidden=false;
+          get('progress').innerHTML=V.progress(next,s.pending?.ticket?.plan||null);
+          if(s.cancelling){
+            get('cancel').disabled=true;
+            get('cancel').textContent='已请求取消，等待在途结束…';
+          }
+        }else{
+          stopRecoveryPoll();
+          s.attachedRun=false;
+          s.cancelling=false;
+          busy(false);
+          await handleCompletedRecovery(next,{wasAttached:true});
+          repaint();
+          const n=++s.version;
+          if(!s.disambigPending)await prepare(n,config());
+        }
+      }catch{/* keep polling until backend responds; never auto-rerun */}
+      finally{reading=false;}
+    },950);
+  }
+
+  async function handleCompletedRecovery(prog,{wasAttached=false}={}){
+    const S=fpState();
+    const inflight=S?.loadInflightRun?.()||null;
+    const lc=prog?.lastCompleted||null;
+    const matchedLc=Boolean(
+      lc&&(lc.rootId||lc.reportId)&&(
+        wasAttached
+        ||(inflight&&(!lc.planId||lc.planId===inflight.planId||(inflight.runId&&lc.reportId===inflight.runId)))
+      )
+    );
+    if(matchedLc){
+      S?.clearInflightRun?.();
+      try{
+        const rep=await service('report',{id:lc.rootId||lc.reportId});
+        if(rep?.report){
+          s.report=rep.report;
+          s.lastReport=rep.report;
+          s.comparePair=null;
+          s.recoveryBannerData=null;
+          if(lc.accounting){
+            s.receiptData={...lc.accounting,stop:lc.stop||lc.accounting.stop};
+            s.receiptMeta={recovered:true,mode:rep.report.evidence?.plan?.mode||'http'};
+          }
+          renderRecoveryAndReceipt();
+          repaint();
+          toast('断连期间检测已完成，已自动加载落库结果（未重跑）。');
+          return true;
+        }
+      }catch{/* fall through to history check */}
+    }
+    if(inflight){
+      S?.clearInflightRun?.();
+      let items=[];
+      try{
+        const hist=await service('history',{limit:5});
+        items=hist?.items||[];
+      }catch{/* ignore */}
+      s.recoveryBannerData={
+        title:'上次检测在断连期间中断 · 状态待核',
+        message:'已停止自动重发任何推理请求，请先核对下方最近历史记录与上游渠道账单，再决定是否手动发起检测。',
+        items,
+      };
+      renderRecoveryAndReceipt();
+      toast('断连期间状态待核，已停止自动重发，请先核对最近历史与渠道账单。');
+      return true;
+    }
+    return false;
+  }
+
+  async function recoverInflight(trigger='activate'){
+    if(s.recovering||(s.busy&&!s.attachedRun)||!s.api)return;
+    s.recovering=true;
+    try{
+      const res=await service('progress');
+      const prog=res?.progress||{active:false};
+      if(prog.active){
+        attachActiveProgress(prog);
+      }else{
+        await handleCompletedRecovery(prog,{wasAttached:false});
+      }
+    }catch{/* read-only recovery never triggers a run */}
+    finally{s.recovering=false;}
+  }
+
+  function dialog(title,content,key,footer='',{preserveOrigin=false}={}){
     const d=get('dialog'), foot=get('dialog-foot');
+    if(!d.open&&!preserveOrigin){
+      s.dialogOrigin=document.activeElement;
+    }
     s.panel=key;
     d.dataset.panel=key||'';
     get('panel-title').textContent=title;
@@ -587,14 +1060,27 @@
     }
     if(!d.open)d.showModal();
     get('dialog-body').scrollTop=0;
+    // Safe default focus: never land on "确认并开始" so accidental Enter cannot spend money.
+    const safeFocus=key==='confirm'
+      ? (foot.querySelector('[data-act="close"]')||get('panel-title')||get('close'))
+      : (get('panel-title')||get('close'));
+    safeFocus?.focus?.({preventScroll:true});
     requestAnimationFrame(()=>V.paintCoverageRadar(get('dialog-body')));
   }
-  function close(){
+  function restoreDialogFocus(){
+    const origin=s.dialogOrigin;
+    s.dialogOrigin=null;
+    if(origin&&origin.isConnected&&typeof origin.focus==='function'){
+      origin.focus({preventScroll:true});
+    }
+  }
+  function close({restoreFocus=true}={}){
     const d=get('dialog'), foot=get('dialog-foot');
     if(d.open)d.close();
     d.dataset.panel='';
     if(foot){foot.hidden=true;foot.replaceChildren();}
-    s.panel='';s.batchViewRaw=false;s.batchReturnDoc=null;
+    s.panel='';s.batchViewRaw=false;s.batchReturnDoc=null;s.staleConfirmCtx=null;
+    if(restoreFocus)restoreDialogFocus();
   }
   function dialogError(e){
     if(!get('dialog').open){showError(e.message);toast(e.message);return;}
@@ -603,12 +1089,38 @@
     item.textContent=e.message;get('dialog-body').prepend(item);get('dialog-body').scrollTop=0;
   }
 
+  function showStaleAuthorizationDialog(err,ctx){
+    const {ticket,body,targetDoc}=ctx;
+    s.staleConfirmCtx={body,targetDoc,stalePlanId:ticket?.plan?.planId||''};
+    const diff=err.planDiff||s.lastPlanDiff;
+    const p=ticket.plan;
+    const provider=(s.data.customProviders?.profiles||[]).find(x=>x.id===p.binding.provider);
+    const noticeHtml=`<div class="sa-issue" role="alert">${esc(err.message||'原授权已失效，0 次推理请求发出，请重新预览预算后确认。')}</div>`;
+    const bodyHtml=noticeHtml+V.breakdown(p,{
+      providerName:provider?.name||'',
+      catalog:s.data?.modelProfiles?.catalog,
+      costMeta:ticket.costMeta||s.lastCostMeta,
+      catalogCounter:ticket.catalogCounter||s.lastCatalogCounter,
+      localCatalogCount:s.localCatalogRequests,
+      planDiff:diff,
+      diffTitle:'授权已失效 · 计划变更明细（0 推理发出）',
+      expandDetails:false,
+    });
+    const foot=`<div class="sa-dialog-foot-meta">
+        <strong>原授权已失效 · 尚未发送推理请求</strong>
+        <small>点击「重新预览并确认」获取最新预算与新授权令牌</small>
+      </div>
+      <div class="sa-buttons sa-confirm">${button('close','返回修改','','soft-btn')}${button('repreview-confirm','重新预览并确认','','soft-btn primary')}</div>`;
+    dialog('计划已变更 · 原授权已失效',bodyHtml,'confirm',foot,{preserveOrigin:true});
+  }
+
   function confirmPlan(ticket,body,extra=false,targetDoc=null){
     if(!ticket||s.busy)return;
     const p=ticket.plan;
     const isSup=isSupplementIntent(p.intent);
     const isRepeat=p.intent==='repeat';
     s.pending={ticket,body,version:s.version,targetDoc};
+    s.staleConfirmCtx=null;
     if(!extra && (p.source==='simulation'||p.source==='manual'))return execute();
     const provider=(s.data.customProviders?.profiles||[]).find(x=>x.id===p.binding.provider);
     const target=provider?provider.name:p.binding.channel;
@@ -628,17 +1140,28 @@
       : '达到上限或点击取消将立即停止新请求';
     const title=p.contrast?'确认执行独立对照补测':isSup?`确认${p.intent==='routing'?'追加混用采样':t(p.intent)}`:isRepeat?'确认执行整轮重测':'确认发送真实请求';
     const foot=`<div class="sa-dialog-foot-meta">
-        <strong>${esc(V.costText(p))}</strong>
+        <strong>${esc(V.costText(p,ticket))}</strong>
         <small>${esc(subFoot)}</small>
       </div>
       <div class="sa-buttons sa-confirm">${button('close','返回修改','','soft-btn')}${button('approve','确认并开始','','soft-btn primary')}</div>`;
     dialog(title,
-      V.breakdown(p,{notice:msg,providerName:provider?.name||'',catalog:s.data?.modelProfiles?.catalog,expandDetails:false}),
+      V.breakdown(p,{
+        notice:msg,
+        providerName:provider?.name||'',
+        catalog:s.data?.modelProfiles?.catalog,
+        costMeta:ticket.costMeta||s.lastCostMeta,
+        catalogCounter:ticket.catalogCounter||s.lastCatalogCounter,
+        localCatalogCount:s.localCatalogRequests,
+        planDiff:ticket.planDiff||s.lastPlanDiff,
+        expandDetails:false,
+      }),
       'confirm',foot);
   }
 
   async function planRetest(body,stillCurrent,targetDoc=null){
-    const ticket=await service('plan',{...body,previewBudget:true});
+    const planReq={...body,previewBudget:true};
+    if(s.lastPlanId)planReq.previousPlanId=s.lastPlanId;
+    const ticket=await service('plan',planReq);
     if(s.busy||!stillCurrent())return;
     s.budgetEdit=null;
     if(!ticket.budgetBlocked)return confirmPlan(ticket,body,true,targetDoc);
@@ -655,8 +1178,10 @@
       'budget-edit',foot);
   }
 
-  function busy(value,{inPlace=false}={}){
+  function busy(value,{inPlace=false,attachedProg=null}={}){
     s.busy=value;
+    const det=get('detect');
+    if(det)det.dataset.busy=String(Boolean(value));
     get('options').disabled=value;
     get('start').hidden=value;
     get('cancel').hidden=!value;
@@ -670,23 +1195,31 @@
       get('phase').dataset.tone='accent';
       get('report-head-actions').innerHTML='';
       get('progress').hidden=false;
-      get('progress').innerHTML=V.progress({},s.pending.ticket.plan);
+      const plan=s.pending?.ticket?.plan||null;
+      get('progress').innerHTML=V.progress(attachedProg||{},plan);
       if(inPlace){
         repaint();
       }else{
-        get('report').innerHTML=V.working(s.pending.ticket.plan,s.data?.modelProfiles?.catalog);
+        get('report').innerHTML=V.working(plan||{model:attachedProg?.model||model()||'目标模型'},s.data?.modelProfiles?.catalog);
       }
     }else{
       clearInterval(s.poll);
+      s.poll=0;
+      stopRecoveryPoll();
       get('progress').hidden=true;
     }
   }
 
   async function execute(){
-    if(s.busy||!s.pending)return;
+    if(s.busy||s.submittingRun||!s.pending)return;
     const {ticket,body,version,targetDoc}=s.pending;
     if(version!==s.version)throw new Error('当前配置与计划已不一致，请刷新预算后再试。');
-    close();hideModels();s.api.closeProviderDrawer?.();
+    s.submittingRun=true;
+    const approveBtn=get('dialog-foot')?.querySelector('[data-act="approve"]');
+    if(approveBtn){approveBtn.disabled=true;approveBtn.textContent='提交授权中…';}
+    const savedOrigin=s.dialogOrigin;
+    close({restoreFocus:false});hideModels();s.api.closeProviderDrawer?.();
+    s.dialogOrigin=savedOrigin;
     if(s.view!=='detect')selectView('detect');
     const isSup=isSupplementIntent(body.intent)&&Boolean(body.parentId);
     const anchorDoc=isSup?(targetDoc||(s.report?.evidence?.id===body.parentId?s.report:null)):null;
@@ -697,6 +1230,9 @@
 
     clearTimeout(s.changedMetricTimer);
     s.changedMetricKeys=new Set();
+    s.recoveryBannerData=null;
+    s.receiptData=null;
+    renderRecoveryAndReceipt();
     if(inPlace){
       s.report=anchorDoc;
       s.lastReport=anchorDoc;
@@ -707,9 +1243,21 @@
       s.supplementing=null;
     }
     guideView();showError('');
-    const payload={...body,planId:ticket.plan.planId,authorization:ticket.authorization,accept:true};
+    const clientAttemptId=newAttemptId();
+    const payload={...body,planId:ticket.plan.planId,authorization:ticket.authorization,accept:true,clientAttemptId};
+    if(ticket.plan.source!=='manual'){
+      fpState()?.saveInflightRun?.({
+        planId:ticket.plan.planId,
+        parentId:body.parentId||'',
+        intent:body.intent||'new',
+        model:ticket.plan.model,
+        channel:ticket.plan.binding?.channel||channel(),
+        clientAttemptId,
+        startedAt:Date.now(),
+      });
+    }
     busy(true,{inPlace});
-    get('cost').innerHTML=V.cost(ticket.plan);
+    get('cost').innerHTML=V.cost(ticket.plan,ticket,s.localCatalogRequests);
     if(ticket.plan.source!=='manual'){
       let reading=false;
       s.poll=setInterval(async()=>{
@@ -721,8 +1269,17 @@
     }
     if(!inPlace)scrollTop();
     let updatedReport=null;
+    let keepStaleDialog=false;
+    let attachedOnDuplicate=false;
+    let shouldRecoverDisconnect=false;
     try{
       const result=await service('run',payload);
+      fpState()?.clearInflightRun?.();
+      if(result.receipt){
+        s.receiptData=result.receipt;
+        s.receiptMeta={recovered:false,mode:ticket.plan.mode};
+        renderRecoveryAndReceipt();
+      }
       if(result.report){
         updatedReport=result.report;
         s.report=result.report;
@@ -748,9 +1305,43 @@
       }
     }catch(e){
       s.report=before.report;s.guide=before.guide;
-      const note=e.message+(s.report?'；以下保留原报告。':'');
-      showError(note);toast(note);
+      if(e.code==='authorization_invalidated'||e.code==='plan_drifted'){
+        fpState()?.clearInflightRun?.();
+        if(e.planDiff)s.lastPlanDiff=e.planDiff;
+        renderPlanDiff();
+        keepStaleDialog=true;
+        s.supplementing=null;
+        s.ticket=null;s.pending=null;s.submittingRun=false;busy(false);
+        showStaleAuthorizationDialog(e,{ticket,body,targetDoc});
+        return;
+      }
+      if(e.code==='duplicate_submit'){
+        fpState()?.clearInflightRun?.();
+        toast(e.message||'该授权已提交，未重复发送请求。');
+        if(e.progress?.active){
+          attachedOnDuplicate=true;
+          s.supplementing=null;s.ticket=null;s.pending=null;s.submittingRun=false;busy(false);
+          attachActiveProgress(e.progress);
+          return;
+        }
+        if(e.reportId){
+          try{
+            const rep=await service('report',{id:e.reportId});
+            if(rep?.report){s.report=rep.report;s.lastReport=rep.report;updatedReport=rep.report;}
+          }catch{/* ignore */}
+        }
+      }else if(!e.status||e.status>=500){
+        shouldRecoverDisconnect=true;
+        const note='连接中断，已停止自动重发，正在核对运行进度与落库记录…';
+        showError(note);toast(note);
+      }else{
+        fpState()?.clearInflightRun?.();
+        const note=e.message+(s.report?'；以下保留原报告。':'');
+        showError(note);toast(note);
+      }
     }finally{
+      s.submittingRun=false;
+      if(keepStaleDialog||attachedOnDuplicate)return;
       s.supplementing=null;
       s.ticket=null;s.pending=null;busy(false);
       if(s.guide){
@@ -767,17 +1358,30 @@
           all('[data-updated="true"]',get('report')).forEach(el=>el.removeAttribute('data-updated'));
         },2500);
       }
-      const n=++s.version;
-      await prepare(n,config());
-      if(s.view==='history'||(updatedReport&&s.history))history();
+      if(shouldRecoverDisconnect){
+        await recoverInflight('run_disconnect');
+      }else{
+        const n=++s.version;
+        if(!s.disambigPending)await prepare(n,config());
+        if(s.view==='history'||(updatedReport&&s.history))history();
+      }
     }
   }
 
   async function cancel(){
     if(!s.busy)return;
-    const el=get('cancel');el.disabled=true;el.textContent='等待在途请求结束…';
+    s.cancelling=true;
+    const el=get('cancel');el.disabled=true;el.textContent='已请求取消，等待在途结束…';
+    const inlineBtn=get('progress')?.querySelector('[data-act="cancel-run"]');
+    if(inlineBtn){inlineBtn.disabled=true;inlineBtn.textContent='等待在途结束…';}
+    toast('已请求取消：仅停止未派发请求，在途请求可能已产生渠道计费。');
     try{await s.api.apiPost(scope+'cancel',{});}
-    catch(e){el.disabled=false;el.textContent='重试取消';showError(e.message);}
+    catch(e){
+      s.cancelling=false;
+      el.disabled=false;el.textContent='重试取消';
+      if(inlineBtn){inlineBtn.disabled=false;inlineBtn.textContent='重试取消';}
+      showError(e.message);
+    }
   }
 
   function replayIdleDial(delayMs=0){
@@ -807,6 +1411,8 @@
     if(key==='history')history();
     if(key==='passive')requestAnimationFrame(()=>window.BenchFingerprint.syncPill());
     if(key==='library')renderLibrary();
+    renderEventBanner();
+    renderDisambigBar();
     syncSegs(false);
     scrollTop();
   }
@@ -927,13 +1533,14 @@
     try{
       const {models,modelMetadata}=await s.api.apiPost(scope+'models',{providerId:client(),providerRevision:s.provider?.revision||'',protocol:proto},request.signal);
       if(!current())return;
+      s.localCatalogRequests+=1;
       s.modelList=Array.isArray(models)?models:[];
       s.modelMeta=modelMetadata&&typeof modelMetadata==='object'?modelMetadata:{};
       // The same selected ID may have a new automatic probe set. Re-issue
       // the preview rather than leaving an old budget/grant on screen.
       if(model())changed(true);
       if(!s.modelList.length)showError('模型目录为空，可手动输入完整模型 ID。');
-      else{toast(`已完成 1 次目录查询，获取 ${s.modelList.length} 个模型（未触发推理）。`);showModels();}
+      else{toast(`已完成 1 次目录查询（本会话累计 ${s.localCatalogRequests} 次，0 推理），获取 ${s.modelList.length} 个模型。`);showModels();}
     }catch(error){
       if(current())showError('刷新模型列表失败：'+error.message+'。可手动输入完整模型 ID。');
     }finally{
@@ -1203,11 +1810,20 @@
   async function panel(key){
     if(key==='registry'){selectView('library');return;}
     if(key==='budget'&&(s.pending?.ticket||s.ticket)){
-      const bp=(s.pending?.ticket||s.ticket).plan;
+      const tk=s.pending?.ticket||s.ticket;
+      const bp=tk.plan;
       const provider=(s.data?.customProviders?.profiles||[]).find(x=>x.id===bp.binding.provider);
-      const foot=`<div class="sa-dialog-foot-meta"><strong>${esc(V.costText(bp))}</strong></div>
+      const foot=`<div class="sa-dialog-foot-meta"><strong>${esc(V.costText(bp,tk))}</strong></div>
         <div class="sa-buttons sa-confirm">${button('close','关闭','','soft-btn')}</div>`;
-      dialog('检测预算明细',V.breakdown(bp,{providerName:provider?.name||'',catalog:s.data?.modelProfiles?.catalog,expandDetails:true}),'budget',foot);return;
+      dialog('检测预算明细',V.breakdown(bp,{
+        providerName:provider?.name||'',
+        catalog:s.data?.modelProfiles?.catalog,
+        costMeta:tk.costMeta||s.lastCostMeta,
+        catalogCounter:tk.catalogCounter||s.lastCatalogCounter,
+        localCatalogCount:s.localCatalogRequests,
+        planDiff:tk.planDiff||s.lastPlanDiff,
+        expandDetails:true,
+      }),'budget',foot);return;
     }
     if(key==='groups'){
       if(!client())throw new Error('请先在上方对象条连接服务商或选择客户端。');
@@ -1276,6 +1892,71 @@
     const d=(s.panel==='read'||s.panel==='batch-tree')?s.currentDoc:s.report;
     const ctx=d?.result.context;
     if(['pick-group','create-group','bind-model','remove-model','remove-group'].includes(cmd))return groupAction(cmd,el);
+    if(cmd==='return-monitor'){
+      const anchor=fpState()?.loadReturnAnchor?.()||null;
+      if(typeof s.api.onReturnMonitor==='function')return s.api.onReturnMonitor(anchor);
+      if(typeof window.BenchMonitorReturn==='function')return window.BenchMonitorReturn(anchor);
+      return;
+    }
+    if(cmd==='event-clear'){
+      fpState()?.clearEvent?.({keepReturnAnchor:true});
+      s.disambig=null;s.disambigPending=false;s.referenceOnlyBanner=false;
+      renderEventBanner();renderDisambigBar();changed(true);
+      return;
+    }
+    if(cmd==='event-confirm-detect'){
+      const st=fpState()?.getState?.();
+      const rk=st?.selectedPassiveRowKey||'';
+      const [aKey,ch]=rk.includes(':')?rk.split(':'):[st?.activeEvent?.eventRef?.agentKey||rk,''];
+      return confirmTargetFromPassive(aKey,ch);
+    }
+    if(cmd==='event-manual-select'){
+      const st=fpState()?.getState?.();
+      return confirmTargetFromPassive(st?.activeEvent?.eventRef?.agentKey||'',st?.activeEvent?.eventRef?.channelHint==='unknown'?'':st?.activeEvent?.eventRef?.channelHint||'');
+    }
+    if(cmd==='event-view-history'){
+      const scopeObj=fpState()?.deriveHistoryScope?.();
+      s.scope=null;
+      filters();
+      if(scopeObj?.model&&get('f-model'))get('f-model').value=scopeObj.model;
+      s.filters=scopeObj?.model?{query:scopeObj.model}:{};
+      s.offset=0;
+      selectView('history');
+      return;
+    }
+    if(cmd==='disambig-change'){
+      s.disambigPending=true;
+      renderDisambigBar();
+      changed(true);
+      return;
+    }
+    if(cmd==='disambig-add-provider'){
+      return s.api.panel?.('');
+    }
+    if(cmd==='cancel-run')return cancel();
+    if(cmd==='dismiss-recovery'){s.recoveryBannerData=null;renderRecoveryAndReceipt();return;}
+    if(cmd==='dismiss-receipt'){s.receiptData=null;s.receiptMeta=null;renderRecoveryAndReceipt();return;}
+    if(cmd==='repreview-confirm'){
+      const ctx=s.staleConfirmCtx;
+      if(!ctx||s.busy)return close();
+      el.disabled=true;el.textContent='正在重新预览…';
+      try{
+        const req={...ctx.body};
+        if(ctx.stalePlanId)req.previousPlanId=ctx.stalePlanId;
+        const fresh=await service('plan',req);
+        if(fresh?.plan){
+          s.ticket=fresh;s.config=ctx.body;
+          s.lastPlanDiff=fresh.planDiff||s.lastPlanDiff;
+          s.lastPlanId=fresh.plan.planId||'';
+          s.lastPlanSnapshot=summarizePlan(fresh.plan);
+          s.lastCostMeta=fresh.costMeta||V.costMetaOf(fresh.plan);
+          s.lastCatalogCounter=fresh.catalogCounter||s.lastCatalogCounter;
+          renderPlanDiff();
+          return confirmPlan(fresh,ctx.body,true,ctx.targetDoc);
+        }
+      }finally{el.disabled=false;}
+      return;
+    }
     if(cmd==='approve')return execute();
     if(cmd==='reprice'){
       const editing=s.budgetEdit,field=get('retry-limit');
@@ -1296,9 +1977,17 @@
       s.currentDoc=target;
       s.batchReturnDoc=target;
       s.batchViewRaw=false;
+      let lineageDiff=null;
+      try{
+        const res=await service('diff',{mode:'batch_tree',rootId:target.evidence.id});
+        if(res&&res.schema==='bench-diff-view-1')lineageDiff=res;
+      }catch{/* graceful pre-merge fallback */}
+      const bodyHtml=lineageDiff
+        ? V.batchTree(target)+`<details class="sa-detail" open><summary>批次演进差异解释（只读）</summary><div>${V.diffView(lineageDiff,{offline:offline(),busy:s.busy})}</div></details>`
+        : V.batchTree(target);
       const foot=`<div class="sa-dialog-foot-meta"><small>底层独立存储，任意批次可单独回看与验签</small></div>
         <div class="sa-buttons sa-confirm">${button('close','关闭','','soft-btn')}</div>`;
-      dialog('补测记录与底层批次',V.batchTree(target),'batch-tree',foot);
+      dialog('补测记录与底层批次',bodyHtml,'batch-tree',foot);
       return;
     }
     if(cmd==='read-batch'){
@@ -1321,18 +2010,46 @@
       dialog('补测记录与底层批次',V.batchTree(s.batchReturnDoc),'batch-tree',foot);
       return;
     }
-    if(cmd==='close-compare'){s.comparePair=null;repaint();return;}
+    if(cmd==='close-compare'){s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;repaint();return;}
     if(cmd==='compare-prev'){
       if(!d)return;
-      const refId=d.result.previous?.reference || d.result.baseline?.reference;
-      if(!refId){historyFor(d.result.context);toast('已筛出同渠道历史记录，可勾选两条进行并排对比。');return;}
-      const prevDoc=(await service('report',{id:refId})).report;
-      s.comparePair=[prevDoc,d];
+      let diffData=null;
+      try{
+        const res=await service('diff',{mode:'baseline',reportId:d.evidence.id,compareTo:'auto'});
+        if(res&&res.schema==='bench-diff-view-1')diffData=res;
+      }catch{/* graceful pre-merge fallback */}
+      if(!diffData){
+        const refId=d.result.previous?.reference || d.result.baseline?.reference;
+        const prevDoc=refId?(await service('report',{id:refId})).report:null;
+        diffData=V.buildFallbackDiffView(prevDoc,d,'baseline');
+      }
+      s.comparePair=null;
+      s.diffViewData=diffData;
+      s.diffTargetReport=d;
       repaint();
       return;
     }
-    if(cmd==='restore-report'){if(s.lastReport&&!s.busy){s.report=s.lastReport;s.comparePair=null;guideView();repaint();}return;}
-    if(cmd==='bh-new-session'){if(!s.busy){s.report=null;s.comparePair=null;guideView();repaint();}return;}
+    if(cmd==='diff-retest'){
+      if(s.busy)return;
+      const reportId=el.dataset.reportId||s.diffTargetReport?.evidence?.id||s.report?.evidence?.id||'';
+      if(!reportId)return;
+      // Decision 2A: bound to parentId + recipe, never opens disambig bar.
+      if(s.disambigPending||s.disambig){
+        s.disambigPending=false;s.disambig=null;s.referenceOnlyBanner=false;renderDisambigBar();
+      }
+      const before=s.version;
+      const targetDoc=(s.report?.evidence?.id===reportId?s.report:s.diffTargetReport?.evidence?.id===reportId?s.diffTargetReport:(await service('report',{id:reportId})).report);
+      const original=s.reportConfigs.get(reportId);
+      const loaded=await service('recipe',{id:reportId});
+      const body={...loaded.parameters,parentId:reportId,intent:el.dataset.intent};
+      if(loaded.needsDeployment){
+        body.auditDeployment=original?.auditDeployment||get('auditDeployment').value;
+        if(!body.auditDeployment)throw new Error('原环境备注仅保留摘要，请先在「高级设置」填写原环境备注后再试。');
+      }
+      return planRetest(body,()=>before===s.version,targetDoc);
+    }
+    if(cmd==='restore-report'){if(s.lastReport&&!s.busy){s.report=s.lastReport;s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;guideView();repaint();}return;}
+    if(cmd==='bh-new-session'){if(!s.busy){s.report=null;s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;guideView();repaint();}return;}
     if(cmd==='bh-start-now'){get('config')?.requestSubmit();return;}
     if(cmd==='grid')return download('knowledge-coverage.json',JSON.stringify(await service('coverage'),null,2));
     if(cmd==='next'||cmd==='prev'){
@@ -1347,6 +2064,11 @@
     }
     if(cmd==='retest'){
       if(s.busy||!d)return;
+      // Decision 2A: Report follow-ups (missing/anomalies/version/routing/repeat) are bound via
+      // parentId + recipe and MUST NEVER trigger inline channel disambiguation.
+      if(s.disambigPending||s.disambig){
+        s.disambigPending=false;s.disambig=null;s.referenceOnlyBanner=false;renderDisambigBar();
+      }
       const before=s.version;
       const original=s.reportConfigs.get(d.evidence.id);
       const loaded=await service('recipe',{id:d.evidence.id});
@@ -1380,15 +2102,9 @@
     if(cmd==='verify'){
       const isRaw=s.panel==='read'&&s.batchViewRaw;
       const result=await service('verify',isRaw?{id:d.evidence.id,raw:true}:{id:d.evidence.id});
-      const foot=`<div class="sa-dialog-foot-meta"><small>0 额外请求 · 仅本机复核</small></div>
+      const foot=`<div class="sa-dialog-foot-meta"><small>0 额外请求 · 仅本机复核（无 L4 第三方采集证明）</small></div>
         <div class="sa-buttons sa-confirm">${button('close','关闭','','soft-btn')}</div>`;
-      dialog('本地验签（0 额外请求）',
-        pair('摘要校验 (L1 结构与哈希)',result.L1?'校验一致 ✓':'未通过')+
-        pair('规则重算 (L2 判定与计数)',result.L2?'重算一致 ✓':'未通过')+
-        (result.batchesVerified?pair('分批完整校验',`已逐批校验 ${result.batchesVerified} 个底层批次与合并结论 ✓`):'')+
-        pair('样本重评分 (L3)', '需另行提供完整合法原始样本')+
-        pair('第三方采集证明 (L4)', '本机自测不可用')+
-        message(result.scope),'verify',foot);
+      dialog('本地复核与验签（0 额外请求）',V.verifyDialogContent(result),'verify',foot);
       return;
     }
     if(cmd==='copy-report')return s.api.copyText(d.text,'报告摘要',el);
@@ -1538,16 +2254,16 @@
       return panel('sessions');
     }
     if(cmd==='word-compare'){
-      const res=await service('word-compare',{id:d.evidence.id});
+      const res=await service('local-compare',{id:d.evidence.id,sha256:d.sha256});
       dialog('本机观察短回答对照',
-        message('仅与本机自收录记录做同环境相似性对照，不构成官方身份判定。')+
-        (res.matches?.length?res.matches.map(m=>pair(m.label||m.model,'JSD '+V.number(m.meanJsd))).join(''):message('当前暂无可对照的本机自收录记录。')),'word-compare');
+        message(res.note||'仅与本机自收录记录做同环境相似性对照，不纳入公开盲排或官方背书。')+
+        (res.matches?.length?res.matches.map(m=>pair(m.label||m.model||m.id,'JSD '+V.number(m.meanJsd))).join(''):message('当前暂无可对照的本机自收录记录。')),'word-compare');
       return;
     }
     if(cmd==='word-enroll'){
       const label=window.prompt('为这条本机观察记录命名（仅存本机，不加入官方库）：',d.evidence.plan.model);
       if(!label||!label.trim())return;
-      await service('word-enroll',{id:d.evidence.id,label:label.trim()});
+      await service('enroll',{id:d.evidence.id,sha256:d.sha256,confirm:true,label:label.trim()});
       s.registry=null;toast('已收录至本机观察库。');
       return;
     }
@@ -1606,6 +2322,10 @@
 
     cfg.addEventListener('submit',handle(ev=>{
       ev.preventDefault();hideModels();
+      if(s.disambigPending){
+        showError('请先在上方消歧条显式选定检测渠道，确认后才能开始检测。');
+        return;
+      }
       if(s.guide&&!window.confirm('当前已有未结束的桌面引导，要新开一轮吗？旧作答仍可在「会话与分段」中继续。'))return;
       if(s.ticket&&JSON.stringify(config())===JSON.stringify(s.config))return confirmPlan(s.ticket,s.config);
       changed();showError('配置已变更，请核对更新后的预算后再开始。');
@@ -1614,8 +2334,25 @@
     root.addEventListener('click',handle(async ev=>{
       const b=ev.target.closest('button');
       if(!b||b.disabled)return;
+      if(b.dataset.disambigInstance||b.dataset.disambigMode)return pickDisambigCandidate(b);
+      if(b.dataset.fpConfirmTarget)return confirmTargetFromPassive(b.dataset.fpConfirmTarget,b.dataset.fpChannel||'');
       if(b.dataset.view)return selectView(b.dataset.view);
-      if(b.dataset.mode){if(s.mode!==b.dataset.mode){s.mode=b.dataset.mode;changeSource();}return;}
+      if(b.dataset.mode){
+        if(s.mode!==b.dataset.mode){
+          s.mode=b.dataset.mode;
+          const st=fpState()?.getState?.();
+          if(s.mode==='http'&&live()&&st?.activeEvent&&!st.explicitTarget?.explicitConfirmed){
+            s.disambigPending=true;
+            if(!s.disambig)s.disambig=fpState().requiresChannelDisambiguation(
+              buildResolutionForRow(st.activeEvent.eventRef?.agentKey||'',''),
+              {intent:'new',parentId:'',isLive:live(),providers:s.data?.customProviders?.profiles||[]}
+            );
+            renderDisambigBar();
+          }
+          changeSource();
+        }
+        return;
+      }
       if(b.dataset.track)return setTrack(b.dataset.track);
       if(b.dataset.preset){if(s.preset!==b.dataset.preset||s.track==='d2')applyPreset(b.dataset.preset);return;}
       if(b.dataset.d2)return selectD2Card(b.dataset.d2);
@@ -1639,8 +2376,20 @@
         return;
       }
       if(b.id==='sa-compare-selected'&&s.compareIds.length===2){
-        const [a,bDoc]=await Promise.all(s.compareIds.map(id=>service('report',{id}).then(r=>r.report)));
-        s.comparePair=[a,bDoc];
+        let diffData=null;
+        try{
+          const res=await service('diff',{mode:'pair',leftId:s.compareIds[0],rightId:s.compareIds[1]});
+          if(res&&res.schema==='bench-diff-view-1')diffData=res;
+        }catch{/* graceful pre-merge fallback */}
+        if(!diffData){
+          const [a,bDoc]=await Promise.all(s.compareIds.map(id=>service('report',{id}).then(r=>r.report)));
+          diffData=V.buildFallbackDiffView(a,bDoc,'pair');
+          s.diffTargetReport=bDoc;
+        }else{
+          s.diffTargetReport=null;
+        }
+        s.comparePair=null;
+        s.diffViewData=diffData;
         selectView('detect');
         repaint();
         return;
@@ -1739,7 +2488,13 @@
     mi.addEventListener('click',()=>showModels(false));
     mi.addEventListener('keydown',ev=>{
       if(ev.isComposing)return;
-      if(ev.key==='Escape'||ev.key==='Tab'){hideModels();return;}
+      if(ev.key==='Escape'){
+        if(!$('fp-spec-model-drawer').hidden&&$('fp-spec-model-drawer').dataset.open==='true'){
+          ev.preventDefault();ev.stopPropagation();hideModels();mi.focus({preventScroll:true});
+        }
+        return;
+      }
+      if(ev.key==='Tab'){hideModels();return;}
       if(['ArrowDown','ArrowUp'].includes(ev.key)){
         ev.preventDefault();
         if($('fp-spec-model-drawer').hidden||$('fp-spec-model-drawer').dataset.open!=='true')showModels();
@@ -1750,7 +2505,17 @@
       }
     });
     document.addEventListener('keydown',ev=>{
-      if(ev.key==='Escape'&&s.advOpen){ev.preventDefault();openAdvDrawer(false);}
+      if(ev.key!=='Escape')return;
+      const modelMenu=$('fp-spec-model-drawer');
+      if(modelMenu&&!modelMenu.hidden&&modelMenu.dataset.open==='true'){
+        ev.preventDefault();ev.stopPropagation();hideModels();mi.focus({preventScroll:true});return;
+      }
+      if(s.api?.isProviderDrawerOpen?.()){
+        ev.preventDefault();ev.stopPropagation();s.api.closeProviderDrawer(true);return;
+      }
+      if(s.advOpen){
+        ev.preventDefault();ev.stopPropagation();openAdvDrawer(false);return;
+      }
     });
 
     get('dialog').addEventListener('close',()=>{
@@ -1758,7 +2523,8 @@
       get('dialog').dataset.panel='';
       const foot=get('dialog-foot');
       if(foot){foot.hidden=true;foot.replaceChildren();}
-      s.panel='';s.budgetEdit=null;s.batchViewRaw=false;s.batchReturnDoc=null;if(!s.busy)s.pending=null;
+      s.panel='';s.budgetEdit=null;s.batchViewRaw=false;s.batchReturnDoc=null;s.staleConfirmCtx=null;if(!s.busy)s.pending=null;
+      restoreDialogFocus();
     });
     get('dialog').addEventListener('click',e=>{
       const r=get('dialog').getBoundingClientRect();
@@ -1827,34 +2593,47 @@
       showChannel();changed(true);
     }else if(changedProvider&&s.mode==='http'&&!s.busy)changeSource();
     else if(!s.busy)showChannel();
+    renderEventBanner();
+    renderDisambigBar();
     if(data.progress?.active)progress(data.progress);
   }
 
   function fill(key,which){
-    if(s.busy)return;
-    const row=s.data.rows.find(x=>x.agent===key&&(!which||x.channel===which));
-    if(!row)return;
-    const mode=which==='desktop'?'desktop':'cli';
-    const selector=$(mode==='desktop'?'fp-desk-client':'fp-id-cli-select');
-    if(![...selector.options].some(x=>x.value===key)){toast('该客户端暂不支持独立采样。');return;}
-    s.mode=mode;selector.value=key;refresh(selector);
-    selectView('detect');changeSource();
-    const mName=[row.observedModel,row.declaredModel].find(x=>x&&!['未上报','未配置','—'].includes(x))||'';
-    $('fp-id-model').value=mName;
-    changed();pulseTargetStrip();scrollTop();
-    toast(`已带入 ${row.agent}${mName?' · '+mName:''}，已预览预算，确认后才会发起请求。`);
+    return confirmTargetFromPassive(key,which);
   }
 
-  function focusAgent(){
+  function focusAgent(target){
+    const S=window.BenchFingerprintState;
+    if(S&&target){
+      const cur=S.getState().activeEvent;
+      const incoming=S.normalizeFocusTarget(target);
+      if(incoming&&(!cur||cur.eventRef?.eventId!==incoming.eventRef?.eventId||cur.eventRef?.agentKey!==incoming.eventRef?.agentKey||cur.eventRef?.channelHint!==incoming.eventRef?.channelHint)){
+        S.setEvent(incoming);
+      }
+    }
     selectView('passive');
+    renderEventBanner();
+    resolveActiveEvent();
+  }
+
+  function onReconnect(){
+    resolveActiveEvent();
+    return recoverInflight('ws_reconnect');
   }
 
   function activate(){
-    if(!s.data||s.started)return;
-    s.started=true;
-    getRegistry().catch(()=>{});
-    refreshPendingGuides();
-    if(!s.ticket&&!s.busy)changed(true);
+    if(!s.data)return;
+    renderEventBanner();
+    resolveActiveEvent();
+    if(!s.started){
+      s.started=true;
+      getRegistry().catch(()=>{});
+      refreshPendingGuides();
+      recoverInflight('activate');
+      if(!s.ticket&&!s.busy&&!s.disambigPending)changed(true);
+    }else{
+      recoverInflight('activate_return');
+    }
     syncSegs(true);
   }
 
@@ -1870,5 +2649,5 @@
     else if(target.includes('budget'))openAdvDrawer(true);
   }
 
-  window.BenchService={bind,render,activate,progress,repaint,paintTheme,fill,focusAgent,capture,providerChanged};
+  window.BenchService={bind,render,activate,onReconnect,recoverInflight,progress,repaint,paintTheme,fill,focusAgent,capture,providerChanged};
 })();

@@ -481,6 +481,7 @@
                 <button class="sa-link" type="button" data-panel="sessions"><i data-icon="layers"></i><span>会话与分段</span></button>
               </div>
             </div>
+            <div id="sa-event-banner" class="sa-event-banner" role="status" aria-live="polite" hidden></div>
 
             <!-- VIEW 1: Detect & Report (Conditional Target Strip + Slim Plan Rail + ~72% Wide Canvas) -->
             <div id="sa-detect" class="sa-detect-view" role="tabpanel" aria-labelledby="sa-detect-tab">
@@ -569,6 +570,7 @@
                   </div>
                 </div>
               </section>
+              <div id="sa-disambig-bar" class="sa-disambig-bar" role="region" aria-label="确认检测渠道与实例" hidden></div>
 
               <!-- Split Workspace: Slim Fixed-Height Left Plan Rail + ~72% Wide Analytical Canvas -->
               <div class="sa-detect">
@@ -617,6 +619,7 @@
 
                   <div class="sa-debit">
                     <div id="sa-cost" class="fp-eta-box" role="status" aria-live="polite"></div>
+                    <div id="sa-plan-diff" class="sa-plan-diff" role="status" aria-live="polite" hidden></div>
                     <div id="sa-issue" class="sa-issue" role="alert" hidden></div>
                     <button type="submit" class="soft-btn primary sa-primary" id="sa-start" disabled><i data-icon="scan"></i><span>开始检测</span></button>
                     <button type="button" class="soft-btn sa-cancel" id="sa-cancel" hidden>取消检测</button>
@@ -632,6 +635,8 @@
                         <span id="sa-phase" class="fp-badge" role="status">待检测</span>
                       </div>
                     </div>
+                    <div id="sa-recovery-banner" class="sa-recovery-banner" role="alert" hidden></div>
+                    <div id="sa-receipt-banner" class="sa-receipt-banner" role="status" aria-live="polite" hidden></div>
                     <div id="sa-progress" hidden></div>
                     <div id="sa-guide" hidden></div>
                     <div id="sa-compare" hidden></div>
@@ -679,6 +684,7 @@
                   </label>
                 </div>
               </div>
+              <div id="fp-passive-filter-hint" class="sa-passive-filter-hint" role="status" aria-live="polite" hidden></div>
               <div class="fp-table-wrap fp-matrix-wrap">
                 <div id="fp-matrix-pill" class="fp-matrix-sliding-pill" aria-hidden="true"></div>
                 <table class="fp-table" aria-label="Agent 会话健康与标识">
@@ -763,7 +769,7 @@
 
             <!-- Dialog for Budget Breakdown, Live Confirmation, Local Verify, Groups & Sessions -->
             <dialog id="sa-dialog" aria-labelledby="sa-panel-title">
-              <div class="sa-line sa-dialog-header"><h2 class="sa-heading" id="sa-panel-title"></h2>
+              <div class="sa-line sa-dialog-header"><h2 class="sa-heading" id="sa-panel-title" tabindex="-1"></h2>
                 <button type="button" class="drawer-close-btn" id="sa-close" aria-label="关闭"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></div>
               <div id="sa-dialog-body"></div>
               <div id="sa-dialog-foot" class="sa-dialog-footer" hidden></div>
@@ -1075,6 +1081,7 @@
   <script src="/static/gauges.js"></script>
   <script src="/static/blackhole.js"></script>
   <script src="/static/model-logos.js"></script>
+  <script src="/static/fingerprint-state.js"></script>
   <script src="/static/fingerprint.js"></script>
   <script src="/static/fingerprint-views.js"></script>
   <script src="/static/fingerprint-workbench.js"></script>

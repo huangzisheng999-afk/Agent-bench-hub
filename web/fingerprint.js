@@ -69,6 +69,8 @@
     providerModels: {},
     providerBusy: false,
     providerModalOpen: false,
+    providerModalOrigin: null,
+    providerUnlocked: false,
     editingProviderId: '',
     clearKeyFlag: false,
     activeTab: 'identify', // 'identify' | 'probe' | 'specific'
@@ -127,6 +129,7 @@
     fetchedModels: { identify: [], probe: [], specific: [] },
     fetchingModels: false,
     onToast: () => {},
+    onReturnMonitor: null,
   };
 
   function riskTone(level) {
@@ -553,6 +556,50 @@
     }
   }
 
+  function buildThreeQuestionData(row) {
+    const S = fpState();
+    const ev = S?.getState?.().activeEvent || null;
+    const res = ev?.resolution || null;
+    const rk = rowKey(row);
+    const evMatchesRow = Boolean(
+      ev?.eventRef && (
+        ev.eventRef.agentKey === row.agent
+        && (ev.eventRef.channelHint === 'unknown' || ev.eventRef.channelHint === row.channel)
+      )
+    );
+    const summary = (evMatchesRow && res?.summary) ? res.summary : null;
+    const observed = summary?.observed || (() => {
+      const parts = [];
+      if (row.observedModel && row.observedModel !== '未上报') {
+        if (row.declaredModel && row.declaredModel !== '未配置' && row.declaredModel !== row.observedModel) {
+          parts.push(`声明 ${row.declaredModel}，实际观察到 ${row.observedModel}`);
+        } else {
+          parts.push(`观察到模型 ${row.observedModel}`);
+        }
+      } else {
+        parts.push('当前暂无模型上报记录');
+      }
+      if (row.identityState === 'mismatch') parts.push('标识不一致');
+      if (row.drift?.status === 'drifted') parts.push(`吞吐下降漂移 (PH ${row.drift.stat})`);
+      else if (row.riskLevel === 'degraded' || row.riskLevel === 'watch') parts.push(`${row.riskLabel}（风险 ${row.riskScore}）`);
+      return parts.join(' · ');
+    })();
+    const hasL0Base = row.tpsMedian != null || (row.drift?.samples || 0) > 0;
+    const baselineOrigin = summary?.baselineOrigin || (
+      hasL0Base
+        ? `基于本机 L0 历史观测基线（中位 ${fmtNum(row.tpsMedian, ' tok/s')}）· 尚无同渠道主动评测可信基线`
+        : '暂无本机 L0 基线 · 本次仅作单点观测'
+    );
+    const missingEvidence = Array.isArray(summary?.missingEvidence) && summary.missingEvidence.length
+      ? summary.missingEvidence
+      : [
+          '尚无同条件主动数值与能力证据（被动日志仅提供 L0 观测线索）',
+          '尚未确认与监控会话同一上游渠道',
+        ];
+    const instances = (evMatchesRow && Array.isArray(res?.instances) && res.instances.length > 1) ? res.instances : [];
+    return { observed, baselineOrigin, missingEvidence, instances, activeRowKey: rk, eventStatus: evMatchesRow ? (res?.status || 'active') : null };
+  }
+
   function renderDetail(row) {
     const panel = $('fp-detail-panel');
     if (!panel) return;
@@ -569,7 +616,36 @@
       </div>
     `).join('') || '<p class="muted-label">该 Agent 当前暂无活跃会话日志，仅显示配置摘要。</p>';
 
+    const threeQ = buildThreeQuestionData(row);
+    const instancesHtml = threeQ.instances.length ? `
+      <div class="sa-passive-instances" role="group" aria-label="切换同 Agent 候选实例">
+        <span class="muted-label">检测到多个实例，请确认核查对象：</span>
+        ${threeQ.instances.map((inst) => `
+          <button type="button" class="fp-mini-btn sa-instance-chip" data-fp-pick-instance="${esc(inst.rowKey)}" aria-pressed="${String(inst.rowKey === threeQ.activeRowKey)}">
+            ${esc(inst.channel === 'desktop' ? '桌面端' : 'CLI')}${inst.observedModel ? ' · ' + esc(inst.observedModel) : ''}${inst.runtimeActive ? ' · 运行中' : ''}
+          </button>
+        `).join('')}
+      </div>
+    ` : '';
+    const threeQHtml = `
+      <div class="sa-passive-3q" aria-label="异常三问摘要">
+        <div class="sa-passive-q">
+          <span class="sa-passive-q-label">观察到什么</span>
+          <p>${esc(threeQ.observed)}</p>
+        </div>
+        <div class="sa-passive-q">
+          <span class="sa-passive-q-label">对照来自哪里</span>
+          <p>${esc(threeQ.baselineOrigin)}</p>
+        </div>
+        <div class="sa-passive-q">
+          <span class="sa-passive-q-label">还缺什么</span>
+          <ul>${threeQ.missingEvidence.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
+        </div>
+      </div>
+    `;
+
     const kindTag = row.kind ? ` (${esc(row.kind)})` : '';
+    const offlineDis = isOfflineInstalled() ? ' disabled title="离线安装模式不发起主动采样"' : '';
     panel.innerHTML = `
       <div class="fp-detail-head">
         <div>
@@ -577,35 +653,111 @@
         </div>
         <div class="fp-row-actions">
           <span class="fp-badge" data-tone="${riskTone(row.riskLevel)}">${esc(row.riskLabel)} · 风险 ${row.riskScore}</span>
-          <button type="button" class="fp-mini-btn" data-fp-fill="${esc(row.agent)}" data-fp-channel="${esc(row.channel || '')}">带入模型检测</button>
+          <button type="button" class="soft-btn primary sa-compact-btn" data-fp-confirm-target="${esc(row.agent)}" data-fp-channel="${esc(row.channel || '')}"${offlineDis}>确认检测对象 →</button>
         </div>
       </div>
+      ${instancesHtml}
+      ${threeQHtml}
       <div class="fp-signal-grid">${signalsHtml}</div>
     `;
+    panel.querySelectorAll('[data-fp-pick-instance]').forEach((btn) => {
+      btn.addEventListener('click', () => selectMatrixRow(btn.dataset.fpPickInstance));
+    });
+  }
+
+  function fpState() {
+    return window.BenchFingerprintState || null;
+  }
+
+  function clearPassiveFilter() {
+    local.filter = 'all';
+    local.search = '';
+    document.querySelectorAll('#fp-filter-bar [data-fp-filter]').forEach((b) => {
+      b.setAttribute('aria-selected', String(b.dataset.fpFilter === 'all'));
+    });
+    const searchEl = $('fp-search-input');
+    if (searchEl) searchEl.value = '';
+    updateSegPill($('fp-filter-bar'), false);
+    if (local.data) renderMatrix(local.data.rows);
+  }
+
+  function renderPassiveFilterHint(sel) {
+    let box = $('fp-passive-filter-hint');
+    if (!box) {
+      const wrap = $('fp-matrix-pill')?.parentElement;
+      if (wrap?.parentElement) {
+        box = document.createElement('div');
+        box.id = 'fp-passive-filter-hint';
+        box.className = 'sa-passive-filter-hint';
+        box.setAttribute('role', 'status');
+        box.setAttribute('aria-live', 'polite');
+        wrap.parentElement.insertBefore(box, wrap);
+      }
+    }
+    if (!box) return;
+    if (!sel?.hiddenByFilter) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    const label = sel.hiddenRow?.name
+      ? `${sel.hiddenRow.name}${sel.hiddenRow.kind ? ' (' + sel.hiddenRow.kind + ')' : ''}`
+      : (sel.targetKey || '目标对象');
+    box.hidden = false;
+    box.innerHTML = `
+      <span>目标对象 <strong>${esc(label)}</strong> 已被当前筛选条件隐藏，未自动切换至其他行。</span>
+      <button type="button" id="fp-clear-passive-filter" class="fp-mini-btn">一键清除筛选定位</button>
+    `;
+    const btn = $('fp-clear-passive-filter');
+    if (btn) btn.onclick = () => clearPassiveFilter();
   }
 
   function renderMatrix(rows) {
     const tbody = $('fp-l0-tbody');
     if (!tbody) return;
-    const installedRows = installedL0Rows(rows);
-    const list = filteredRows(rows);
-    $('fp-l0-count').textContent = `${list.length} / ${installedRows.length} 个已安装`;
+    const S = fpState();
+    const installedRows = S ? S.installedL0Rows(rows) : installedL0Rows(rows);
+    const list = S ? S.filterPassiveRows(rows, local.filter, local.search) : filteredRows(rows);
+    const countEl = $('fp-l0-count');
+    if (countEl) countEl.textContent = `${list.length} / ${installedRows.length} 个已安装`;
 
-    const matchesSelected = (r) => rowKey(r) === local.selectedAgent || r.agent === local.selectedAgent;
-    if (!local.selectedAgent || !list.some(matchesSelected)) {
-      local.selectedAgent = (list[0] && rowKey(list[0])) || null;
-    } else if (!list.some((r) => rowKey(r) === local.selectedAgent)) {
-      const matched = list.find(matchesSelected);
-      if (matched) local.selectedAgent = rowKey(matched);
+    const st = S ? S.getState() : null;
+    const target = st?.selectedPassiveRowKey || st?.activeEvent || local.selectedAgent || null;
+    let sel;
+    if (S) {
+      sel = S.resolvePassiveRowSelection(rows, local.filter, local.search, target);
+      if (sel.found) {
+        local.selectedAgent = sel.rowKey;
+        if (st?.selectedPassiveRowKey !== sel.rowKey) S.setSelectedPassiveRowKey(sel.rowKey);
+      }
+      renderPassiveFilterHint(sel);
+    } else {
+      const matchesSelected = (r) => rowKey(r) === local.selectedAgent || r.agent === local.selectedAgent;
+      if (!local.selectedAgent) {
+        local.selectedAgent = (list[0] && rowKey(list[0])) || null;
+      } else if (list.some(matchesSelected) && !list.some((r) => rowKey(r) === local.selectedAgent)) {
+        const matched = list.find(matchesSelected);
+        if (matched) local.selectedAgent = rowKey(matched);
+      }
+      const hidden = Boolean(local.selectedAgent && !list.some(matchesSelected) && installedRows.some(matchesSelected));
+      sel = {
+        found: Boolean(local.selectedAgent && list.some((r) => rowKey(r) === local.selectedAgent)),
+        rowKey: local.selectedAgent,
+        row: list.find((r) => rowKey(r) === local.selectedAgent) || null,
+        hiddenByFilter: hidden,
+        targetKey: local.selectedAgent,
+      };
+      renderPassiveFilterHint(sel);
     }
 
+    const activeRowKey = sel.found ? sel.rowKey : null;
     const emptyMsg = installedRows.length === 0
       ? '本机暂未检测到已安装的桌面端 Agent 或 CLI'
       : '当前筛选范围内暂无匹配项';
 
     tbody.innerHTML = list.map((r) => {
       const rk = rowKey(r);
-      const sel = rk === local.selectedAgent;
+      const isSelected = Boolean(activeRowKey && rk === activeRowKey);
       const phTxt = r.drift && r.drift.status === 'drifted'
         ? `下降漂移 (PH ${r.drift.stat})`
         : (r.tps != null ? `${Number(r.tps).toFixed(1)} tok/s` : '—');
@@ -618,7 +770,7 @@
       const brandHtml = window.BenchIcons?.html(r.agent, r.channel || 'auto') || '';
       const kindLabel = r.channel === 'desktop' ? '桌面端' : (r.channel === 'cli' ? 'CLI' : (r.kind || 'CLI'));
       return `
-        <tr data-fp-agent="${esc(r.agent)}" data-fp-row="${esc(rk)}" data-fp-channel="${esc(r.channel || '')}" data-selected="${String(sel)}" tabindex="0">
+        <tr data-fp-agent="${esc(r.agent)}" data-fp-row="${esc(rk)}" data-fp-channel="${esc(r.channel || '')}" data-selected="${String(isSelected)}" tabindex="0">
           <td>
             <div class="fp-model-main"><span class="brand-name">${brandHtml}${esc(r.name)}</span></div>
             <div class="fp-model-sub">${esc(kindLabel)} · ${r.sessionCount} 会话</div>
@@ -648,7 +800,7 @@
       `;
     }).join('') || `<tr><td colspan="7" class="muted-label" style="text-align:center;padding:18px">${emptyMsg}</td></tr>`;
 
-    const selectedRow = list.find((r) => rowKey(r) === local.selectedAgent) || null;
+    const selectedRow = sel.found ? (sel.row || list.find((r) => rowKey(r) === activeRowKey) || null) : null;
     renderDetail(selectedRow);
     updateMatrixPill(true);
     requestAnimationFrame(() => updateMatrixPill(true));
@@ -694,6 +846,8 @@
     if (!rk) return;
     const changed = local.selectedAgent !== rk;
     local.selectedAgent = rk;
+    fpState()?.setSelectedPassiveRowKey(rk);
+    renderPassiveFilterHint(null);
     const tbody = $('fp-l0-tbody');
     if (tbody) {
       let targetRow = null;
@@ -797,25 +951,39 @@
     if ($('fp-set-delete')) $('fp-set-delete').disabled = !!local.providerBusy;
   }
 
+  function setProviderUnlockedVisual(unlocked) {
+    local.providerUnlocked = Boolean(unlocked);
+    renderProviderUI();
+  }
+
   function renderProviderUI() {
-    const cur = activeProvider();
+    const cur = local.providerUnlocked ? null : activeProvider();
     const nameEl = $('fp-provider-name');
     const subEl = $('fp-provider-sub');
     const toggle = $('fp-provider-toggle');
     const drawer = $('fp-provider-drawer');
-    if (nameEl) nameEl.textContent = cur ? cur.name : '未配置接口';
-    if (subEl) {
-      const subText = cur ? `${cur.endpoint}${cur.hasKey ? ' · 已配 Key' : ''}` : '点击右侧设置添加';
-      subEl.textContent = subText;
-      subEl.title = cur ? cur.endpoint : '';
-    }
-    if (toggle) {
-      toggle.setAttribute('aria-label', cur ? `切换自定义 API 配置，当前 ${cur.name}` : '未配置自定义 API，点击设置添加');
+    if (local.providerUnlocked) {
+      if (nameEl) nameEl.textContent = '请选择本次检测渠道（未锁定）';
+      if (subEl) {
+        subEl.textContent = '请先显式选定渠道，不自动沿用上次账号';
+        subEl.title = '';
+      }
+      if (toggle) toggle.setAttribute('aria-label', '请选择本次检测渠道（当前未锁定）');
+    } else {
+      if (nameEl) nameEl.textContent = cur ? cur.name : '未配置接口';
+      if (subEl) {
+        const subText = cur ? `${cur.endpoint}${cur.hasKey ? ' · 已配 Key' : ''}` : '点击右侧设置添加';
+        subEl.textContent = subText;
+        subEl.title = cur ? cur.endpoint : '';
+      }
+      if (toggle) {
+        toggle.setAttribute('aria-label', cur ? `切换自定义 API 配置，当前 ${cur.name}` : '未配置自定义 API，点击设置添加');
+      }
     }
     if (drawer) {
       const checkSvg = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 8 3.5 3.5 6.5-7"/></svg>';
       const rows = local.providers.map((p) => (
-        `<button type="button" data-provider-id="${esc(p.id)}" aria-pressed="${String(p.id === local.activeProviderId)}" title="${esc(p.endpoint)}">${esc(p.name)}${checkSvg}</button>`
+        `<button type="button" data-provider-id="${esc(p.id)}" aria-pressed="${String(!local.providerUnlocked && p.id === local.activeProviderId)}" title="${esc(p.endpoint)}">${esc(p.name)}${checkSvg}</button>`
       )).join('');
       drawer.innerHTML = `${rows}<button type="button" class="fp-provider-add-row" data-provider-action="new">+ 新增 / 管理接口</button>`;
     }
@@ -883,6 +1051,7 @@
 
   function openProviderModal(editId) {
     if ($('fp-provider-drawer') && !$('fp-provider-drawer').hidden) setProviderOpen(false);
+    local.providerModalOrigin = document.activeElement;
     local.providerModalOpen = true;
     local.clearKeyFlag = false;
     local.editingProviderId = editId !== undefined ? editId : (local.activeProviderId || '');
@@ -898,7 +1067,10 @@
     const modal = $('fp-provider-modal');
     if (modal) modal.hidden = true;
     if ($('fp-set-key')) $('fp-set-key').value = '';
-    $('fp-provider-settings-btn')?.focus({ preventScroll: true });
+    const origin = local.providerModalOrigin;
+    local.providerModalOrigin = null;
+    if (origin && origin.isConnected && typeof origin.focus === 'function') origin.focus({ preventScroll: true });
+    else $('fp-provider-settings-btn')?.focus({ preventScroll: true });
   }
 
   function resetFetchedModelPickers() {
@@ -931,6 +1103,7 @@
         apiKey,
         clearKey: local.clearKeyFlag,
       });
+      local.providerUnlocked = false;
       applyCustomProvidersPayload(body);
       resetFetchedModelPickers();
       closeProviderModal();
@@ -976,6 +1149,7 @@
 
   async function selectProviderById(nextId) {
     if ($('fp-provider-toggle')?.disabled || local.providerBusy) return;
+    local.providerUnlocked = false;
     const prevId = local.activeProviderId;
     if (prevId !== nextId) {
       for (const [scope, field, mode] of [
@@ -3038,7 +3212,17 @@
       body: JSON.stringify(bodyObj || {}),
     });
     const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(body.detail || `HTTP ${res.status}`);
+      err.status = res.status;
+      err.body = body;
+      if (body.code !== undefined) err.code = body.code;
+      if (body.reasonCodes !== undefined) err.reasonCodes = body.reasonCodes;
+      if (body.planDiff !== undefined) err.planDiff = body.planDiff;
+      if (body.progress !== undefined) err.progress = body.progress;
+      if (body.reportId !== undefined) err.reportId = body.reportId;
+      throw err;
+    }
     return body;
   }
 
@@ -3637,9 +3821,10 @@
     }
   }
 
-  function bind({ onToast } = {}) {
+  function bind({ onToast, onReturnMonitor } = {}) {
     bindProvider();
     if (typeof onToast === 'function') local.onToast = onToast;
+    if (typeof onReturnMonitor === 'function') local.onReturnMonitor = onReturnMonitor;
     window.addEventListener('ab:fp-viz-mode', () => {
       if (window.BenchService) return window.BenchService.repaint();
       if (local.data?.identification) renderIdentResult(local.data.identification);
@@ -3680,10 +3865,12 @@
         $('page-fingerprint')?.querySelectorAll('.fp-seg-bar').forEach((bar) => segRo.observe(bar));
       }
       requestAnimationFrame(() => syncAllSegPills(true));
-      window.BenchService.bind({ onToast: local.onToast, apiPost, copyText, activeProvider, selectMatrixRow,
-        panel: openProviderModal, selectProviderById, renderProviderUI, mode: _getFpVizMode,
+      window.BenchService.bind({ onToast: local.onToast, onReturnMonitor: local.onReturnMonitor, apiPost, copyText, activeProvider, selectMatrixRow,
+        panel: openProviderModal, selectProviderById, renderProviderUI, setProviderUnlockedVisual, mode: _getFpVizMode,
         syncSegPills: syncAllSegPills,
-        closeProviderDrawer: () => setProviderOpen(false) });
+        clearPassiveFilter,
+        isProviderDrawerOpen: () => Boolean($('fp-provider-drawer') && !$('fp-provider-drawer').hidden),
+        closeProviderDrawer: (restore = false) => setProviderOpen(false, restore) });
       return;
     }
 
@@ -4239,9 +4426,28 @@
       if (window.BenchService) return window.BenchService.progress(local.progress);
       renderProgressBox();
     },
-    focusAgent(agentKey) {
-      if (window.BenchService) window.BenchService.focusAgent(agentKey);
-      if (agentKey) local.selectedAgent = agentKey;
+    onReconnect() {
+      window.BenchService?.onReconnect?.();
+    },
+    clearPassiveFilter,
+    focusAgent(target) {
+      const S = fpState();
+      const normalized = S ? S.normalizeFocusTarget(target) : null;
+      if (S && normalized) {
+        S.setEvent(normalized);
+        const st = S.getState();
+        if (st.selectedPassiveRowKey) local.selectedAgent = st.selectedPassiveRowKey;
+      } else if (typeof target === 'string' && target) {
+        local.selectedAgent = target;
+      } else if (target && typeof target === 'object') {
+        const ref = target.eventRef || target;
+        if (ref.agentKey) {
+          local.selectedAgent = (ref.channelHint === 'desktop' || ref.channelHint === 'cli')
+            ? `${ref.agentKey}:${ref.channelHint}`
+            : ref.agentKey;
+        }
+      }
+      if (window.BenchService) window.BenchService.focusAgent(normalized || target);
       if (local.data) renderMatrix(local.data.rows);
     },
     async capture(target) {
