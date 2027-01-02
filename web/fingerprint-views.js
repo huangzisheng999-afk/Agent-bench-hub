@@ -1785,55 +1785,399 @@
       </div>`;
   }
 
-  /* Two-Report Cross-Channel Side-by-Side Comparison View */
-  function compareDocs(docA, docB) {
-    const aE=docA.evidence, aR=docA.result, bE=docB.evidence, bR=docB.result;
-    const sameChannel=aR.context.channelId===bR.context.channelId;
-    const sameObj=aR.context.objectId===bR.context.objectId;
-    const sameRef=aR.context.reference===bR.context.reference;
-    const note=sameObj&&sameRef
-      ? '两份报告处于同一渠道、同一环境与同一参考库版本，具备直接纵向可比性。'
-      : `可比性提醒：两份报告${!sameChannel?'渠道不同':''}${!sameObj?' · 运行环境不同':''}${!sameRef?' · 参考库版本不同':''}，仅供跨渠道横向对照，不合并多轮累计统计。`;
+  /* B05 Read-Only Diff Explanation View (bench-diff-view-1) + Client Fallback */
+  const DIFF_DIM_LABELS = {
+    identity: '与声明一致',
+    version: '具体版本',
+    routing: '混用与替代',
+    ability: '能力表现',
+    environment: '环境干扰',
+    tokenizer: '词表特征',
+    distribution: '短回答分布',
+    latency_cost: '延迟与成本',
+  };
 
-    const rows=[
-      ['目标模型', aE.plan.model, bE.plan.model],
-      ['渠道 / 载体', aR.context.provider||aR.context.client||aE.plan.binding.channel, bR.context.provider||bR.context.client||bE.plan.binding.channel],
-      ['最近候选', aR.identity.nearest||'未确认', bR.identity.nearest||'未确认'],
-      ['与声明一致', aR.identity.compatible===true?'相容':aR.identity.compatible===false?'不符':'待核', bR.identity.compatible===true?'相容':bR.identity.compatible===false?'不符':'待核'],
-      ['混用与替代', aR.routing.label, bR.routing.label],
-      ['能力表现', tally(aR.ability), tally(bR.ability)],
-      ['词表特征', aR.tokenizer.enabled?(aR.tokenizer.nearest||t(aR.tokenizer.claim)):'未测', bR.tokenizer.enabled?(bR.tokenizer.nearest||t(bR.tokenizer.claim)):'未测'],
-      ['独立数值位置', `${aR.independent} 条`, `${bR.independent} 条`],
-      ['请求 / 耗时',
-        `${aE.plan.source==='simulation'?`${docA.supplements?.totalSimulated??aE.ledger.simulated} 步`:`${docA.supplements?.totalRequests??aE.ledger.attempts} 次`} · ${Math.round((docA.supplements?.totalElapsedMs??aE.elapsedMs)/100)/10}s${docA.supplements?.count?`（共 ${docA.supplements.batches.length} 批）`:''}`,
-        `${bE.plan.source==='simulation'?`${docB.supplements?.totalSimulated??bE.ledger.simulated} 步`:`${docB.supplements?.totalRequests??bE.ledger.attempts} 次`} · ${Math.round((docB.supplements?.totalElapsedMs??bE.elapsedMs)/100)/10}s${docB.supplements?.count?`（共 ${docB.supplements.batches.length} 批）`:''}`],
-    ];
+  function buildFallbackDiffView(docA, docB, mode = 'pair') {
+    const summarizeSide = (doc) => {
+      if (!doc?.evidence || !doc?.result) return null;
+      const e = doc.evidence, r = doc.result, ctx = r.context || {};
+      return {
+        id: e.id,
+        at: e.at,
+        model: e.plan?.model || ctx.claimedModel || '',
+        channel: ctx.provider || ctx.client || e.plan?.binding?.channel || '',
+        source: e.plan?.source || ctx.source || '',
+        batchCount: doc.supplements?.batches?.length || 1,
+        tiers: [r.snapshotTier || 'record'],
+      };
+    };
 
-    return `<div class="sa-line">
-        <div class="sa-heading-wrap"><strong>双报告对比</strong>${tag(sameChannel?'同渠道对比':'跨渠道对比','accent')}</div>
-        ${button('close-compare','← 返回当前报告')}
+    const mismatchReasons = [];
+    const insufficiencyReasons = [];
+    const rightDoc = docB || null;
+    const leftDoc = docA || null;
+
+    if (!leftDoc || !rightDoc) {
+      insufficiencyReasons.push('无历史基线或对比对象（首次观测或缺少可对照报告）');
+    } else {
+      const aE = leftDoc.evidence, aR = leftDoc.result, aP = aE.plan, aC = aR.context || {};
+      const bE = rightDoc.evidence, bR = rightDoc.result, bP = bE.plan, bC = bR.context || {};
+      if (aP.source === 'simulation' || bP.source === 'simulation') {
+        insufficiencyReasons.push('包含离线演示样本，不构成正式可比结论');
+      }
+      if (aE.environment?.changed || bE.environment?.changed) {
+        insufficiencyReasons.push('存在运行环境变化，样本稳定性不足');
+      }
+      if (aE.environment?.responseConflict || bE.environment?.responseConflict) {
+        insufficiencyReasons.push('存在响应型号冲突，样本稳定性不足');
+      }
+      if (aR.referenceChanged || bR.referenceChanged) {
+        insufficiencyReasons.push('运行期间参考库或配置发生变更');
+      }
+      const hasOverlap = (aR.numericPlanned > 0 && aR.valid > 0 && bR.numericPlanned > 0 && bR.valid > 0)
+        || (aR.ability?.tested > 0 && bR.ability?.tested > 0)
+        || (aR.environment?.tested > 0 && bR.environment?.tested > 0)
+        || (aR.tokenizer?.enabled && bR.tokenizer?.enabled)
+        || (aR.distribution?.valid > 0 && bR.distribution?.valid > 0);
+      if (!hasOverlap) {
+        insufficiencyReasons.push('两侧共同可判分维度交集为 0');
+      }
+
+      if ((aC.claimedModel || aP.model) !== (bC.claimedModel || bP.model)) {
+        mismatchReasons.push({ dimension: 'model', code: 'model_changed', label: '声明模型或目标版本名不同', left: aC.claimedModel || aP.model, right: bC.claimedModel || bP.model });
+      }
+      if (aC.channelId !== bC.channelId || aC.mode !== bC.mode || aC.source !== bC.source) {
+        mismatchReasons.push({ dimension: 'channel', code: 'channel_changed', label: '渠道、账号、接入方式或来源类别不同', left: aC.provider || aC.client || aP.binding?.channel, right: bC.provider || bC.client || bP.binding?.channel });
+      }
+      if (aC.protocol !== bC.protocol || (aE.environment?.wireTag || '') !== (bE.environment?.wireTag || '')) {
+        mismatchReasons.push({ dimension: 'protocol', code: 'protocol_changed', label: '接口协议或响应传输形态不同', left: aC.protocol || aP.protocol, right: bC.protocol || bP.protocol });
+      }
+      if ((aC.deploymentId || '') !== (bC.deploymentId || '') || (aE.environment?.deploymentTag || '') !== (bE.environment?.deploymentTag || '') || (aE.environment?.modelTag || '') !== (bE.environment?.modelTag || '')) {
+        mismatchReasons.push({ dimension: 'deployment', code: 'deployment_changed', label: '环境备注、服务端部署指纹或返回型号标识不同', left: aE.environment?.deploymentTag || aC.deploymentId || '默认', right: bE.environment?.deploymentTag || bC.deploymentId || '默认' });
+      }
+      if (aC.reference !== bC.reference || aP.design?.profile !== bP.design?.profile || aP.knowledgeDigest !== bP.knowledgeDigest || aP.design?.tokenizerDigest !== bP.design?.tokenizerDigest) {
+        mismatchReasons.push({ dimension: 'reference', code: 'reference_changed', label: '参考库、能力画像、知识库或词表版本不同', left: aC.reference || '—', right: bC.reference || '—' });
+      }
+      if (aC.scorer !== bC.scorer) {
+        mismatchReasons.push({ dimension: 'scorer', code: 'scorer_changed', label: '评分器版本不同（旧报告保留只读，不强制重算）', left: aC.scorer || '—', right: bC.scorer || '—' });
+      }
+      if (aP.engine !== bP.engine || aP.reasoningMode !== bP.reasoningMode || aP.design?.depth !== bP.design?.depth || aP.design?.rounds !== bP.design?.rounds) {
+        mismatchReasons.push({ dimension: 'sampling', code: 'sampling_changed', label: '检测引擎、推理档位、长上下文深度或采样条件不同', left: `${aP.engine}/${aP.reasoningMode || 'default'}`, right: `${bP.engine}/${bP.reasoningMode || 'default'}` });
+      }
+    }
+
+    const level = insufficiencyReasons.length
+      ? 'insufficient_evidence'
+      : mismatchReasons.length
+      ? 'reference_only'
+      : 'comparable';
+    const labelMap = {
+      comparable: '可比',
+      reference_only: '仅对照（不生成增减结论）',
+      insufficient_evidence: '证据不足',
+    };
+
+    const dimDisp = (doc, fn) => (doc ? fn(doc.evidence, doc.result) : '—');
+    const idDisp = (_e, r) => (r.identity?.compatible === true ? '相容' : r.identity?.compatible === false ? '与声明不符（建议核查）' : r.identity?.nearest || '证据不足');
+    const verDisp = (_e, r) => (r.identity?.versionSupported ? `获得支持 (${r.identity.primary || r.identity.nearest || ''})` : `未确认（独立数值 ${r.independent}/${r.numericPlanned}）`);
+    const rtDisp = (_e, r) => (r.routing?.label || '—');
+    const abDisp = (_e, r) => tally(r.ability || { planned: 0 });
+    const envDisp = (e, r) => (e.environment?.changed ? '环境发生变化' : !r.environment?.planned ? '未检测' : r.environment.failed ? `异常 ${r.environment.failed} 项` : `通过 ${r.environment.passed}/${r.environment.tested}`);
+    const tokDisp = (_e, r) => (r.tokenizer?.enabled ? (r.tokenizer.nearest || t(r.tokenizer.claim)) : '未测');
+
+    const rawDims = [
+      ['identity', '与声明一致', idDisp],
+      ['version', '具体版本', verDisp],
+      ['routing', '混用与替代', rtDisp],
+      ['ability', '能力表现', abDisp],
+      ['environment', '环境干扰', envDisp],
+      ['tokenizer', '词表特征', tokDisp],
+    ].map(([key, label, fn]) => {
+      const lv = dimDisp(leftDoc, fn);
+      const rv = dimDisp(rightDoc, fn);
+      const gaps = [];
+      if (key === 'version' && rightDoc && (rightDoc.result.independent || 0) < 6) {
+        gaps.push(`右侧有效独立数值仅 ${rightDoc.result.independent || 0}/6 条`);
+      }
+      const subLevel = level !== 'comparable' ? level : (gaps.length ? 'insufficient_evidence' : 'comparable');
+      return {
+        key,
+        label,
+        subLevel,
+        leftDisplay: lv,
+        rightDisplay: rv,
+        changed: lv !== rv,
+        deltaText: (subLevel === 'comparable' && lv !== rv) ? `${lv} → ${rv}` : null,
+        evidenceGaps: gaps,
+      };
+    });
+
+    const anchorDoc = rightDoc || leftDoc;
+    const sup = anchorDoc?.supplements;
+    const batchLineage = anchorDoc ? {
+      rootId: anchorDoc.evidence.id,
+      isRepeatRoot: Boolean(anchorDoc.evidence.plan?.intent === 'repeat' || anchorDoc.evidence.plan?.parentId),
+      parentId: anchorDoc.evidence.plan?.parentId || '',
+      mergedBatchCount: sup ? (sup.batches || []).filter((b) => b.role === 'merged').length : 0,
+      contrastBatchCount: sup?.contrastCount || 0,
+      historicalAnomalyCount: sup?.historicalAnomalies?.length || 0,
+      batches: sup?.batches?.length
+        ? sup.batches.map((b) => ({
+            id: b.id,
+            intent: b.intent,
+            role: b.role,
+            at: b.at,
+            isolationReasons: b.isolationReasons || [],
+          }))
+        : [{ id: anchorDoc.evidence.id, intent: anchorDoc.evidence.plan?.intent || 'new', role: 'initial', at: anchorDoc.evidence.at, isolationReasons: [] }],
+    } : null;
+
+    const recommendedActions = [];
+    if (anchorDoc && anchorDoc.evidence.plan?.mode !== 'desktop') {
+      const r = anchorDoc.result;
+      if (r.missing?.length) {
+        recommendedActions.push({
+          intent: 'missing', label: '补采缺测项', treeBehavior: 'attach_to_root',
+          treeBehaviorNote: '挂入原批次树原地合并（失败不覆盖有效项）',
+          enabled: true, reason: `当前有 ${r.missing.length} 项缺测`,
+        });
+      }
+      if (r.anomalies?.length) {
+        recommendedActions.push({
+          intent: 'anomalies', label: '重测异常项', treeBehavior: 'attach_to_root',
+          treeBehaviorNote: '挂入原批次树更新现状，历史异常永久保留',
+          enabled: true, reason: `当前有 ${r.anomalies.length} 项待核异常`,
+        });
+      }
+      if (anchorDoc.evidence.plan?.mode === 'http' && r.numericPlanned && (r.independent || 0) < 6) {
+        recommendedActions.push({
+          intent: 'version', label: '追加版本采样', treeBehavior: 'attach_to_root',
+          treeBehaviorNote: '挂入原批次树去重累计独立数值样本',
+          enabled: true, reason: `当前独立数值 ${r.independent || 0} 条，尚不足 6 条`,
+        });
+      }
+      recommendedActions.push({
+        intent: 'repeat', label: '整轮重测', treeBehavior: 'new_root',
+        treeBehaviorNote: '另起新根生成独立报告并与原报告并排对比',
+        enabled: true, reason: '以相同条件另起一轮完整采样进行纵向对照',
+      });
+    }
+
+    return {
+      schema: 'bench-diff-view-1',
+      mode,
+      comparability: {
+        level,
+        label: labelMap[level],
+        allowDeltaClaims: level === 'comparable',
+        allowAccumulate: level === 'comparable',
+        mismatchReasons,
+        insufficiencyReasons,
+      },
+      left: summarizeSide(leftDoc),
+      right: summarizeSide(rightDoc),
+      dimensions: rawDims,
+      batchLineage,
+      recommendedActions,
+      limits: [
+        '不可比不算退化，缺测不算失败。',
+        '行为相似性不等于服务商真实身份证明，不构成官方背书。',
+      ],
+    };
+  }
+
+  function diffView(diffData, opts = {}) {
+    if (!diffData || typeof diffData !== 'object') return message('暂无可展示的差异解释数据。');
+    const comp = diffData.comparability || {
+      level: 'insufficient_evidence',
+      label: '证据不足',
+      allowDeltaClaims: false,
+      allowAccumulate: false,
+      mismatchReasons: [],
+      insufficiencyReasons: [],
+    };
+    const level = ['comparable', 'reference_only', 'insufficient_evidence'].includes(comp.level)
+      ? comp.level
+      : 'insufficient_evidence';
+    const allowDelta = Boolean(comp.allowDeltaClaims && level === 'comparable');
+    const badgeTone = level === 'comparable' ? 'ok' : (level === 'reference_only' ? 'warn' : 'muted');
+    const modeTitle = diffData.mode === 'baseline'
+      ? '基线差异解释'
+      : diffData.mode === 'batch_tree'
+      ? '批次演进差异解释'
+      : '双报告差异解释';
+
+    const mismatchItems = Array.isArray(comp.mismatchReasons) ? comp.mismatchReasons : [];
+    const insuffItems = Array.isArray(comp.insufficiencyReasons) ? comp.insufficiencyReasons : [];
+
+    const reasonsHtml = (mismatchItems.length || insuffItems.length) ? `<div class="sa-diff-reasons" data-level="${esc(level)}">
+      ${mismatchItems.length ? `<div class="sa-diff-reason-block">
+        <strong>不可比原因（仅作并排参考，不生成增减结论）</strong>
+        <ul>${mismatchItems.map((m) => `<li data-mismatch-dim="${esc(m.dimension || '')}"><span>${esc(m.label || m.code || '条件不同')}</span>${(m.left != null || m.right != null) ? `<code class="ab-mono">${esc(String(m.left ?? '—'))} vs ${esc(String(m.right ?? '—'))}</code>` : ''}</li>`).join('')}</ul>
+      </div>` : ''}
+      ${insuffItems.length ? `<div class="sa-diff-reason-block">
+        <strong>证据不足原因（缺测不算失败、不可比不算退化）</strong>
+        <ul>${insuffItems.map((reason) => `<li data-insuff-reason="true">${esc(typeof reason === 'string' ? reason : (reason.label || reason.message || String(reason)))}</li>`).join('')}</ul>
+      </div>` : ''}
+    </div>` : '';
+
+    const sideCard = (side, sideLabel) => {
+      if (!side) {
+        return `<div class="fp-viz-hero sa-diff-side" data-tone="muted">
+          <div class="sa-line">${tag(sideLabel, 'muted')}</div>
+          <strong>无历史基线可对比（首次观测）</strong>
+          <small>不伪造 0% 变化或退化结论</small>
+        </div>`;
+      }
+      const tiers = Array.isArray(side.tiers) ? side.tiers : [];
+      return `<div class="fp-viz-hero sa-diff-side" data-tone="accent">
+        <div class="sa-line">
+          <div class="sa-badges">${tag(sideLabel, 'accent')}${tiers.map((tr) => tag(t(tr), tr === 'trusted' ? 'ok' : 'muted')).join('')}${side.batchCount > 1 ? tag(`共 ${side.batchCount} 批`, 'muted') : ''}</div>
+          <small>${esc(time(side.at))}</small>
+        </div>
+        <strong class="ab-mono">${esc(side.model || '—')}</strong>
+        <small>${esc([side.channel, side.source ? t(side.source) : ''].filter(Boolean).join(' · '))}</small>
+      </div>`;
+    };
+
+    const dims = Array.isArray(diffData.dimensions) ? diffData.dimensions : [];
+    const tableHead = allowDelta
+      ? '<tr><th>对比维度</th><th>左侧 / 基线</th><th>右侧 / 当前</th><th>变化说明</th></tr>'
+      : '<tr><th>对比维度</th><th>左侧 / 基线读数</th><th>右侧 / 当前读数</th></tr>';
+
+    const tableRows = dims.map((dim) => {
+      const dimLabel = dim.label || DIFF_DIM_LABELS[dim.key] || dim.key || '维度';
+      const gaps = Array.isArray(dim.evidenceGaps) ? dim.evidenceGaps : [];
+      const gapHtml = gaps.length ? `<div class="sa-diff-gaps">${gaps.map((g) => `<small>${esc(g)}</small>`).join('')}</div>` : '';
+      const subOk = allowDelta && dim.subLevel === 'comparable';
+      if (!allowDelta) {
+        // STRICT RED LINE: allowDeltaClaims === false -> ZERO delta arrows, ZERO deltaText, ZERO degradation % claims!
+        return `<tr data-dim="${esc(dim.key || '')}" data-sub-level="${esc(dim.subLevel || level)}">
+          <td><strong>${esc(dimLabel)}</strong>${gapHtml}</td>
+          <td>${esc(dim.leftDisplay ?? '—')}</td>
+          <td>${esc(dim.rightDisplay ?? '—')}</td>
+        </tr>`;
+      }
+      const deltaCell = subOk
+        ? (dim.deltaText ? `<span class="sa-diff-delta">${esc(dim.deltaText)}</span>` : '<span class="sa-mild">无显著变化</span>')
+        : `${tag(dim.subLevel === 'insufficient_evidence' ? '子维度证据不足' : '仅对照', 'muted')}`;
+      return `<tr data-dim="${esc(dim.key || '')}" data-diff="${String(Boolean(dim.changed && subOk))}" data-sub-level="${esc(dim.subLevel || level)}">
+        <td><strong>${esc(dimLabel)}</strong>${gapHtml}</td>
+        <td>${esc(dim.leftDisplay ?? '—')}</td>
+        <td>${esc(dim.rightDisplay ?? '—')}</td>
+        <td>${deltaCell}</td>
+      </tr>`;
+    }).join('');
+
+    const lineage = diffData.batchLineage;
+    const lineageHtml = lineage ? `<div class="sa-diff-lineage">
+      <div class="sa-line">
+        <strong>批次谱系</strong>
+        <div class="sa-badges">
+          ${tag(lineage.isRepeatRoot ? '整轮重测 · 独立新根' : '初始根报告', lineage.isRepeatRoot ? 'accent' : 'muted')}
+          ${lineage.mergedBatchCount ? tag(`合并补测 ${lineage.mergedBatchCount} 批`, 'ok') : ''}
+          ${lineage.contrastBatchCount ? tag(`独立对照 ${lineage.contrastBatchCount} 批`, 'warn') : ''}
+          ${lineage.historicalAnomalyCount ? tag(`历史异常保留 ${lineage.historicalAnomalyCount} 项`, 'warn') : ''}
+        </div>
+      </div>
+      ${(lineage.batches || []).length ? `<div class="sa-diff-batch-list">${lineage.batches.map((b) => {
+        const roleTxt = b.role === 'initial' ? '初始批次' : (b.role === 'contrast' ? '独立对照批（不混入主统计）' : '合并入原批次树');
+        const roleTone = b.role === 'initial' ? 'accent' : (b.role === 'contrast' ? 'warn' : 'ok');
+        const iso = (b.isolationReasons || []).length ? `<small class="sa-batch-iso">隔离原因：${esc(b.isolationReasons.join('、'))}</small>` : '';
+        return `<div class="sa-diff-batch-row" data-role="${esc(b.role || '')}">
+          <div class="sa-badges"><strong>${esc(t(b.intent))}</strong>${tag(roleTxt, roleTone)}<small class="ab-mono">${esc(hhmm(b.at))}</small></div>
+          ${iso}
+        </div>`;
+      }).join('')}</div>` : ''}
+    </div>` : '';
+
+    const actions = Array.isArray(diffData.recommendedActions) ? diffData.recommendedActions : [];
+    const targetId = diffData.right?.id || lineage?.rootId || diffData.left?.id || '';
+    const actionsHtml = actions.length ? `<div class="sa-diff-actions">
+      <div class="sa-line"><strong>建议后续操作</strong><small>明确区分挂原批次树 vs 另起新根</small></div>
+      <div class="sa-diff-action-grid">${actions.map((a) => {
+        const isNewRoot = a.treeBehavior === 'new_root';
+        const treeBadge = isNewRoot ? tag('另起新根', 'muted') : tag('挂原批次树', 'accent');
+        const dis = (!a.enabled || opts.offline || opts.busy) ? ' disabled' : '';
+        return `<div class="sa-diff-action-card" data-tree-behavior="${esc(a.treeBehavior || '')}">
+          <div class="sa-line">
+            <div class="sa-badges"><strong>${esc(a.label || t(a.intent))}</strong>${treeBadge}</div>
+            ${button('diff-retest', a.label || t(a.intent), `data-intent="${esc(a.intent)}" data-report-id="${esc(targetId)}"${dis}`)}
+          </div>
+          ${a.reason ? `<small>${esc(a.reason)}</small>` : ''}
+          ${a.treeBehaviorNote ? `<small class="sa-diff-tree-note">${esc(a.treeBehaviorNote)}</small>` : ''}
+        </div>`;
+      }).join('')}</div>
+    </div>` : '';
+
+    const limits = Array.isArray(diffData.limits) && diffData.limits.length
+      ? diffData.limits
+      : ['不可比不算退化，缺测不算失败。', '行为相似性不构成服务商真实身份证明。'];
+
+    return `<div class="sa-diff-view" data-comparability="${esc(level)}" data-allow-delta="${String(allowDelta)}">
+      <div class="sa-line sa-diff-header">
+        <div class="sa-heading-wrap">
+          <strong>${esc(modeTitle)}</strong>
+          ${tag(comp.label || level, badgeTone)}
+          ${comp.allowAccumulate === false ? tag('不合并累计统计', 'muted') : ''}
+        </div>
+        ${button('close-compare', '← 返回当前报告')}
       </div>
       <div class="sa-compare-heads">
-        <div class="fp-viz-hero" data-tone="${aR.warning?'warn':'ok'}">
-          <div class="sa-line">${tag('报告 A · '+t(aR.snapshotTier),aR.warning?'warn':'ok')}<small>${esc(time(aE.at))}</small></div>
-          <strong class="ab-mono">${esc(aE.plan.model)}</strong>
-          <small>${esc(aR.title)}</small>
-        </div>
-        <div class="fp-viz-hero" data-tone="${bR.warning?'warn':'ok'}">
-          <div class="sa-line">${tag('报告 B · '+t(bR.snapshotTier),bR.warning?'warn':'ok')}<small>${esc(time(bE.at))}</small></div>
-          <strong class="ab-mono">${esc(bE.plan.model)}</strong>
-          <small>${esc(bR.title)}</small>
-        </div>
+        ${sideCard(diffData.left, diffData.mode === 'baseline' ? '对照基线 / 上次' : '左侧报告')}
+        ${sideCard(diffData.right, diffData.mode === 'baseline' ? '当前报告' : '右侧报告')}
       </div>
-      <div class="fp-bh-tip">${esc(note)}</div>
-      <div class="sa-compare-table-wrap">
+      ${reasonsHtml}
+      ${dims.length ? `<div class="sa-compare-table-wrap">
         <table class="sa-compare-table">
-          <thead><tr><th>对比维度</th><th>报告 A（${esc(time(aE.at))}）</th><th>报告 B（${esc(time(bE.at))}）</th></tr></thead>
-          <tbody>
-            ${rows.map(([k,va,vb])=>`<tr data-diff="${String(va)!==String(vb)}"><td>${esc(k)}</td><td>${esc(va)}</td><td>${esc(vb)}</td></tr>`).join('')}
-          </tbody>
+          <thead>${tableHead}</thead>
+          <tbody>${tableRows}</tbody>
         </table>
-      </div>`;
+      </div>` : message('暂无共同可展示维度。')}
+      ${lineageHtml}
+      ${actionsHtml}
+      <div class="sa-diff-limits">${list(limits)}</div>
+    </div>`;
+  }
+
+  /* B06 Local Verify Dialog Content (strict L1/L2/L3/L4 & trusted wording boundaries) */
+  function verifyDialogContent(result) {
+    const r = result || {};
+    const isLegacy = Boolean(r.profile && r.profile !== 'service');
+    const l1Val = r.L1 ? '校验一致 ✓' : '未通过';
+    const l2Val = r.L2 ? '重算一致 ✓' : '未通过';
+    const l3Val = r.L3
+      ? String(r.L3)
+      : '未执行（仅在另行提供合法完整且参考库/评分器版本匹配的本机原始回答时，对明确列出的模块重评分；未列出模块仍仅 L2）';
+    const l4Val = '本机自测不可用（无第三方独立采集证明，不认证服务商真实身份或模型权重来源）';
+    const trustedRow = r.trusted != null
+      ? pair('本机可信基线条件', r.trusted
+          ? '满足本机可信基线条件（无历史异常、同环境完整独立采样的本机对照锚点，非官方背书）'
+          : '未满足本机可信基线条件（不作为本机可信基线，非官方背书）')
+      : '';
+    const batchesRow = r.batchesVerified
+      ? pair('分批完整复算', `已逐批校验 ${r.batchesVerified} 个底层批次与合并结论 ✓（缺任一 batchDocs 原批均拒绝通过 L2）`)
+      : '';
+    const legacyNote = isLegacy
+      ? message('历史待核 · 按原版规则核对内部一致性，缺少统一来源字段，不自动升格为可信基线，不提供 L3/L4。')
+      : '';
+
+    return `<div class="sa-verify-levels">
+      ${pair('L1 · 结构与摘要校验', `${l1Val} — 仅核对报告 JSON 结构完整且 SHA-256 摘要未被修改，不重算规则与结论`)}
+      ${pair('L2 · 规则与分批复算', `${l2Val} — 按同版本规则复算计划、预算、计数、分批合并与结论均与摘要一致`)}
+      ${batchesRow}
+      ${pair('L3 · 可选样本重评分', l3Val)}
+      ${pair('L4 · 第三方采集证明', l4Val)}
+      ${trustedRow}
+    </div>
+    ${legacyNote}
+    ${r.scope ? message(r.scope) : ''}
+    ${message('能力边界提示：本地 L1/L2/L3 复核仅验证记录完整性与同版本规则一致性，不构成对服务商真实身份或模型权重的背书。')}`;
+  }
+
+  /* Two-Report Cross-Channel Side-by-Side Comparison View (delegates to unified B05 diffView) */
+  function compareDocs(docA, docB) {
+    return diffView(buildFallbackDiffView(docA, docB, 'pair'));
   }
 
   function history(data, selectedIds=[]) {
@@ -1938,5 +2282,6 @@
 
   window.BenchServiceViews={esc,icon,tag,button,link,t,time,hhmm,dur,pair,detail,message,list,number,
     heroVisual,working,costMetaOf,cost,costText,planDiffBox,breakdown,ready,desktopStandby,desktopWorkbench,desktopCounts,
-    eventBanner,disambigBar,accountingGrid,recoveryBanner,receiptBanner,progress,report,batchTree,compareDocs,paintCoverageRadar,history,libraryView,registry,registryList};
+    eventBanner,disambigBar,accountingGrid,recoveryBanner,receiptBanner,progress,report,batchTree,
+    buildFallbackDiffView,diffView,verifyDialogContent,compareDocs,paintCoverageRadar,history,libraryView,registry,registryList};
 })();

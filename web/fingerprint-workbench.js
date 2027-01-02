@@ -66,7 +66,7 @@
     lastPlanId:'',lastPlanSnapshot:null,lastPlanDiff:null,lastCostMeta:null,lastCatalogCounter:null,
     localCatalogRequests:0,submittingRun:false,attachedRun:false,cancelling:false,
     recoveryPoll:0,recovering:false,recoveryBannerData:null,receiptData:null,receiptMeta:null,
-    staleConfirmCtx:null,
+    staleConfirmCtx:null,diffViewData:null,diffTargetReport:null,
   };
   const SUPPLEMENT_INTENTS=new Set(['missing','anomalies','version','routing']);
   const isSupplementIntent=intent=>SUPPLEMENT_INTENTS.has(intent);
@@ -759,11 +759,11 @@
     const n=++s.version;
     s.ticket=null;s.config=null;s.pending=null;
     clearTimeout(s.timer);disabled(false);
-    const hadOverlay=!!(s.report||s.guide||s.comparePair);
+    const hadOverlay=!!(s.report||s.guide||s.comparePair||s.diffViewData);
     if(!initial){
       clearTimeout(s.bhCollapseTimer);
       if(s.report)s.lastReport=s.report;
-      s.report=null;s.guide=null;s.currentDoc=null;s.comparePair=null;s.onlyAbnormal=false;guideView();
+      s.report=null;s.guide=null;s.currentDoc=null;s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;s.onlyAbnormal=false;guideView();
     }
     showChannel();
     showError('');
@@ -863,12 +863,14 @@
   function repaint(){
     if(!s.data||(s.busy&&!s.supplementing))return;
     const compEl=get('compare'), rptEl=get('report'), headActs=get('report-head-actions');
-    if(s.comparePair){
-      get('phase').textContent='双报告对比';
-      get('phase').dataset.tone='accent';
+    if(s.diffViewData||s.comparePair){
+      const diffData=s.diffViewData||V.buildFallbackDiffView(s.comparePair[0],s.comparePair[1],'pair');
+      const lvl=diffData.comparability?.level||'insufficient_evidence';
+      get('phase').textContent=diffData.comparability?.label||'差异解释';
+      get('phase').dataset.tone=lvl==='comparable'?'ok':(lvl==='reference_only'?'warn':'muted');
       headActs.innerHTML='';
       compEl.hidden=false;
-      compEl.innerHTML=V.compareDocs(s.comparePair[0],s.comparePair[1]);
+      compEl.innerHTML=V.diffView(diffData,{offline:offline(),busy:s.busy});
       rptEl.hidden=true;
       return;
     }
@@ -1975,9 +1977,17 @@
       s.currentDoc=target;
       s.batchReturnDoc=target;
       s.batchViewRaw=false;
+      let lineageDiff=null;
+      try{
+        const res=await service('diff',{mode:'batch_tree',rootId:target.evidence.id});
+        if(res&&res.schema==='bench-diff-view-1')lineageDiff=res;
+      }catch{/* graceful pre-merge fallback */}
+      const bodyHtml=lineageDiff
+        ? V.batchTree(target)+`<details class="sa-detail" open><summary>批次演进差异解释（只读）</summary><div>${V.diffView(lineageDiff,{offline:offline(),busy:s.busy})}</div></details>`
+        : V.batchTree(target);
       const foot=`<div class="sa-dialog-foot-meta"><small>底层独立存储，任意批次可单独回看与验签</small></div>
         <div class="sa-buttons sa-confirm">${button('close','关闭','','soft-btn')}</div>`;
-      dialog('补测记录与底层批次',V.batchTree(target),'batch-tree',foot);
+      dialog('补测记录与底层批次',bodyHtml,'batch-tree',foot);
       return;
     }
     if(cmd==='read-batch'){
@@ -2000,18 +2010,46 @@
       dialog('补测记录与底层批次',V.batchTree(s.batchReturnDoc),'batch-tree',foot);
       return;
     }
-    if(cmd==='close-compare'){s.comparePair=null;repaint();return;}
+    if(cmd==='close-compare'){s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;repaint();return;}
     if(cmd==='compare-prev'){
       if(!d)return;
-      const refId=d.result.previous?.reference || d.result.baseline?.reference;
-      if(!refId){historyFor(d.result.context);toast('已筛出同渠道历史记录，可勾选两条进行并排对比。');return;}
-      const prevDoc=(await service('report',{id:refId})).report;
-      s.comparePair=[prevDoc,d];
+      let diffData=null;
+      try{
+        const res=await service('diff',{mode:'baseline',reportId:d.evidence.id,compareTo:'auto'});
+        if(res&&res.schema==='bench-diff-view-1')diffData=res;
+      }catch{/* graceful pre-merge fallback */}
+      if(!diffData){
+        const refId=d.result.previous?.reference || d.result.baseline?.reference;
+        const prevDoc=refId?(await service('report',{id:refId})).report:null;
+        diffData=V.buildFallbackDiffView(prevDoc,d,'baseline');
+      }
+      s.comparePair=null;
+      s.diffViewData=diffData;
+      s.diffTargetReport=d;
       repaint();
       return;
     }
-    if(cmd==='restore-report'){if(s.lastReport&&!s.busy){s.report=s.lastReport;s.comparePair=null;guideView();repaint();}return;}
-    if(cmd==='bh-new-session'){if(!s.busy){s.report=null;s.comparePair=null;guideView();repaint();}return;}
+    if(cmd==='diff-retest'){
+      if(s.busy)return;
+      const reportId=el.dataset.reportId||s.diffTargetReport?.evidence?.id||s.report?.evidence?.id||'';
+      if(!reportId)return;
+      // Decision 2A: bound to parentId + recipe, never opens disambig bar.
+      if(s.disambigPending||s.disambig){
+        s.disambigPending=false;s.disambig=null;s.referenceOnlyBanner=false;renderDisambigBar();
+      }
+      const before=s.version;
+      const targetDoc=(s.report?.evidence?.id===reportId?s.report:s.diffTargetReport?.evidence?.id===reportId?s.diffTargetReport:(await service('report',{id:reportId})).report);
+      const original=s.reportConfigs.get(reportId);
+      const loaded=await service('recipe',{id:reportId});
+      const body={...loaded.parameters,parentId:reportId,intent:el.dataset.intent};
+      if(loaded.needsDeployment){
+        body.auditDeployment=original?.auditDeployment||get('auditDeployment').value;
+        if(!body.auditDeployment)throw new Error('原环境备注仅保留摘要，请先在「高级设置」填写原环境备注后再试。');
+      }
+      return planRetest(body,()=>before===s.version,targetDoc);
+    }
+    if(cmd==='restore-report'){if(s.lastReport&&!s.busy){s.report=s.lastReport;s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;guideView();repaint();}return;}
+    if(cmd==='bh-new-session'){if(!s.busy){s.report=null;s.comparePair=null;s.diffViewData=null;s.diffTargetReport=null;guideView();repaint();}return;}
     if(cmd==='bh-start-now'){get('config')?.requestSubmit();return;}
     if(cmd==='grid')return download('knowledge-coverage.json',JSON.stringify(await service('coverage'),null,2));
     if(cmd==='next'||cmd==='prev'){
@@ -2064,15 +2102,9 @@
     if(cmd==='verify'){
       const isRaw=s.panel==='read'&&s.batchViewRaw;
       const result=await service('verify',isRaw?{id:d.evidence.id,raw:true}:{id:d.evidence.id});
-      const foot=`<div class="sa-dialog-foot-meta"><small>0 额外请求 · 仅本机复核</small></div>
+      const foot=`<div class="sa-dialog-foot-meta"><small>0 额外请求 · 仅本机复核（无 L4 第三方采集证明）</small></div>
         <div class="sa-buttons sa-confirm">${button('close','关闭','','soft-btn')}</div>`;
-      dialog('本地验签（0 额外请求）',
-        pair('摘要校验 (L1 结构与哈希)',result.L1?'校验一致 ✓':'未通过')+
-        pair('规则重算 (L2 判定与计数)',result.L2?'重算一致 ✓':'未通过')+
-        (result.batchesVerified?pair('分批完整校验',`已逐批校验 ${result.batchesVerified} 个底层批次与合并结论 ✓`):'')+
-        pair('样本重评分 (L3)', '需另行提供完整合法原始样本')+
-        pair('第三方采集证明 (L4)', '本机自测不可用')+
-        message(result.scope),'verify',foot);
+      dialog('本地复核与验签（0 额外请求）',V.verifyDialogContent(result),'verify',foot);
       return;
     }
     if(cmd==='copy-report')return s.api.copyText(d.text,'报告摘要',el);
@@ -2222,16 +2254,16 @@
       return panel('sessions');
     }
     if(cmd==='word-compare'){
-      const res=await service('word-compare',{id:d.evidence.id});
+      const res=await service('local-compare',{id:d.evidence.id,sha256:d.sha256});
       dialog('本机观察短回答对照',
-        message('仅与本机自收录记录做同环境相似性对照，不构成官方身份判定。')+
-        (res.matches?.length?res.matches.map(m=>pair(m.label||m.model,'JSD '+V.number(m.meanJsd))).join(''):message('当前暂无可对照的本机自收录记录。')),'word-compare');
+        message(res.note||'仅与本机自收录记录做同环境相似性对照，不纳入公开盲排或官方背书。')+
+        (res.matches?.length?res.matches.map(m=>pair(m.label||m.model||m.id,'JSD '+V.number(m.meanJsd))).join(''):message('当前暂无可对照的本机自收录记录。')),'word-compare');
       return;
     }
     if(cmd==='word-enroll'){
       const label=window.prompt('为这条本机观察记录命名（仅存本机，不加入官方库）：',d.evidence.plan.model);
       if(!label||!label.trim())return;
-      await service('word-enroll',{id:d.evidence.id,label:label.trim()});
+      await service('enroll',{id:d.evidence.id,sha256:d.sha256,confirm:true,label:label.trim()});
       s.registry=null;toast('已收录至本机观察库。');
       return;
     }
@@ -2344,8 +2376,20 @@
         return;
       }
       if(b.id==='sa-compare-selected'&&s.compareIds.length===2){
-        const [a,bDoc]=await Promise.all(s.compareIds.map(id=>service('report',{id}).then(r=>r.report)));
-        s.comparePair=[a,bDoc];
+        let diffData=null;
+        try{
+          const res=await service('diff',{mode:'pair',leftId:s.compareIds[0],rightId:s.compareIds[1]});
+          if(res&&res.schema==='bench-diff-view-1')diffData=res;
+        }catch{/* graceful pre-merge fallback */}
+        if(!diffData){
+          const [a,bDoc]=await Promise.all(s.compareIds.map(id=>service('report',{id}).then(r=>r.report)));
+          diffData=V.buildFallbackDiffView(a,bDoc,'pair');
+          s.diffTargetReport=bDoc;
+        }else{
+          s.diffTargetReport=null;
+        }
+        s.comparePair=null;
+        s.diffViewData=diffData;
         selectView('detect');
         repaint();
         return;
