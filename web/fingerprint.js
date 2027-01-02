@@ -3221,6 +3221,7 @@
       if (body.planDiff !== undefined) err.planDiff = body.planDiff;
       if (body.progress !== undefined) err.progress = body.progress;
       if (body.reportId !== undefined) err.reportId = body.reportId;
+      if (body.rootId !== undefined) err.rootId = body.rootId;
       throw err;
     }
     return body;

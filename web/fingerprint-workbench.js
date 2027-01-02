@@ -209,7 +209,11 @@
     }
     if(!activeEvent.eventRef.eventId||activeEvent.eventRef.legacy)return;
     try{
-      const resolved=await service('event',{action:'resolve',eventId:activeEvent.eventRef.eventId});
+      const resolved=await service('event',{
+        action:'resolve',
+        eventId:activeEvent.eventRef.eventId,
+        fallbackEventRef:activeEvent.eventRef,
+      });
       if(resolved&&resolved.status){
         S.updateEventResolution(resolved);
         renderEventBanner();
@@ -915,24 +919,39 @@
   }
 
   function progress(data){
-    if(data?.kind!=='service')return;
-    if(data.active){
-      if(!s.busy){
-        attachActiveProgress(data);
-        return;
-      }
-      s.cancelling=Boolean(data.cancelling);
-      get('progress').hidden=false;
-      get('progress').innerHTML=V.progress(data,s.pending?.ticket?.plan||null);
-      if(s.cancelling){
-        get('cancel').disabled=true;
-        get('cancel').textContent='已请求取消，等待在途结束…';
-      }
+    if(!data)return;
+    if(!data.active){
+      if(s.attachedRun)finishAttachedProgress(data);
+      return;
+    }
+    if(data.kind!=='service')return;
+    if(!s.busy){
+      attachActiveProgress(data);
+      return;
+    }
+    s.cancelling=Boolean(data.cancelling);
+    get('progress').hidden=false;
+    get('progress').innerHTML=V.progress(data,s.pending?.ticket?.plan||null);
+    if(s.cancelling){
+      get('cancel').disabled=true;
+      get('cancel').textContent='已请求取消，等待在途结束…';
     }
   }
 
   function stopRecoveryPoll(){
     if(s.recoveryPoll){clearInterval(s.recoveryPoll);s.recoveryPoll=0;}
+  }
+
+  async function finishAttachedProgress(prog){
+    if(!s.attachedRun)return;
+    stopRecoveryPoll();
+    s.attachedRun=false;
+    s.cancelling=false;
+    busy(false);
+    await handleCompletedRecovery(prog||{active:false},{wasAttached:true});
+    repaint();
+    const n=++s.version;
+    if(!s.disambigPending)await prepare(n,config());
   }
 
   function attachActiveProgress(prog){
@@ -967,14 +986,7 @@
             get('cancel').textContent='已请求取消，等待在途结束…';
           }
         }else{
-          stopRecoveryPoll();
-          s.attachedRun=false;
-          s.cancelling=false;
-          busy(false);
-          await handleCompletedRecovery(next,{wasAttached:true});
-          repaint();
-          const n=++s.version;
-          if(!s.disambigPending)await prepare(n,config());
+          await finishAttachedProgress(next);
         }
       }catch{/* keep polling until backend responds; never auto-rerun */}
       finally{reading=false;}
@@ -1038,6 +1050,8 @@
       const prog=res?.progress||{active:false};
       if(prog.active){
         attachActiveProgress(prog);
+      }else if(s.attachedRun){
+        await finishAttachedProgress(prog);
       }else{
         await handleCompletedRecovery(prog,{wasAttached:false});
       }
@@ -1324,9 +1338,10 @@
           attachActiveProgress(e.progress);
           return;
         }
-        if(e.reportId){
+        const dupId=e.rootId||e.reportId;
+        if(dupId){
           try{
-            const rep=await service('report',{id:e.reportId});
+            const rep=await service('report',{id:dupId});
             if(rep?.report){s.report=rep.report;s.lastReport=rep.report;updatedReport=rep.report;}
           }catch{/* ignore */}
         }
@@ -1941,18 +1956,32 @@
       if(!ctx||s.busy)return close();
       el.disabled=true;el.textContent='正在重新预览…';
       try{
-        const req={...ctx.body};
+        const nextBody={...ctx.body};
+        if(nextBody.providerId&&!nextBody.demo){
+          try{
+            const listed=await s.api.apiPost(scope+'custom',{action:'list'});
+            const latest=(listed?.profiles||[]).find(p=>p.id===nextBody.providerId);
+            if(latest){
+              nextBody.providerRevision=latest.revision||'';
+              if(s.provider?.id===latest.id)s.provider=latest;
+              if(s.data?.customProviders&&Array.isArray(listed?.profiles)){
+                s.data.customProviders={...s.data.customProviders,profiles:listed.profiles};
+              }
+            }
+          }catch{/* keep existing revision on offline/mock fallback */}
+        }
+        const req={...nextBody};
         if(ctx.stalePlanId)req.previousPlanId=ctx.stalePlanId;
         const fresh=await service('plan',req);
         if(fresh?.plan){
-          s.ticket=fresh;s.config=ctx.body;
+          s.ticket=fresh;s.config=nextBody;
           s.lastPlanDiff=fresh.planDiff||s.lastPlanDiff;
           s.lastPlanId=fresh.plan.planId||'';
           s.lastPlanSnapshot=summarizePlan(fresh.plan);
           s.lastCostMeta=fresh.costMeta||V.costMetaOf(fresh.plan);
           s.lastCatalogCounter=fresh.catalogCounter||s.lastCatalogCounter;
           renderPlanDiff();
-          return confirmPlan(fresh,ctx.body,true,ctx.targetDoc);
+          return confirmPlan(fresh,nextBody,true,ctx.targetDoc);
         }
       }finally{el.disabled=false;}
       return;

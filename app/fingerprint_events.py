@@ -666,9 +666,13 @@ def issue(state, owner, payload: dict[str, Any]) -> dict[str, Any]:
 
     channel_hint = raw_ch
     if channel_hint == 'unknown' and matched_sess is not None:
-        inferred = _channel_of_session(matched_sess, card)
-        if inferred in ('desktop', 'cli') and not (card and card.get('hasDesktop') and card.get('hasCli')):
-            channel_hint = inferred
+        explicit_sess_ch = str(matched_sess.get('channel') or '').strip().lower()
+        if explicit_sess_ch in ('desktop', 'cli'):
+            channel_hint = explicit_sess_ch
+        else:
+            inferred = _channel_of_session(matched_sess, card)
+            if inferred in ('desktop', 'cli') and not (card and card.get('hasDesktop') and card.get('hasCli')):
+                channel_hint = inferred
     elif channel_hint == 'unknown' and card:
         if card.get('hasDesktop') and not card.get('hasCli'):
             channel_hint = 'desktop'

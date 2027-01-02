@@ -1447,6 +1447,21 @@ def test_disconnect_and_reload_recovery_zero_auto_rerun():
       assert.strictEqual(cancelCalls, 1);
       assert.ok(doc.getElementById('sa-cancel').textContent.includes('已请求取消'));
 
+      // WS broadcast {active: false, lastCompleted} (no kind field, matching _end_fp_progress)
+      // MUST immediately release busy/progress state and load the finished report!
+      win.BenchService.progress({
+        active: false,
+        lastCompleted: {
+          planId: 'plan-inflight-1', reportId: 'audit-rec-1', rootId: 'audit-rec-1', intent: 'new',
+          status: 'partial', stop: 'cancelled',
+          accounting: { limit: 16, dispatched: 10, succeeded: 8, invalid: 2, inFlight: 0, notDispatched: 6, catalogRequests: 1, costStatus: 'unknown_price', estimatedCost: null },
+        },
+      });
+      await env.flush();
+      assert.strictEqual(doc.getElementById('sa-progress').hidden, true, 'Attached run must exit busy immediately on WS active:false');
+      assert.strictEqual(doc.getElementById('sa-cancel').hidden, true);
+      assert.strictEqual(reportCalls, 1, 'Attached completion must load finished report');
+
       // --- Branch 2: Fresh page reload where run already finished and matches lastCompleted ---
       const env2 = createDomEnv(html, env.win.fetch);
       env2.loadScript('web/fingerprint-state.js');
@@ -1467,7 +1482,7 @@ def test_disconnect_and_reload_recovery_zero_auto_rerun():
       env2.win.BenchService.activate();
       await env2.flush();
 
-      assert.strictEqual(reportCalls, 1, 'Matched lastCompleted must auto-load persisted report');
+      assert.strictEqual(reportCalls, 2, 'Matched lastCompleted must auto-load persisted report');
       assert.strictEqual(env2.win.BenchFingerprintState.loadInflightRun(), null, 'ab_fp_inflight must be cleared');
       assert.strictEqual(env2.doc.getElementById('sa-receipt-banner').hidden, false);
       assert.ok(env2.doc.getElementById('sa-receipt-banner').textContent.includes('未重跑'));
@@ -1963,6 +1978,7 @@ def test_duplicate_submit_and_diff_endpoint_modes_and_diff_retest():
     res = run_node_test(r"""
       const html = fs.readFileSync('web/index.html', 'utf8');
       const diffCalls = [];
+      const reportCalls = [];
       let runCalls = 0;
       let dupMode = 'progress';
 
@@ -2024,7 +2040,7 @@ def test_duplicate_submit_and_diff_endpoint_modes_and_diff_retest():
           }
           return {
             ok: false, status: 409,
-            json: async () => ({ detail: '重复提交，已返回原报告。', code: 'duplicate_submit', reportId: 'audit-r1' }),
+            json: async () => ({ detail: '重复提交，已返回原报告。', code: 'duplicate_submit', reportId: 'audit-child-2', rootId: 'audit-r1' }),
           };
         }
         if (url.endsWith('/service/diff')) {
@@ -2043,7 +2059,7 @@ def test_duplicate_submit_and_diff_endpoint_modes_and_diff_retest():
             }),
           };
         }
-        if (url.endsWith('/service/report')) return { ok: true, status: 200, json: async () => ({ report: docWithSup }) };
+        if (url.endsWith('/service/report')) { reportCalls.push(body); return { ok: true, status: 200, json: async () => ({ report: docWithSup }) }; }
         if (url.endsWith('/service/recipe')) return { ok: true, status: 200, json: async () => ({ parameters: { mode: 'http', providerId: 'p1', model: 'deepseek-v4.1-flash-1214', protocol: 'openai', preset: 'standard' }, needsDeployment: false }) };
         if (url.endsWith('/service/history')) return {
           ok: true, status: 200,
@@ -2107,7 +2123,8 @@ def test_duplicate_submit_and_diff_endpoint_modes_and_diff_retest():
       await env2.flush();
       env2.doc.querySelector('#sa-dialog-foot [data-act="approve"]').click();
       await env2.flush();
-      assert.ok(env2.doc.getElementById('sa-report').textContent.includes('deepseek-v4.1-flash-1214'), '409 duplicate_submit with reportId must load report');
+      assert.ok(env2.doc.getElementById('sa-report').textContent.includes('deepseek-v4.1-flash-1214'), '409 duplicate_submit with rootId/reportId must load report');
+      assert.strictEqual(reportCalls[0]?.id, 'audit-r1', '409 duplicate_submit must prioritize rootId over child reportId');
 
       // 3) service('diff') mode:'batch_tree' via 查看补测记录
       const btBtn = env2.doc.querySelector('[data-act="batch-tree"]');

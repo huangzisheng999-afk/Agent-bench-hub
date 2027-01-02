@@ -322,6 +322,7 @@ source tests_p1_fixes.py
 source tests_real_monitoring.py
 source tests_stage_a_regressions.py
 source tests_stage_b_frontend.py
+source tests_stage_b_e2e.py
 source tests_context_window_loop.py
 source tests_service_desktop_bundles.py
 source tests_specific_fingerprint.py
