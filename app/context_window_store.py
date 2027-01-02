@@ -9,10 +9,13 @@ Strict honesty contract:
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -149,22 +152,45 @@ def model_lookup_keys(agent: str | None, model: str | None) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def endpoint_host_key(endpoint: str | None) -> str:
+def _parse_endpoint_parts(endpoint: str | None) -> tuple[str, str, bool]:
+    """Return ``(canonical_url_with_path, host_key, has_sensitive_parts)``.
+
+    Strips userinfo, query parameters, and fragments from the canonical URL so
+    secrets or private query params are never persisted, while preserving the
+    normalized path so ``/a/v1`` and ``/b/v1`` on the same ``host:port`` remain
+    strictly isolated.
+    """
     raw = str(endpoint or '').strip()
     if not raw:
-        return ''
+        return '', '', False
     try:
         parsed = urllib.parse.urlparse(raw if '://' in raw else f'http://{raw}')
     except ValueError:
-        return ''
+        return '', '', False
     if not parsed.hostname:
-        return ''
+        return '', '', False
     scheme = (parsed.scheme or 'https').lower()
     host = parsed.hostname.lower()
     port = parsed.port
     if port and not ((scheme == 'http' and port == 80) or (scheme == 'https' and port == 443)):
-        return f'{scheme}://{host}:{port}'
-    return f'{scheme}://{host}'
+        host_key = f'{scheme}://{host}:{port}'
+    else:
+        host_key = f'{scheme}://{host}'
+    norm_path = re.sub(r'/+', '/', parsed.path or '').rstrip('/')
+    canonical_url = f'{host_key}{norm_path}'
+    has_sensitive = bool(parsed.username or parsed.password or parsed.query)
+    return canonical_url, host_key, has_sensitive
+
+
+def endpoint_url_key(endpoint: str | None) -> str:
+    """Return normalized ``scheme://host[:port]/path`` (no query, fragment, or userinfo)."""
+    canonical, _, _ = _parse_endpoint_parts(endpoint)
+    return canonical
+
+
+def endpoint_host_key(endpoint: str | None) -> str:
+    _, host_key, _ = _parse_endpoint_parts(endpoint)
+    return host_key
 
 
 def _is_loopback_url(url: str | None) -> bool:
@@ -773,6 +799,11 @@ class ContextWindowStore:
         self._memory = db_path is None or str(db_path) == ':memory:'
         self._db_path = ':memory:' if self._memory else str(Path(db_path).expanduser().resolve())
         self._mem_conn: sqlite3.Connection | None = None
+        self._session_nonce = secrets.token_bytes(32)
+        self._session_scopes: dict[str, dict[str, Any]] = {}
+        self._session_models: dict[str, dict[str, dict[str, Any]]] = {}
+        self._scope_gen_issued: dict[str, int] = {}
+        self._scoped_tables_ready = True
         if self._memory:
             self._mem_conn = sqlite3.connect(':memory:', check_same_thread=False)
         else:
@@ -826,6 +857,39 @@ class ContextWindowStore:
                 'updated_at REAL NOT NULL DEFAULT 0, '
                 'PRIMARY KEY (endpoint_host, model_key))'
             )
+            try:
+                c.execute(
+                    'CREATE TABLE IF NOT EXISTS endpoint_catalog_scopes ('
+                    'scope_id TEXT PRIMARY KEY, '
+                    'endpoint_url TEXT NOT NULL, '
+                    'endpoint_host TEXT NOT NULL, '
+                    'protocol TEXT NOT NULL DEFAULT "", '
+                    'provider_id TEXT NOT NULL DEFAULT "", '
+                    'provider_revision TEXT NOT NULL DEFAULT "", '
+                    'account_hash TEXT NOT NULL DEFAULT "", '
+                    'generation INTEGER NOT NULL DEFAULT 0, '
+                    'status TEXT NOT NULL DEFAULT "active", '
+                    'status_note TEXT NOT NULL DEFAULT "", '
+                    'updated_at REAL NOT NULL DEFAULT 0)'
+                )
+                c.execute(
+                    'CREATE TABLE IF NOT EXISTS endpoint_scoped_models ('
+                    'scope_id TEXT NOT NULL, '
+                    'model_key TEXT NOT NULL, '
+                    'raw_model TEXT NOT NULL DEFAULT "", '
+                    'context_window INTEGER, '
+                    'max_output_tokens INTEGER, '
+                    'generation INTEGER NOT NULL DEFAULT 0, '
+                    'updated_at REAL NOT NULL DEFAULT 0, '
+                    'PRIMARY KEY (scope_id, model_key))'
+                )
+                c.execute(
+                    'CREATE INDEX IF NOT EXISTS idx_endpoint_catalog_scopes_url '
+                    'ON endpoint_catalog_scopes(endpoint_url)'
+                )
+            except sqlite3.DatabaseError:
+                # Conservative degradation: keep legacy schema untouched and fall back to session-only cache.
+                self._scoped_tables_ready = False
 
     def _primary_key(self, agent: str | None, model: str | None) -> tuple[str, str]:
         ak = normalize_agent_key(agent)
@@ -1021,61 +1085,439 @@ class ContextWindowStore:
                     }
         return {}
 
-    def record_endpoint_models(self, endpoint_url: str | None, model_metadata: dict[str, dict[str, Any]] | None) -> int:
-        host = endpoint_host_key(endpoint_url)
-        if not host or not isinstance(model_metadata, dict):
+    def _resolve_endpoint_scope(
+        self,
+        endpoint_url: str | None,
+        *,
+        protocol: str = '',
+        provider_id: str = '',
+        provider_revision: str = '',
+        account_id: str = '',
+        api_key: str = '',
+    ) -> dict[str, Any] | None:
+        canonical_url, host_key, has_sensitive_url = _parse_endpoint_parts(endpoint_url)
+        if not canonical_url or not host_key:
+            return None
+        proto = str(protocol or '').strip().lower()
+        prov_id = str(provider_id or '').strip()
+        prov_rev = str(provider_revision or '').strip()
+        raw_acct = str(account_id or '').strip()
+        acct_hash = (
+            hashlib.sha256(f'agent-bench-acct-v1:{raw_acct}'.encode('utf-8')).hexdigest()[:24]
+            if raw_acct else ''
+        )
+        raw_key = str(api_key or '').strip()
+        session_only = bool(
+            (not self._scoped_tables_ready)
+            or has_sensitive_url
+            or (raw_key and not prov_id)
+        )
+        if session_only:
+            payload = json.dumps(
+                [str(endpoint_url or '').strip(), canonical_url, proto, prov_id, prov_rev, raw_acct, raw_key],
+                separators=(',', ':'),
+            ).encode('utf-8')
+            scope_id = 'sess:' + hmac.new(self._session_nonce, payload, hashlib.sha256).hexdigest()[:32]
+        else:
+            payload = json.dumps(
+                ['ep-scope-v1', canonical_url, proto, prov_id, prov_rev, acct_hash],
+                separators=(',', ':'),
+            ).encode('utf-8')
+            scope_id = 'ep:' + hashlib.sha256(payload).hexdigest()[:32]
+        return {
+            'scope_id': scope_id,
+            'session_only': session_only,
+            'endpoint_url': canonical_url,
+            'endpoint_host': host_key,
+            'protocol': proto,
+            'provider_id': prov_id,
+            'provider_revision': prov_rev,
+            'account_hash': acct_hash,
+            'has_extra_dims': bool(proto or prov_id or prov_rev or acct_hash),
+        }
+
+    def _current_scope_generation(self, conn: sqlite3.Connection | None, scope: dict[str, Any]) -> int:
+        sid = scope['scope_id']
+        if scope['session_only']:
+            rec = self._session_scopes.get(sid)
+            return int(rec.get('generation', 0)) if rec else 0
+        if conn is None:
             return 0
+        row = conn.execute(
+            'SELECT generation FROM endpoint_catalog_scopes WHERE scope_id=?',
+            (sid,),
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def begin_endpoint_refresh(
+        self,
+        endpoint_url: str | None,
+        *,
+        protocol: str = '',
+        provider_id: str = '',
+        provider_revision: str = '',
+        account_id: str = '',
+        api_key: str = '',
+    ) -> int:
+        """Reserve a monotonically increasing refresh generation for an endpoint scope."""
+        scope = self._resolve_endpoint_scope(
+            endpoint_url,
+            protocol=protocol,
+            provider_id=provider_id,
+            provider_revision=provider_revision,
+            account_id=account_id,
+            api_key=api_key,
+        )
+        if scope is None:
+            return 0
+        sid = scope['scope_id']
+        with self._lock:
+            stored_gen = 0
+            if scope['session_only']:
+                stored_gen = self._current_scope_generation(None, scope)
+            else:
+                with self._connect() as c:
+                    stored_gen = self._current_scope_generation(c, scope)
+            next_gen = max(stored_gen, self._scope_gen_issued.get(sid, 0)) + 1
+            self._scope_gen_issued[sid] = next_gen
+            return next_gen
+
+    def record_endpoint_failure(
+        self,
+        endpoint_url: str | None,
+        *,
+        protocol: str = '',
+        provider_id: str = '',
+        provider_revision: str = '',
+        account_id: str = '',
+        api_key: str = '',
+        generation: int | None = None,
+        reason: str = '',
+    ) -> None:
+        """Mark an endpoint scope as stale/unverified after a failed or aborted directory fetch."""
+        self.record_endpoint_models(
+            endpoint_url,
+            None,
+            protocol=protocol,
+            provider_id=provider_id,
+            provider_revision=provider_revision,
+            account_id=account_id,
+            api_key=api_key,
+            generation=generation,
+            complete=False,
+            failed=True,
+            failure_reason=reason,
+        )
+
+    def record_endpoint_models(
+        self,
+        endpoint_url: str | None,
+        model_metadata: dict[str, dict[str, Any]] | None,
+        *,
+        protocol: str = '',
+        provider_id: str = '',
+        provider_revision: str = '',
+        account_id: str = '',
+        api_key: str = '',
+        generation: int | None = None,
+        complete: bool = True,
+        failed: bool = False,
+        failure_reason: str = '',
+    ) -> int:
+        scope = self._resolve_endpoint_scope(
+            endpoint_url,
+            protocol=protocol,
+            provider_id=provider_id,
+            provider_revision=provider_revision,
+            account_id=account_id,
+            api_key=api_key,
+        )
+        if scope is None:
+            return 0
+        if not failed and complete and not isinstance(model_metadata, dict):
+            return 0
+        sid = scope['scope_id']
         now_t = time.time()
-        saved = 0
-        with self._lock, self._connect() as c:
+
+        # Prepare sanitized model rows for a complete successful refresh.
+        prepared_rows: dict[str, tuple[str, int | None, int | None]] = {}
+        saved_models = 0
+        if not failed and complete and isinstance(model_metadata, dict):
             for mid, meta in model_metadata.items():
                 if not isinstance(meta, dict):
                     continue
-                ctx = _safe_window_int(meta.get('contextWindow') or meta.get('context_length') or meta.get('inputTokenLimit'))
-                out = _safe_window_int(meta.get('maxOutputTokens') or meta.get('max_output_tokens'), minimum=64)
+                ctx = _safe_window_int(
+                    meta.get('contextWindow') or meta.get('context_length') or meta.get('inputTokenLimit')
+                )
+                out = _safe_window_int(
+                    meta.get('maxOutputTokens') or meta.get('max_output_tokens'), minimum=64
+                )
                 if ctx is None and out is None:
                     continue
                 keys = model_lookup_keys('', mid)
+                if not keys:
+                    continue
                 for mk in keys[:2]:
-                    c.execute(
-                        'INSERT OR REPLACE INTO endpoint_model_catalog '
-                        '(endpoint_host, model_key, raw_model, context_window, max_output_tokens, updated_at) '
-                        'VALUES (?, ?, ?, ?, ?, ?)',
-                        (host, mk, str(mid)[:160], ctx, out, now_t),
-                    )
-                saved += 1
-        return saved
+                    prepared_rows[mk] = (str(mid)[:160], ctx, out)
+                saved_models += 1
 
-    def lookup_endpoint_window(self, model: str | None, endpoint_url: str | None = None) -> tuple[int | None, str]:
+        next_status = (
+            'stale_failed' if failed
+            else ('incomplete' if not complete else ('active' if len(model_metadata or {}) > 0 else 'empty'))
+        )
+        clean_note = (
+            ' '.join(str(failure_reason or ('目录刷新失败，旧值待核' if failed else '目录未拉取完整，旧值待核')).split())[:120]
+            if next_status in ('stale_failed', 'incomplete') else ''
+        )
+
+        with self._lock:
+            if scope['session_only']:
+                cur_gen = self._current_scope_generation(None, scope)
+                if generation is not None and int(generation) < cur_gen:
+                    return 0
+                eff_gen = int(generation) if generation is not None else (
+                    max(cur_gen, self._scope_gen_issued.get(sid, 0)) + 1
+                )
+                self._scope_gen_issued[sid] = max(self._scope_gen_issued.get(sid, 0), eff_gen)
+                self._session_scopes[sid] = {
+                    'scope_id': sid,
+                    'endpoint_url': scope['endpoint_url'],
+                    'endpoint_host': scope['endpoint_host'],
+                    'generation': eff_gen,
+                    'status': next_status,
+                    'status_note': clean_note,
+                    'updated_at': now_t,
+                }
+                if next_status in ('active', 'empty'):
+                    self._session_models[sid] = {
+                        mk: {'raw_model': raw_m, 'context_window': ctx, 'max_output_tokens': out, 'generation': eff_gen}
+                        for mk, (raw_m, ctx, out) in prepared_rows.items()
+                    }
+                    return saved_models
+                return 0
+
+            with self._connect() as c:
+                cur_gen = self._current_scope_generation(c, scope)
+                if generation is not None and int(generation) < cur_gen:
+                    return 0
+                eff_gen = int(generation) if generation is not None else (
+                    max(cur_gen, self._scope_gen_issued.get(sid, 0)) + 1
+                )
+                self._scope_gen_issued[sid] = max(self._scope_gen_issued.get(sid, 0), eff_gen)
+                c.execute(
+                    'INSERT OR REPLACE INTO endpoint_catalog_scopes '
+                    '(scope_id, endpoint_url, endpoint_host, protocol, provider_id, provider_revision, '
+                    'account_hash, generation, status, status_note, updated_at) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        sid, scope['endpoint_url'], scope['endpoint_host'], scope['protocol'],
+                        scope['provider_id'], scope['provider_revision'], scope['account_hash'],
+                        eff_gen, next_status, clean_note, now_t,
+                    ),
+                )
+                if next_status in ('active', 'empty'):
+                    # Atomic full-scope replace: revokes removed models and clears all entries on empty {}.
+                    c.execute('DELETE FROM endpoint_scoped_models WHERE scope_id=?', (sid,))
+                    for mk, (raw_m, ctx, out) in prepared_rows.items():
+                        c.execute(
+                            'INSERT INTO endpoint_scoped_models '
+                            '(scope_id, model_key, raw_model, context_window, max_output_tokens, generation, updated_at) '
+                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                            (sid, mk, raw_m, ctx, out, eff_gen, now_t),
+                        )
+                    return saved_models
+                return 0
+
+    def _lookup_model_in_db_scope(self, conn: sqlite3.Connection, scope_id: str, keys: tuple[str, ...]) -> int | None:
+        for mk in keys:
+            row = conn.execute(
+                'SELECT context_window FROM endpoint_scoped_models '
+                'WHERE scope_id=? AND model_key=? AND context_window IS NOT NULL',
+                (scope_id, mk),
+            ).fetchone()
+            if row and row[0]:
+                return int(row[0])
+        return None
+
+    def inspect_endpoint_window(
+        self,
+        model: str | None,
+        endpoint_url: str | None = None,
+        *,
+        protocol: str = '',
+        provider_id: str = '',
+        provider_revision: str = '',
+        account_id: str = '',
+        api_key: str = '',
+    ) -> dict[str, Any]:
+        """Return confirmed endpoint window plus stale/status diagnostics for the exact scope."""
+        empty_info: dict[str, Any] = {
+            'window': None,
+            'host': '',
+            'scopeUrl': '',
+            'status': 'none',
+            'staleWindow': None,
+            'staleNote': '',
+            'generation': 0,
+        }
         keys = model_lookup_keys('', model)
-        if not keys:
-            return None, ''
-        host = endpoint_host_key(endpoint_url)
-        with self._lock, self._connect() as c:
-            if host:
+        if not keys or not endpoint_url:
+            return empty_info
+        scope = self._resolve_endpoint_scope(
+            endpoint_url,
+            protocol=protocol,
+            provider_id=provider_id,
+            provider_revision=provider_revision,
+            account_id=account_id,
+            api_key=api_key,
+        )
+        if scope is None:
+            return empty_info
+        sid = scope['scope_id']
+        ep_url = scope['endpoint_url']
+        ep_host = scope['endpoint_host']
+
+        with self._lock:
+            if scope['session_only']:
+                srec = self._session_scopes.get(sid)
+                if not srec:
+                    return empty_info
+                smodels = self._session_models.get(sid) or {}
+                found_win = None
                 for mk in keys:
-                    row = c.execute(
-                        'SELECT context_window FROM endpoint_model_catalog '
-                        'WHERE endpoint_host=? AND model_key=? AND context_window IS NOT NULL',
-                        (host, mk),
-                    ).fetchone()
-                    if row and row[0]:
-                        return int(row[0]), host
-                return None, ''
-            # Without a known endpoint host, only return an unambiguous value agreed on by recorded endpoints.
-            vals: list[tuple[int, str]] = []
-            for mk in keys:
+                    entry = smodels.get(mk)
+                    if entry and entry.get('context_window'):
+                        found_win = int(entry['context_window'])
+                        break
+                st = str(srec.get('status') or 'none')
+                if st == 'active' and found_win:
+                    return {
+                        'window': found_win,
+                        'host': ep_host,
+                        'scopeUrl': ep_url,
+                        'status': 'active',
+                        'staleWindow': None,
+                        'staleNote': '',
+                        'generation': int(srec.get('generation') or 0),
+                    }
+                if st in ('stale_failed', 'incomplete'):
+                    return {
+                        'window': None,
+                        'host': ep_host,
+                        'scopeUrl': ep_url,
+                        'status': st,
+                        'staleWindow': found_win,
+                        'staleNote': str(srec.get('status_note') or '旧值待核'),
+                        'generation': int(srec.get('generation') or 0),
+                    }
+                return {**empty_info, 'scopeUrl': ep_url, 'status': st, 'generation': int(srec.get('generation') or 0)}
+
+            with self._connect() as c:
+                exact = c.execute(
+                    'SELECT scope_id, status, status_note, generation FROM endpoint_catalog_scopes WHERE scope_id=?',
+                    (sid,),
+                ).fetchone()
+                if exact:
+                    esid, st, note, gen = str(exact[0]), str(exact[1]), str(exact[2] or ''), int(exact[3] or 0)
+                    found_win = self._lookup_model_in_db_scope(c, esid, keys)
+                    if st == 'active' and found_win:
+                        return {
+                            'window': found_win,
+                            'host': ep_host,
+                            'scopeUrl': ep_url,
+                            'status': 'active',
+                            'staleWindow': None,
+                            'staleNote': '',
+                            'generation': gen,
+                        }
+                    if st in ('stale_failed', 'incomplete'):
+                        return {
+                            'window': None,
+                            'host': ep_host,
+                            'scopeUrl': ep_url,
+                            'status': st,
+                            'staleWindow': found_win,
+                            'staleNote': note or '旧值待核',
+                            'generation': gen,
+                        }
+                    return {**empty_info, 'scopeUrl': ep_url, 'status': st, 'generation': gen}
+
+                # When caller did not constrain protocol/provider/account, allow matching ONLY
+                # unambiguous scopes sharing the EXACT normalized endpoint_url (including path).
+                # Legacy host-only rows in endpoint_model_catalog are NEVER auto-promoted.
+                if scope['has_extra_dims']:
+                    return empty_info
                 rows = c.execute(
-                    'SELECT context_window, endpoint_host FROM endpoint_model_catalog '
-                    'WHERE model_key=? AND context_window IS NOT NULL',
-                    (mk,),
+                    'SELECT scope_id, status, status_note, generation FROM endpoint_catalog_scopes '
+                    'WHERE endpoint_url=?',
+                    (ep_url,),
                 ).fetchall()
-                if rows:
-                    vals = [(int(r[0]), str(r[1])) for r in rows if r[0]]
-                    break
-            distinct = {v for v, _ in vals}
-            if len(distinct) == 1:
-                return vals[0][0], vals[0][1]
+                if not rows:
+                    return empty_info
+                active_wins: set[int] = set()
+                stale_candidates: list[tuple[int, str, str, int]] = []
+                any_non_active = False
+                for r_sid, r_st, r_note, r_gen in rows:
+                    st = str(r_st or '')
+                    w = self._lookup_model_in_db_scope(c, str(r_sid), keys)
+                    if st == 'active':
+                        if w is not None:
+                            active_wins.add(w)
+                        else:
+                            any_non_active = True
+                    else:
+                        any_non_active = True
+                        if st in ('stale_failed', 'incomplete') and w is not None:
+                            stale_candidates.append((w, st, str(r_note or '旧值待核'), int(r_gen or 0)))
+                if not any_non_active and len(active_wins) == 1:
+                    best_win = next(iter(active_wins))
+                    max_gen = max(int(r[3] or 0) for r in rows)
+                    return {
+                        'window': best_win,
+                        'host': ep_host,
+                        'scopeUrl': ep_url,
+                        'status': 'active',
+                        'staleWindow': None,
+                        'staleNote': '',
+                        'generation': max_gen,
+                    }
+                if len(active_wins) > 1:
+                    return {**empty_info, 'scopeUrl': ep_url, 'status': 'ambiguous'}
+                if not active_wins and len(stale_candidates) == 1:
+                    sw, sst, snote, sgen = stale_candidates[0]
+                    return {
+                        'window': None,
+                        'host': ep_host,
+                        'scopeUrl': ep_url,
+                        'status': sst,
+                        'staleWindow': sw,
+                        'staleNote': snote,
+                        'generation': sgen,
+                    }
+                return {**empty_info, 'scopeUrl': ep_url, 'status': 'none'}
+
+    def lookup_endpoint_window(
+        self,
+        model: str | None,
+        endpoint_url: str | None = None,
+        *,
+        protocol: str = '',
+        provider_id: str = '',
+        provider_revision: str = '',
+        account_id: str = '',
+        api_key: str = '',
+    ) -> tuple[int | None, str]:
+        info = self.inspect_endpoint_window(
+            model,
+            endpoint_url,
+            protocol=protocol,
+            provider_id=provider_id,
+            provider_revision=provider_revision,
+            account_id=account_id,
+            api_key=api_key,
+        )
+        if info['window']:
+            return int(info['window']), str(info['host'] or '')
         return None, ''
 
     def resolve_stored(
@@ -1085,10 +1527,25 @@ class ContextWindowStore:
         *,
         endpoint_url: str | None = None,
         current_input: int = 0,
+        protocol: str = '',
+        provider_id: str = '',
+        provider_revision: str = '',
+        account_id: str = '',
+        api_key: str = '',
     ) -> tuple[int | None, str, dict[str, Any]]:
         """Return the highest-rank stored context window and full observation metadata."""
         rec = self.get_record(agent, model)
-        ep_win, ep_host = self.lookup_endpoint_window(model, endpoint_url)
+        ep_info = self.inspect_endpoint_window(
+            model,
+            endpoint_url,
+            protocol=protocol,
+            provider_id=provider_id,
+            provider_revision=provider_revision,
+            account_id=account_id,
+            api_key=api_key,
+        )
+        ep_win = ep_info['window']
+        ep_host = ep_info['host'] if ep_win else ''
         peak = max(int(rec.get('peakInputTokens') or 0), int(current_input or 0))
         compact_w = rec.get('compactWindow')
         if isinstance(compact_w, int) and compact_w > 0 and peak > int(compact_w * 1.15):
@@ -1105,6 +1562,10 @@ class ContextWindowStore:
             'overrideNote': rec.get('overrideNote') or '',
             'endpointWindow': ep_win,
             'endpointHost': ep_host,
+            'endpointScope': ep_info['scopeUrl'],
+            'endpointStatus': ep_info['status'],
+            'endpointStaleWindow': ep_info['staleWindow'],
+            'endpointStaleNote': ep_info['staleNote'],
         }
 
         candidates: list[tuple[int, int, str]] = []

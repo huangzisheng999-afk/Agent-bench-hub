@@ -410,6 +410,8 @@ class BenchBackendState:
                     v_tok['context_window_semantic'] = self.CWS.source_semantic(s_src)
                     if v_used > 0:
                         v_tok['context_ratio'] = v_used / float(s_win)
+                if not v_tok.get('context_window'):
+                    v_tok['context_ratio'] = None
 
         if view:
             eff_agent = dict(agent) if isinstance(agent, dict) else {}
@@ -764,16 +766,28 @@ class BenchBackendState:
         if (self.use_live_host and not self.is_capture and include_endpoint_catalog
                 and endpoint and not self.CWS._is_loopback_url(endpoint)):
             proto = 'anthropic' if eff_agent == 'claude' else ('gemini' if 'generativelanguage' in endpoint.lower() else 'openai')
+            ctx_gen = self.ctx_store.begin_endpoint_refresh(endpoint, protocol=proto)
             try:
                 res = self.PB.fetch_endpoint_models(
                     protocol=proto, endpoint=endpoint, api_key='',
                     allow_network=True, timeout=4.0, single_attempt=True,
                 )
                 raw_meta = res.get('modelMetadata') if isinstance(res.get('modelMetadata'), dict) else {}
-                if raw_meta:
-                    scan_summary['endpointModelsSaved'] = self.ctx_store.record_endpoint_models(endpoint, raw_meta)
+                if not res.get('simulated'):
+                    scan_summary['endpointModelsSaved'] = self.ctx_store.record_endpoint_models(
+                        endpoint,
+                        raw_meta,
+                        protocol=proto,
+                        generation=ctx_gen,
+                        complete=not bool(res.get('truncated') or res.get('incomplete')),
+                    )
             except Exception:
-                pass
+                try:
+                    self.ctx_store.record_endpoint_failure(
+                        endpoint, protocol=proto, generation=ctx_gen, reason='目录刷新失败，旧值待核',
+                    )
+                except Exception:
+                    pass
         if self.use_live_host and hasattr(self.live_service, 'refresh_once'):
             try:
                 self.live_service.refresh_once()
@@ -947,7 +961,8 @@ class BenchBackendState:
                     merged.get('context_window_source')
                     or ('unknown' if not merged.get('context_window') else 'config')
                 ),
-                'contextRatio': merged.get('context_ratio'),
+                'contextRatio': merged.get('context_ratio') if merged.get('context_window') else None,
+                'lastInputTokens': merged.get('last_input_tokens'),
                 'observedPeakInput': merged.get('observed_peak_input'),
                 'maxOutputTokens': merged.get('max_output_tokens'),
                 'reasoningEffort': self.PR.reasoning_name(merged.get('reasoning_effort')) if merged.get('reasoning_effort') else '未配置',
@@ -2720,17 +2735,31 @@ def create_app(state: BenchBackendState) -> FastAPI:
     async def post_fingerprint_models(request: Request, payload: dict[str, Any]):
         guard_fingerprint(request)
         fetch = None
+        ctx_scope_kwargs: dict[str, Any] | None = None
+        ctx_gen: int | None = None
         try:
             p = provider_presets.resolve(payload, live=state.use_live_host and not state.is_capture)
+            ep_url = str(p.get('endpoint') or '')
+            proto = str(p.get('protocol') or 'openai')
+            api_key = str(p.get('apiKey') or '')
+            allow_net = state.use_live_host and not state.is_capture
+            if allow_net or state.PB._is_loopback_url(ep_url):
+                ctx_scope_kwargs = {
+                    'protocol': proto,
+                    'provider_id': str(p.get('providerId') or ''),
+                    'provider_revision': str(p.get('providerRevision') or ''),
+                    'api_key': api_key,
+                }
+                ctx_gen = state.ctx_store.begin_endpoint_refresh(ep_url, **ctx_scope_kwargs)
             fetch = state.model_catalog.begin(p)
             async with asyncio.timeout(10):
                 res = await asyncio.to_thread(
                     state.PB.fetch_endpoint_models,
                     single_attempt=True,
-                    protocol=str(p.get('protocol') or 'openai'),
-                    endpoint=str(p.get('endpoint') or ''),
-                    api_key=str(p.get('apiKey') or ''),
-                    allow_network=state.use_live_host and not state.is_capture,
+                    protocol=proto,
+                    endpoint=ep_url,
+                    api_key=api_key,
+                    allow_network=allow_net,
                 )
             if p.get('providerId') and state.use_live_host and not state.is_capture:
                 current = provider_presets.resolve(dict(providerId=p['providerId'],
@@ -2749,8 +2778,22 @@ def create_app(state: BenchBackendState) -> FastAPI:
                 result['catalogId'] = fetch[1]
             fetch = None
         except TimeoutError:
+            if ctx_scope_kwargs is not None:
+                try:
+                    state.ctx_store.record_endpoint_failure(
+                        ep_url, generation=ctx_gen, reason='拉取目录超时，旧值待核', **ctx_scope_kwargs,
+                    )
+                except Exception:
+                    pass
             raise HTTPException(status_code=504, detail='拉取列表超时，请检查地址后重试') from None
         except state.PB.ProbeHttpError as exc:
+            if ctx_scope_kwargs is not None:
+                try:
+                    state.ctx_store.record_endpoint_failure(
+                        ep_url, generation=ctx_gen, reason=f'HTTP {exc.status_code}，旧值待核', **ctx_scope_kwargs,
+                    )
+                except Exception:
+                    pass
             hints={'authentication':'认证失败','permission':'权限不足','quota':'配额不足',
                    'balance':'余额不足或需要付费','rate_limit':'请求限流，请稍后再试','upstream':'上游服务异常',
                    'not_found':'模型目录路径不存在','path_missing':'模型目录路径不存在'}
@@ -2760,13 +2803,26 @@ def create_app(state: BenchBackendState) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         except RuntimeError as exc:
+            if ctx_scope_kwargs is not None:
+                try:
+                    state.ctx_store.record_endpoint_failure(
+                        ep_url, generation=ctx_gen, reason='目录刷新失败，旧值待核', **ctx_scope_kwargs,
+                    )
+                except Exception:
+                    pass
             raise HTTPException(status_code=400, detail=str(exc)) from None
         finally:
             if fetch is not None:
                 state.model_catalog.finish(fetch)
-        if filtered_meta and not result.get('simulated'):
+        if not result.get('simulated') and ctx_scope_kwargs is not None:
             try:
-                state.ctx_store.record_endpoint_models(str(p.get('endpoint') or ''), filtered_meta)
+                state.ctx_store.record_endpoint_models(
+                    ep_url,
+                    filtered_meta,
+                    generation=ctx_gen,
+                    complete=not bool(res.get('truncated') or res.get('incomplete')),
+                    **ctx_scope_kwargs,
+                )
             except Exception:
                 pass
         result.update(count=len(result['models']),attempts=result.get('attempts',0),inference=0)

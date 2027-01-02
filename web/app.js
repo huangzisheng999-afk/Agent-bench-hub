@@ -759,7 +759,7 @@
       warning: false,
     });
 
-    const ctxAvail = tok.context_ratio != null && Number.isFinite(Number(tok.context_ratio));
+    const ctxAvail = Boolean(tok.context_window) && tok.context_ratio != null && Number.isFinite(Number(tok.context_ratio));
     const ctxRatio = ctxAvail ? Number(tok.context_ratio) : 0;
     const ctxSrc = String(tok.context_window_source || '').trim();
     const ctxSemantic = String(tok.context_window_semantic || '').trim();
@@ -776,30 +776,30 @@
       return String(Math.round(v));
     };
     const ctxBadgeMap = {
-      log: '日志上报',
+      log: '日志实报',
       runtime: '运行态',
-      config: '配置',
+      config: '配置值',
       env: '环境变量',
       error_limit: '报错提取',
       probed: '主动实测',
       user_override: '手动校准',
-      endpoint: '目录',
-      compaction: '压缩观测',
-      derived_ratio: '占比反推',
-      reported: '实测',
+      endpoint: '目录声明',
+      compaction: '推断值',
+      derived_ratio: '推断值',
+      reported: '日志实报',
     };
     const ctxStatusMap = {
-      log: '日志上报上限',
+      log: '日志实报上限',
       runtime: '按运行态实读',
-      config: '按客户端配置',
+      config: '按配置值上限',
       env: '按环境变量设置',
       error_limit: '按超限报错提取',
       probed: '按主动实测上限',
       user_override: '按手动校准上限',
-      endpoint: '按接口目录上限',
-      compaction: '按压缩观测上限',
-      derived_ratio: '按占比反推上限',
-      reported: '最近一次请求',
+      endpoint: '按目录声明上限',
+      compaction: '按压缩推断上限',
+      derived_ratio: '按占比推断上限',
+      reported: '日志实报上限',
     };
     const unboundedMode = !ctxAvail && !tok.context_window && usedTok > 0;
     dials.monCtx.setData({
@@ -808,8 +808,8 @@
         : (tok.context_window
           ? '暂无采样'
           : (unboundedMode
-            ? (peakTok > usedTok ? `上限未上报 · 本机 ≥ ${fmtCompactTok(peakTok)}` : '上限未上报 · 点击下方校准')
-            : '未获取上限配置')),
+            ? (peakTok > usedTok ? `上限未知 · 本机 ≥ ${fmtCompactTok(peakTok)}` : '上限未知 · 点击下方校准')
+            : '上限未知')),
       fraction: ctxRatio,
       valueText: ctxAvail
         ? `${(ctxRatio * 100).toFixed(1)}%`
@@ -843,7 +843,7 @@
     setSwappedText($('mon-out-tokens'), fmtInt(tok.output_tokens ?? tok.output));
     setSwappedText($('mon-cache-tokens'), fmtInt(tok.cached ?? tok.cache_read_tokens ?? tok.cache_read));
     setSwappedText($('mon-ctx-used'), fmtInt(tok.last_input));
-    setSwappedText($('mon-ctx-cap'), tok.context_window ? fmtInt(tok.context_window) : (unboundedMode ? '未上报' : '未设置'));
+    setSwappedText($('mon-ctx-cap'), tok.context_window ? fmtInt(tok.context_window) : '未知');
     if ($('mon-ctx-calib-hint')) {
       $('mon-ctx-calib-hint').textContent = tok.context_window ? '来源' : '校准';
     }
@@ -1527,6 +1527,24 @@
       const logoHtml = brands.html(c.agent, c._channel, 'agent-logo');
       const channelLabel = c._channel === 'desktop' ? '桌面端' : 'CLI';
       const isSelected = activeSelected === c._entryKey || activeSelected === c.agent;
+      const cardCtxSourceMap = {
+        log: ' · 日志实报',
+        runtime: ' · 运行态',
+        config: ' · 配置值',
+        env: ' · 环境变量',
+        error_limit: ' · 报错提取',
+        probed: ' · 主动实测',
+        user_override: ' · 手动校准',
+        endpoint: ' · 目录声明',
+        compaction: ' · 压缩推断',
+        derived_ratio: ' · 占比推断',
+        reported: ' · 日志实报',
+      };
+      const cardCtxDisplay = c.contextWindow
+        ? `${fmtInt(c.contextWindow)}${cardCtxSourceMap[c.contextWindowSource] || ''}${c.contextRatio != null && Number.isFinite(Number(c.contextRatio)) ? ` · ${(Number(c.contextRatio) * 100).toFixed(1)}%` : ''}`
+        : (c.lastInputTokens != null && Number(c.lastInputTokens) > 0
+          ? `未知 · 已用 ${fmtInt(c.lastInputTokens)}`
+          : (c.observedPeakInput ? `未知 · 峰值 ≥ ${fmtInt(c.observedPeakInput)}` : '未知'));
       return `
         <div class="card agent-card" data-agent="${escHtml(c.agent)}" data-channel="${escHtml(c._channel)}" data-entry-key="${escHtml(c._entryKey)}" data-active="${String(c.runtimeActive)}" data-runtime-state="${escHtml(c.runtimeState || 'stopped')}" data-selected="${String(isSelected)}" tabindex="0">
           <div class="agent-card-top">
@@ -1542,7 +1560,7 @@
             <div class="agent-kv-row"><span class="agent-kv-k">${isLive ? '运行模型' : '默认模型'}</span><span class="agent-kv-v ${isLive ? 'live' : ''}">${escHtml(c.activeModel)}</span></div>
             <div class="agent-kv-row"><span class="agent-kv-k">上游</span><span class="agent-kv-v">${escHtml(c.provider)}</span></div>
             <div class="agent-kv-row"><span class="agent-kv-k">接口协议</span><span class="agent-kv-v">${escHtml(c.protocol)}</span></div>
-            <div class="agent-kv-row"><span class="agent-kv-k">上下文窗口</span><span class="agent-kv-v num">${c.contextWindow ? `${fmtInt(c.contextWindow)}${({log:' · 日志',runtime:' · 运行态',config:' · 配置',env:' · 环境变量',error_limit:' · 报错提取',probed:' · 实测',user_override:' · 手动校准',endpoint:' · 目录',compaction:' · 压缩观测',derived_ratio:' · 占比反推'})[c.contextWindowSource] || ''}` : (c.observedPeakInput ? `未上报 · 峰值 ≥ ${fmtInt(c.observedPeakInput)}` : '未设置')}${c.contextRatio != null ? ` · ${(Number(c.contextRatio) * 100).toFixed(1)}%` : ''}</span></div>
+            <div class="agent-kv-row"><span class="agent-kv-k">上下文窗口</span><span class="agent-kv-v num">${cardCtxDisplay}</span></div>
             <div class="agent-kv-row"><span class="agent-kv-k">推理 / 思考</span><span class="agent-kv-v">${escHtml(c.reasoningEffort)}${c.liveTps != null ? ` · ${Number(c.liveTps).toFixed(1)} tok/s` : ''}</span></div>`}
           </div>
           <div class="agent-card-foot">

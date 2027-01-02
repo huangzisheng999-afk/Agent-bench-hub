@@ -1518,6 +1518,37 @@ def _strip_model_prefix(raw):
     return text
 
 
+def _same_model_identity(a, b, agent=''):
+    """Conservative model ownership comparison: never merge uncertain aliases or distinct tags."""
+    a_s = str(a or '').strip().lower()
+    b_s = str(b or '').strip().lower()
+    if not a_s or not b_s or a_s == '—' or b_s == '—':
+        return False
+    if a_s == b_s:
+        return True
+    akey = str(agent or '').strip().lower()
+    if akey == 'ollama':
+        a_base = a_s.split('/', 1)[1] if '/' in a_s else a_s
+        b_base = b_s.split('/', 1)[1] if '/' in b_s else b_s
+        if '/' in a_s and '/' in b_s and a_s.split('/', 1)[0] != b_s.split('/', 1)[0]:
+            return False
+        return a_base.removesuffix(':latest') == b_base.removesuffix(':latest')
+    a_has_slash = '/' in a_s
+    b_has_slash = '/' in b_s
+    if a_has_slash and b_has_slash:
+        return False
+    if a_has_slash != b_has_slash:
+        a_tail = a_s.split('/', 1)[1] if a_has_slash else a_s
+        b_tail = b_s.split('/', 1)[1] if b_has_slash else b_s
+        return a_tail == b_tail
+    return False
+
+
+def _canonical_endpoint_key(url):
+    """Normalize an endpoint URL including path while stripping userinfo, query, and fragment."""
+    return _CWS.endpoint_url_key(url)
+
+
 def _pick_custom_model_list(data, wanted_id):
     models = data.get('models', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
     wanted = _strip_model_prefix(wanted_id).lower()
@@ -1985,14 +2016,64 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
         reqs = [r for r in (active_run.get('requests') or []) if isinstance(r, dict)]
         last_req = reqs[-1] if reqs else {}
         run_meta = active_run.get('model') or {}
-        live_model = (last_req.get('response_model') or last_req.get('request_model')
-                      or run_meta.get('request_model') or default_model)
+        live_model = str(
+            last_req.get('response_model') or last_req.get('request_model')
+            or run_meta.get('request_model') or default_model
+        ).strip()
+        base_endpoint = str(base.get('endpoint') or '').strip()
+        run_endpoint = str(last_req.get('endpoint') or run_meta.get('endpoint') or '').strip()
+        run_model_switched = bool(
+            live_model and default_model and not _same_model_identity(live_model, default_model, agent)
+        )
+        run_ep_switched = bool(
+            run_endpoint and base_endpoint
+            and _canonical_endpoint_key(run_endpoint) != _canonical_endpoint_key(base_endpoint)
+        )
+        if run_endpoint:
+            base['endpoint'] = run_endpoint
+        if run_model_switched or run_ep_switched:
+            base['context_window'] = None
+            base['context_window_source'] = 'unknown'
+            base['context_ratio'] = None
+            if run_model_switched:
+                base['observed_peak_input'] = None
+                base['max_output_tokens'] = None
         base['runtime_active'] = True
         base['runtime_state'] = 'running'
         base['runtime_status_text'] = '运行中 · Bench 任务'
         base['model_source'] = 'live' if live_model else 'default'
         base['active_model'] = live_model or default_model
         base['request_model'] = base['active_model']
+        if run_model_switched or run_ep_switched:
+            run_candidates = []
+            req_ctx = _parse_int_ctx(last_req.get('context_window'))
+            if req_ctx:
+                run_candidates.append((_CTX_SOURCE_RANK['log'], 4, req_ctx, 'log'))
+            meta_model = str(run_meta.get('request_model') or '').strip()
+            meta_ctx = _parse_int_ctx(run_meta.get('context_window'))
+            if meta_ctx and not run_ep_switched and (not meta_model or _same_model_identity(meta_model, base['active_model'], agent)):
+                meta_src = str(run_meta.get('context_window_source') or 'config').strip() or 'config'
+                if meta_src != 'unknown':
+                    run_candidates.append((_CTX_SOURCE_RANK.get(meta_src, 0), 3, meta_ctx, meta_src))
+            if base['active_model'] and not run_ep_switched:
+                offered = _catalog_entry(base['active_model'])
+                if offered:
+                    limits = offered.get('limit') or {}
+                    if _parse_int_ctx(limits.get('context')):
+                        run_candidates.append((_CTX_SOURCE_RANK['endpoint'], 2, int(limits['context']), 'endpoint'))
+                    if not base.get('max_output_tokens') and limits.get('output'):
+                        base['max_output_tokens'] = limits['output']
+            if ctx_store is not None and base['active_model']:
+                s_win, s_src, s_meta = ctx_store.resolve_stored(
+                    agent, base['active_model'], endpoint_url=base.get('endpoint'), current_input=0,
+                )
+                if s_meta.get('peakInputTokens'):
+                    base['observed_peak_input'] = int(s_meta['peakInputTokens'])
+                if s_win and s_src != 'unknown':
+                    run_candidates.append((_CTX_SOURCE_RANK.get(s_src, 0), 3, int(s_win), s_src))
+            if run_candidates:
+                run_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                _, _, base['context_window'], base['context_window_source'] = run_candidates[0]
         if last_req.get('protocol'):
             base['protocol'] = last_req['protocol']
         max_out = last_req.get('max_completion_tokens') or last_req.get('max_tokens')
@@ -2065,15 +2146,39 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
         base['live_tps'] = (live_item.get('model_last_tps')
                             if live_item.get('model_last_tps') is not None
                             else live_item.get('model_tps'))
+        base_ctx_win = _parse_int_ctx(base.get('context_window'))
         base_ctx_src = str(base.get('context_window_source') or '').strip() or (
-            'config' if base.get('context_window') else 'unknown'
+            'config' if base_ctx_win else 'unknown'
         )
+        base_endpoint = str(base.get('endpoint') or '').strip()
+        live_endpoint = str(live_item.get('endpoint') or live_params.get('endpoint') or '').strip()
         model_switched = (
             has_live_model
             and bool(default_model)
-            and _strip_model_prefix(raw_model).lower() != _strip_model_prefix(default_model).lower()
+            and not _same_model_identity(raw_model, default_model, agent)
         )
-        live_ctx = live_item.get('context_window')
+        endpoint_switched = (
+            bool(live_endpoint)
+            and bool(base_endpoint)
+            and _canonical_endpoint_key(live_endpoint) != _canonical_endpoint_key(base_endpoint)
+        )
+        owner_changed = model_switched or endpoint_switched
+        if live_endpoint:
+            base['endpoint'] = live_endpoint
+
+        # Ownership first: when the model or endpoint changed, discard the previous
+        # owner's context limit and derived ratio BEFORE ranking candidate sources.
+        if owner_changed:
+            base['context_window'] = None
+            base['context_window_source'] = 'unknown'
+            base['context_ratio'] = None
+            base_ctx_win = None
+            base_ctx_src = 'unknown'
+            if model_switched:
+                base['observed_peak_input'] = None
+                base['max_output_tokens'] = None
+
+        live_ctx = _parse_int_ctx(live_item.get('context_window'))
         live_ctx_src = str(live_item.get('context_window_source') or '').strip() or (
             'reported' if live_ctx else 'unknown'
         )
@@ -2082,26 +2187,21 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
             base['observed_model'] = raw_model
             base['active_model'] = raw_model
             base['request_model'] = raw_model
+
+        candidates = []
+        if not owner_changed and base_ctx_win and base_ctx_src != 'unknown':
+            candidates.append((_CTX_SOURCE_RANK.get(base_ctx_src, 0), 1, base_ctx_win, base_ctx_src))
+        if has_live_model and not endpoint_switched:
             offered = _catalog_entry(raw_model)
             if offered:
                 limits = offered.get('limit') or {}
-                if not live_ctx and (not base.get('context_window') or model_switched) and limits.get('context'):
-                    base['context_window'] = limits['context']
-                    base['context_window_source'] = 'endpoint'
-                    base_ctx_src = 'endpoint'
+                cat_ctx = _parse_int_ctx(limits.get('context'))
+                if cat_ctx:
+                    candidates.append((_CTX_SOURCE_RANK['endpoint'], 2, cat_ctx, 'endpoint'))
                 if not live_params.get('max_output_tokens') and limits.get('output'):
                     base['max_output_tokens'] = limits['output']
-        if live_ctx:
-            if (not base.get('context_window')
-                    or model_switched
-                    or _CTX_SOURCE_RANK.get(live_ctx_src, 0) >= _CTX_SOURCE_RANK.get(base_ctx_src, 0)):
-                base['context_window'] = live_ctx
-                base['context_window_source'] = live_ctx_src
-        elif model_switched and base_ctx_src != 'endpoint':
-            base['context_window'] = None
-            base['context_window_source'] = 'unknown'
-        else:
-            base['context_window_source'] = base_ctx_src
+        if live_ctx and live_ctx_src != 'unknown':
+            candidates.append((_CTX_SOURCE_RANK.get(live_ctx_src, 0), 4, live_ctx, live_ctx_src))
         if ctx_store is not None and base.get('active_model'):
             s_win, s_src, s_meta = ctx_store.resolve_stored(
                 agent, base['active_model'], endpoint_url=base.get('endpoint'),
@@ -2112,24 +2212,36 @@ def resolve_agent_model_state(config_snapshot, live_snapshot=None, active_run=No
                     int(base.get('observed_peak_input') or 0),
                     int(s_meta['peakInputTokens']),
                 )
-            cur_rank = _CTX_SOURCE_RANK.get(base.get('context_window_source') or 'unknown', 0)
-            if s_win and (_CTX_SOURCE_RANK.get(s_src, 0) > cur_rank or not base.get('context_window')):
-                base['context_window'] = s_win
-                base['context_window_source'] = s_src
+            if s_win and s_src != 'unknown':
+                candidates.append((_CTX_SOURCE_RANK.get(s_src, 0), 3, int(s_win), s_src))
+
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            _, _, base['context_window'], base['context_window_source'] = candidates[0]
+        else:
+            base['context_window'] = None
+            base['context_window_source'] = 'unknown'
+
         if live_item.get('observed_peak_input'):
             base['observed_peak_input'] = max(
                 int(base.get('observed_peak_input') or 0),
                 int(live_item['observed_peak_input']),
             )
-        if live_item.get('last_input_tokens'):
-            base['last_input_tokens'] = live_item['last_input_tokens']
-        if base.get('context_window') and base.get('last_input_tokens'):
-            if live_item.get('context_ratio') is not None and base.get('context_window') == live_ctx:
-                base['context_ratio'] = live_item['context_ratio']
-            else:
+        raw_input = live_item.get('last_input_tokens')
+        if isinstance(raw_input, (int, float)) and not isinstance(raw_input, bool) and raw_input >= 0:
+            if raw_input > 0 or 'last_input_tokens' in live_item:
+                base['last_input_tokens'] = int(raw_input)
+        if base.get('context_window') and int(base['context_window']) > 0:
+            if (live_item.get('context_ratio') is not None
+                    and live_ctx
+                    and int(base['context_window']) == int(live_ctx)):
+                base['context_ratio'] = float(live_item['context_ratio'])
+            elif base.get('last_input_tokens') is not None and int(base['last_input_tokens']) >= 0:
                 base['context_ratio'] = float(base['last_input_tokens']) / float(base['context_window'])
-        elif live_item.get('context_ratio') is not None and base.get('context_window') == live_ctx:
-            base['context_ratio'] = live_item['context_ratio']
+            else:
+                base['context_ratio'] = None
+        else:
+            base['context_ratio'] = None
         if live_item.get('effort'):
             base['reasoning_effort'] = live_item['effort']
         if live_params.get('provider'):

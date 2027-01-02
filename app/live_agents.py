@@ -1213,7 +1213,10 @@ def inspect_context_window_provenance(
         )
 
     eff_ep_win = meta.get('endpointWindow') or cat_win
-    eff_ep_host = meta.get('endpointHost') or ('model-catalog.json' if cat_win else '')
+    eff_ep_host = meta.get('endpointScope') or meta.get('endpointHost') or ('model-catalog.json' if cat_win else '')
+    ep_stale_win = meta.get('endpointStaleWindow')
+    ep_status = str(meta.get('endpointStatus') or '')
+    ep_stale_note = str(meta.get('endpointStaleNote') or '旧值待核')
     peak_tokens = max(int(meta.get('peakInputTokens') or 0), cur_input)
 
     layers = [
@@ -1266,8 +1269,12 @@ def inspect_context_window_provenance(
             'active': resolved_src == 'endpoint',
             'detail': (
                 f'来自接口目录（{eff_ep_host}）：{eff_ep_win:,}' if eff_ep_win
-                else ('该客户端未配置开放 HTTP 端点目录，或目录未返回 context_length' if not endpoint
-                      else '尚未拉取该端点的 /models 元数据目录')
+                else (
+                    f'旧值待核（上次目录记录 {ep_stale_win:,}；{ep_stale_note}，不作为当前实测上限）'
+                    if ep_stale_win and ep_status in ('stale_failed', 'incomplete')
+                    else ('该客户端未配置开放 HTTP 端点目录，或目录未返回 context_length' if not endpoint
+                          else '尚未拉取该端点的 /models 元数据目录')
+                )
             ),
         },
         {
@@ -2191,7 +2198,9 @@ class SessionState:
         self._ctx_store = ctx_store
         self.cwd = ''
         self.title = ''
-        self.model = ''
+        self._model = ''
+        self._explicit_context_window = False
+        self._explicit_window_model = ''
         self.request_model = ''
         self.effort = ''
         self.context_window = None
@@ -2230,7 +2239,6 @@ class SessionState:
         self._kimi_saw_usage_record = False
         self._kimi_last_usage_out = None
         self._last_model_for_window = ''
-        self._explicit_context_window = False
         self._model_peak_input = 0
         self._observed_compact_ceiling = None
         self._observed_error_window = None
@@ -2286,6 +2294,43 @@ class SessionState:
         if self.adapter.key == 'doubao':
             self._doubao_conv_id = self.session_id.split(':', 1)[0]
             self._doubao_user_data_dir = _doubao_find_user_data_dir(self.path)
+
+    @property
+    def model(self):
+        return self._model
+
+    @model.setter
+    def model(self, value):
+        cleaned = str(value or '').strip()
+        prev = str(getattr(self, '_model', '') or '').strip()
+        if cleaned and cleaned != '—' and prev and prev != '—' and prev.lower() != cleaned.lower():
+            # Switching models mid-session must drop the previous model's explicit log
+            # context window, derived ratio, and per-model observations before re-resolving.
+            self._explicit_context_window = False
+            self._explicit_window_model = ''
+            self.context_window = None
+            self.context_window_source = 'unknown'
+            self.context_ratio = None
+            self._model_peak_input = 0
+            self._observed_compact_ceiling = None
+            self._observed_error_window = None
+            self._ratio_implied_samples.clear()
+            self._sawtooth_prev_input = 0
+            self._sawtooth_climb_steps = 0
+            self._last_model_for_window = ''
+        elif cleaned and cleaned != '—' and (not prev or prev == '—'):
+            if getattr(self, '_explicit_context_window', False) and not getattr(self, '_explicit_window_model', ''):
+                self._explicit_window_model = cleaned
+        self._model = cleaned
+
+    def _set_explicit_context_window(self, window, source='log'):
+        val = _safe_int(window)
+        if not val:
+            return
+        self.context_window = val
+        self._explicit_context_window = True
+        self._explicit_window_model = str(self._model or '').strip()
+        self.context_window_source = source
 
     def _reset_turn_state(self):
         """Reset current-turn terminal state so a new turn never inherits a prior failure."""
@@ -2609,9 +2654,7 @@ class SessionState:
             self.effort = event.get('reasoningEffort') or self.effort
             window = _safe_int(event.get('contextWindow'))
             if window:
-                self.context_window = window
-                self._explicit_context_window = True
-                self.context_window_source = 'log'
+                self._set_explicit_context_window(window, 'log')
             if event.get('maxOutputTokens'):
                 self.live_params['max_output_tokens'] = _safe_int(event.get('maxOutputTokens'))
             if event.get('temperature') is not None:
@@ -2734,9 +2777,7 @@ class SessionState:
                 self.cwd = str(meta['cwd'])
             win = _safe_int(event.get('contextWindow'))
             if win:
-                self.context_window = win
-                self._explicit_context_window = True
-                self.context_window_source = 'log'
+                self._set_explicit_context_window(win, 'log')
             return
         if kind == 'message':
             role = event.get('role')
@@ -2852,9 +2893,7 @@ class SessionState:
             self._set_request_model(model)
         explicit_ctx = _extract_dict_context_window(event) or _extract_dict_context_window(data)
         if explicit_ctx:
-            self.context_window = explicit_ctx
-            self._explicit_context_window = True
-            self.context_window_source = 'log'
+            self._set_explicit_context_window(explicit_ctx, 'log')
         role = str(event.get('role') or (msg or {}).get('role') or '').lower()
         kind_low = str(kind or '').lower()
 
@@ -3231,9 +3270,7 @@ class SessionState:
             data = event.get('data') if isinstance(event.get('data'), dict) else {}
             win = _safe_int(data.get('contextWindow'))
             if win:
-                self.context_window = win
-                self._explicit_context_window = True
-                self.context_window_source = 'log'
+                self._set_explicit_context_window(win, 'log')
             if data.get('requestedProvider'):
                 self.live_params['provider'] = str(data['requestedProvider'])
             if data.get('api'):
@@ -3415,9 +3452,7 @@ class SessionState:
                 self._reset_turn_state()
                 win = _safe_int(payload.get('model_context_window'))
                 if win:
-                    self.context_window = win
-                    self._explicit_context_window = True
-                    self.context_window_source = 'log'
+                    self._set_explicit_context_window(win, 'log')
                 self.turns += 1
                 self.prompts += 1
                 self._codex_req_start = ts
@@ -3426,9 +3461,7 @@ class SessionState:
                 info = payload.get('info') if isinstance(payload.get('info'), dict) else {}
                 win = _safe_int(info.get('model_context_window'))
                 if win:
-                    self.context_window = win
-                    self._explicit_context_window = True
-                    self.context_window_source = 'log'
+                    self._set_explicit_context_window(win, 'log')
                 total_u = info.get('total_token_usage') if isinstance(info.get('total_token_usage'), dict) else {}
                 last_u = info.get('last_token_usage') if isinstance(info.get('last_token_usage'), dict) else {}
                 has_total = bool(total_u and ('input_tokens' in total_u or 'output_tokens' in total_u))
@@ -3959,9 +3992,7 @@ class SessionState:
             if cfg.get('contextWindow'):
                 win = _safe_int(cfg['contextWindow'])
                 if win:
-                    self.context_window = win
-                    self._explicit_context_window = True
-                    self.context_window_source = 'log'
+                    self._set_explicit_context_window(win, 'log')
             if cfg.get('reasoningEffort'):
                 self.effort = str(cfg['reasoningEffort'])
             if cfg.get('temperature') is not None:
@@ -4458,6 +4489,13 @@ class SessionState:
                 self._ctx_store.record_compaction(self.adapter.key, self.model, self._observed_compact_ceiling, observed_at=self._last_compaction_at or now)
             if self._observed_error_window:
                 self._ctx_store.record_error_limit(self.adapter.key, self.model, self._observed_error_window, observed_at=self.last_error_ts or now)
+        if (self._explicit_context_window and self._explicit_window_model and self.model
+                and self.model.lower() != self._explicit_window_model.lower()):
+            self._explicit_context_window = False
+            self._explicit_window_model = ''
+            self.context_window = None
+            self.context_window_source = 'unknown'
+            self.context_ratio = None
         if not self._explicit_context_window:
             if self.model and self.model != self._last_model_for_window:
                 if self._last_model_for_window:
