@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 
+import fingerprint_diff as Diff
 import fingerprint_evidence as E
 import fingerprint_events as Events
 import fingerprint_guide as G
@@ -1030,6 +1031,8 @@ def request(state, operation, payload):
     try:
         if operation == 'event':
             return Events.handle(state, owner, payload)
+        if operation == 'diff':
+            return Diff.build_diff(owner, payload)
         if operation == 'plan':
             return _issue(state, owner, payload)
         if operation == 'run':

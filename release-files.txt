@@ -274,6 +274,7 @@ runtime app/fingerprint_analysis.py
 runtime app/fingerprint_budget.py
 runtime app/fingerprint_cli.py
 runtime app/fingerprint_desktop.py
+runtime app/fingerprint_diff.py
 runtime app/fingerprint_evidence.py
 runtime app/fingerprint_events.py
 runtime app/fingerprint_guide.py
@@ -295,6 +296,7 @@ source tests_service_algorithms.py
 source tests_service_api.py
 source tests_service_channels.py
 source tests_service_controls.py
+source tests_service_diff.py
 source tests_service_events.py
 source tests_service_execution.py
 source tests_service_foundations.py
