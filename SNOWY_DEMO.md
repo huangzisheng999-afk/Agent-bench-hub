@@ -1,4 +1,4 @@
-# Agent Bench · 极简动漫雪落 / Agent Bench 1.2.3 · Snowy Demo
+# Agent Bench · 极简动漫雪落 / Agent Bench 1.3.0 · Snowy Demo
 
 Windows 10/11 x64 运行版。便携版/安装包已内置 Python 3.14 x64 运行时；从源码运行需要 Python 3.14 x64 与 Microsoft Edge WebView2 Runtime。解压到新的可写目录；不要在压缩包中直接运行。
 
@@ -17,4 +17,4 @@ PowerShell 等价步骤：
 
 开发者验证（完整源码包）：另装 Node.js 24 和 Edge；先运行 `host\build.ps1` 编译本地 WebView2 宿主，再用 `.venv` 解释器安装 `-r requirements-dev.txt` 并运行 `python verify_offline.py`。`python tools/build_installer.py --with-embedded-python` 可构建内置 Python 3.14 运行时的 Windows 安装包，不会复制用户配置。
 
-模型匹配为基于参考样本的辅助判断，不是身份保证。六题少于四题有效或数列重复不能确认，部分有效仅供复核；越界信号禁止确认及快照。报告用 `verify_report.py` 在本地校验。内置资料说明见 `app/data`。
+模型匹配为基于参考样本的辅助判断，不是供应商官方身份认证。从监控异常跳转至模型指纹默认落入被动监控视图（零自动推理），首次主动核查多候选渠道须显式确认，执行前校验单次授权与计划变更（`planDiff`），断连与刷新后自动回查结果且绝不自动重跑；差异解释区分 `comparable` / `reference_only` / `insufficient_evidence`（不可比不算退化）。六题少于四题有效或数列重复不能确认，部分有效仅供复核；越界信号禁止确认及快照。报告可在界面或通过 `verify_report.py` 在本地完成 L1 / L2 / 可选 L3 复核（本机无 L4 第三方采集证明）。内置资料说明见 `app/data`。

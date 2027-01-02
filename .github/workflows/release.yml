@@ -14,7 +14,7 @@ permissions:
   contents: write
 env:
   PYTHONUTF8: '1'
-  APP_VERSION: '1.2.3'
+  APP_VERSION: '1.3.0'
 jobs:
   windows-build:
     runs-on: windows-latest
@@ -210,7 +210,7 @@ jobs:
 
   publish-release:
     # Public release gate:
-    # 1. Requires exact tag refs/tags/v<APP_VERSION> (prerelease tags like v1.2.3-rc1 never match).
+    # 1. Requires exact tag refs/tags/v<APP_VERSION> (prerelease tags like v1.3.0-rc1 never match).
     # 2. Protected by GitHub Environment 'release' (configure required reviewers for manual GO/NO-GO approval).
     needs: [windows-build, clean-user-e2e]
     if: github.event_name == 'push' && needs.windows-build.outputs.publish_allowed == 'true' && github.ref == format('refs/tags/v{0}', needs.windows-build.outputs.release_version)
