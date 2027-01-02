@@ -8,6 +8,7 @@ import threading
 import time
 
 import fingerprint_evidence as E
+import fingerprint_events as Events
 import fingerprint_guide as G
 import fingerprint_history as H
 import fingerprint_merge as M
@@ -213,6 +214,8 @@ def _execute(state,owner,payload):
 def request(state,operation,payload):
     owner=state.model_identifier
     try:
+        if operation=='event':
+            return Events.handle(state,owner,payload)
         if operation=='plan':
             return _issue(state,owner,payload)
         if operation=='run':
