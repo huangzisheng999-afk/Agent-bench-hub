@@ -1845,7 +1845,15 @@
     toast(`已带入 ${row.agent}${mName?' · '+mName:''}，已预览预算，确认后才会发起请求。`);
   }
 
-  function focusAgent(){
+  function focusAgent(target){
+    const S=window.BenchFingerprintState;
+    if(S&&target){
+      const cur=S.getState().activeEvent;
+      const incoming=S.normalizeFocusTarget(target);
+      if(incoming&&(!cur||cur.eventRef?.eventId!==incoming.eventRef?.eventId||cur.eventRef?.agentKey!==incoming.eventRef?.agentKey||cur.eventRef?.channelHint!==incoming.eventRef?.channelHint)){
+        S.setEvent(incoming);
+      }
+    }
     selectView('passive');
   }
 
