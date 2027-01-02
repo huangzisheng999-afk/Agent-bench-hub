@@ -214,6 +214,14 @@ class BenchBackendState:
         self._ident_cancel = threading.Event()
         self._service_plans={}
         self._service_guides={}
+        from collections import OrderedDict as _OrderedDict
+        self._plan_summaries = _OrderedDict()
+        self._invalidated_plans = _OrderedDict()
+        self._attempt_dedup = {}
+        self._catalog_counter = {'count': 0, 'lastFetchedAt': None}
+        self._active_service_meter = None
+        self._active_service_meta = None
+        self._last_fp_completed = None
         self._specific_cancel = threading.Event()
         self._fp_progress: dict[str, Any] = {'active': False}
         from fingerprint_service import ModelCatalog
@@ -1078,8 +1086,8 @@ class BenchBackendState:
         overview['specificInflight'] = self._specific_inflight
         overview['modelProfiles'] = self.MP.list_profiles(overrides_path=self._profile_overrides_path())
         overview['specificScenarios'] = list(self.SP.SIM_SCENARIOS)
-        with self._lock:
-            overview['progress'] = dict(self._fp_progress)
+        import fingerprint_service as _fs
+        overview['progress'] = _fs.progress_snapshot(self)
         ident_payload = self.model_identifier.build_payload()
         overview['identification'] = ident_payload
         overview['desktopHarvest'] = self.desktop_harvest.snapshot()
@@ -1099,7 +1107,24 @@ class BenchBackendState:
         overview['refreshClock'] = self._last_refresh_clock
         return overview
 
-    def _begin_fp_progress(self, kind: str, mode: str, eta_info: dict[str, Any]) -> float:
+    def _invalidate_service_plans(self, reason_code: str, label: str) -> None:
+        from datetime import datetime as _dt
+        now_iso = _dt.now().astimezone().isoformat(timespec='seconds')
+        with self._lock:
+            if self._service_plans:
+                for _, entry in list(self._service_plans.items()):
+                    pid = entry[0]
+                    self._invalidated_plans[pid] = {
+                        'code': reason_code,
+                        'label': label,
+                        'at': now_iso,
+                    }
+                    self._invalidated_plans.move_to_end(pid)
+                while len(self._invalidated_plans) > 64:
+                    self._invalidated_plans.popitem(last=False)
+                self._service_plans.clear()
+
+    def _begin_fp_progress(self, kind: str, mode: str, eta_info: dict[str, Any], extra: dict[str, Any] | None = None) -> float:
         started_mono = time.monotonic()
         now_ts = time.time()
         est_sec = int(eta_info.get('typicalSec') or 15)
@@ -1117,6 +1142,8 @@ class BenchBackendState:
             'etaRangeText': eta_info.get('rangeText') or '',
             'estimatedFinishClock': time.strftime('%H:%M:%S', time.localtime(now_ts + est_sec)),
         }
+        if extra:
+            snap.update(extra)
         with self._lock:
             self._fp_progress = snap
         self.broadcast({'type': 'fingerprint_progress', 'progress': dict(snap)})
@@ -1135,6 +1162,20 @@ class BenchBackendState:
             eta_sec = max(1, int(round(max(0.0, initial_est_sec - elapsed))))
         now_ts = time.time()
         with self._lock:
+            meter = self._active_service_meter
+            meta = dict(self._active_service_meta) if isinstance(self._active_service_meta, dict) else None
+            cat_count = int(self._catalog_counter.get('count') or 0)
+            cancelling = bool(self._ident_cancel.is_set())
+        accounting = None
+        if meter is not None and meta is not None:
+            import fingerprint_service as _fs
+            accounting = _fs.derive_accounting(
+                meter.snapshot(),
+                plan=meta['_plan'],
+                catalog_requests=cat_count,
+                cost_status=meta['costStatus'],
+            )
+        with self._lock:
             snap = dict(self._fp_progress)
             snap.update({
                 'active': True,
@@ -1146,18 +1187,33 @@ class BenchBackendState:
                 'etaSec': eta_sec,
                 'estimatedFinishClock': time.strftime('%H:%M:%S', time.localtime(now_ts + eta_sec)),
             })
+            if accounting is not None:
+                snap['accounting'] = accounting
+                snap['cancelling'] = cancelling
             self._fp_progress = snap
         self.broadcast({'type': 'fingerprint_progress', 'progress': dict(snap)})
 
-    def _end_fp_progress(self) -> None:
+    def _end_fp_progress(self, last_completed: dict[str, Any] | None = None) -> None:
         with self._lock:
             self._fp_progress = {'active': False}
-        self.broadcast({'type': 'fingerprint_progress', 'progress': {'active': False}})
+            if last_completed is not None:
+                self._last_fp_completed = (dict(last_completed), time.monotonic() + 900.0)
+                payload = {'active': False, 'lastCompleted': dict(last_completed)}
+            else:
+                payload = {'active': False}
+        self.broadcast({'type': 'fingerprint_progress', 'progress': payload})
 
     def cancel_active_fingerprint(self) -> dict[str, Any]:
         self._probe_cancel.set()
         self._ident_cancel.set()
         self._specific_cancel.set()
+        snap_to_broadcast = None
+        with self._lock:
+            if self._fp_progress.get('active'):
+                self._fp_progress['cancelling'] = True
+                snap_to_broadcast = dict(self._fp_progress)
+        if snap_to_broadcast is not None:
+            self.broadcast({'type': 'fingerprint_progress', 'progress': snap_to_broadcast})
         return {
             'ok': True,
             'probeInflight': self._probe_inflight,
@@ -2681,6 +2737,8 @@ def create_app(state: BenchBackendState) -> FastAPI:
         import fingerprint_service
         try:
             result=await asyncio.to_thread(fingerprint_service.request,state,operation,payload)
+        except fingerprint_service.ServiceError as exc:
+            return JSONResponse(status_code=exc.status_code,content=exc.body(),headers={'Cache-Control':'no-store'})
         except (ValueError,TypeError,KeyError,IndexError,AttributeError,ArithmeticError) as exc:
             detail=fingerprint_service.public_error(exc)
             raise HTTPException(status_code=422,detail=detail) from None
@@ -2732,8 +2790,7 @@ def create_app(state: BenchBackendState) -> FastAPI:
             result = provider_presets.custom_settings(payload, live=state.use_live_host and not state.is_capture)
             if str(payload.get('action','')).strip().lower() in ('save','delete'):
                 # An edit followed by a rollback must not revive an old approval.
-                with state._lock:
-                    state._service_plans.clear()
+                state._invalidate_service_plans('provider_changed', '服务商配置已更新或删除，原授权已失效')
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
@@ -2779,10 +2836,23 @@ def create_app(state: BenchBackendState) -> FastAPI:
             raw_meta = res.get('modelMetadata') if isinstance(res.get('modelMetadata'), dict) else {}
             filtered_meta = {m: raw_meta[m] for m in result['models'] if isinstance(raw_meta.get(m), dict)}
             result['modelMetadata'] = filtered_meta
-            if not state.model_catalog.finish(fetch, None if result.get('simulated') else filtered_meta):
+            accepted, catalog_changed = state.model_catalog.finish_checked(
+                fetch,
+                None if result.get('simulated') else filtered_meta,
+                model_ids=result['models'],
+            )
+            if not accepted:
                 raise ValueError('模型目录已被更新，请重新确认')
             if not result.get('simulated'):
                 result['catalogId'] = fetch[1]
+                from datetime import datetime as _dt
+                with state._lock:
+                    state._catalog_counter['count'] = int(state._catalog_counter.get('count') or 0) + max(
+                        1, int(result.get('attempts') or 1)
+                    )
+                    state._catalog_counter['lastFetchedAt'] = _dt.now().astimezone().isoformat(timespec='seconds')
+                if catalog_changed:
+                    state._invalidate_service_plans('catalog_changed', '模型目录已刷新并发生变化，原授权已失效')
             fetch = None
         except TimeoutError:
             if ctx_scope_kwargs is not None:
@@ -2900,6 +2970,7 @@ def create_app(state: BenchBackendState) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+        state._invalidate_service_plans('reference_changed', '参考库已更新，原授权已失效')
         return JSONResponse({**res, 'overview': state.build_fingerprint_payload()}, headers={'Cache-Control': 'no-store'})
 
     @api.post('/api/fingerprint/bank/rollback')
@@ -2909,6 +2980,7 @@ def create_app(state: BenchBackendState) -> FastAPI:
             res = state.model_identifier.rollback_dubias_bank()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        state._invalidate_service_plans('reference_changed', '参考库已回退，原授权已失效')
         return JSONResponse({**res, 'overview': state.build_fingerprint_payload()}, headers={'Cache-Control': 'no-store'})
 
     @api.get('/api/fingerprint/groups')
@@ -3058,6 +3130,7 @@ def create_app(state: BenchBackendState) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        state._invalidate_service_plans('profile_changed', '模型能力画像覆盖已修改，原授权已失效')
         overview = state.build_fingerprint_payload()
         return JSONResponse({'override': saved, 'overview': overview}, headers={'Cache-Control': 'no-store'})
 

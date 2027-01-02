@@ -148,13 +148,31 @@ def test_loopback_partial_progress_inflight_cancel_no_more_sends(backend,monkeyp
             assert entered.wait(10)
             status=post(c,'progress')['progress']
             assert status['active'] and status['kind']=='service' and status['completed']==0
+            assert status['planId']==p['planId'] and status['model']==MODEL and status['source']=='loopback'
+            assert status['intent']=='new' and status['parentId']=='' and status['runId'].startswith('audit-')
+            assert status['cancelling'] is False
+            acc=status['accounting']
+            assert acc['limit']==status['total'] and acc['dispatched']==1 and acc['inFlight']==1
+            assert acc['succeeded']==0 and acc['notDispatched']==acc['limit']-1
+            assert acc['costStatus']=='unknown_price' and acc['estimatedCost'] is None
             post(c,'run',issue(c),status=422)
             assert c.post('/api/fingerprint/cancel',headers=HEAD,json={}).json()['identInflight']
+            assert post(c,'progress')['progress']['cancelling'] is True
         finally:
             go.set()
-        doc=future.result(timeout=15)['report']
+        run_res=future.result(timeout=15)
+        doc=run_res['report']
+        rcpt=run_res['receipt']
+        assert rcpt['dispatched']==1 and rcpt['inFlight']==0 and rcpt['stop']=='cancelled'
+        assert rcpt['costStatus']=='unknown_price' and rcpt['estimatedCost'] is None
+        assert rcpt['cliProviderRequestsUnknown'] is False
     assert doc['result']['status']=='cancelled' and len(calls)==doc['evidence']['ledger']['attempts']==1
-    assert not state._ident_inflight and post(c,'progress')['progress']=={'active':False}
+    prog_after=post(c,'progress')['progress']
+    assert not state._ident_inflight and prog_after['active'] is False
+    lc=prog_after['lastCompleted']
+    assert lc['planId']==p['planId'] and lc['reportId']==doc['evidence']['id'] and lc['rootId']==doc['evidence']['id']
+    assert lc['status']=='cancelled' and lc['stop']=='cancelled' and lc['recoverableFromHistory'] is True
+    assert lc['accounting']['dispatched']==1 and lc['accounting']['inFlight']==0
     assert V.verify(doc)['L2']
 
 
@@ -229,3 +247,93 @@ def test_installed_offline_disables_all_channels(backend,monkeypatch):
     for mode in ('http','cli','desktop'):
         post(c,'plan',dict(DEMO,mode=mode),status=422)
     assert post(c,'history')['total']>=0
+
+
+def test_b03_plan_meta_cost_meta_five_states_catalog_counter_and_plan_diff(backend,monkeypatch):
+    from datetime import datetime
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    c,state=backend
+
+    # 1) local_free (simulation demo & desktop)
+    p_demo=post(c,'plan',DEMO)
+    assert p_demo['planMeta']['ttlSeconds']==900 and p_demo['planMeta']['singleUse'] is True
+    assert datetime.fromisoformat(p_demo['planMeta']['expiresAt'])>datetime.fromisoformat(p_demo['planMeta']['issuedAt'])
+    assert p_demo['costMeta']['status']=='local_free' and p_demo['costMeta']['priceKnown'] is True
+    assert p_demo['planDiff']=={'changed':False,'previousPlanId':None,'reasons':[]}
+    assert p_demo['catalogCounter']['catalogInferenceRequests']==0
+
+    # eventId and previousPlanId MUST NOT enter plan or alter planId
+    p_same=post(c,'plan',dict(DEMO,previousPlanId=p_demo['plan']['planId'],eventId='evt-'+'a'*24))
+    assert p_same['plan']['planId']==p_demo['plan']['planId']
+    assert 'eventId' not in p_same['plan'] and 'previousPlanId' not in p_same['plan']
+    assert p_same['planDiff']=={'changed':False,'previousPlanId':p_demo['plan']['planId'],'reasons':[]}
+
+    p_desk=post(c,'plan',dict(mode='desktop',client='other',model='gpt-6.3-astra',preset='quick',identity=False,media=True,selectedProbes=['image']))
+    assert p_desk['costMeta']['status']=='local_free'
+
+    # 2) unknown_price (loopback HTTP without price) -> NEVER local_free
+    p_unk=post(c,'plan',dict(model=MODEL,endpoint=LOCAL,preset='quick',identity=False,reasoning=True))
+    assert p_unk['costMeta']['status']=='unknown_price' and p_unk['costMeta']['priceKnown'] is False
+    assert p_unk['costMeta']['estimatedCost'] is None
+
+    # 3) estimated (loopback HTTP with input/output prices and no media)
+    p_est=post(c,'plan',dict(model=MODEL,endpoint=LOCAL,preset='quick',identity=False,reasoning=True,inputPrice=2.0,outputPrice=8.0))
+    assert p_est['costMeta']['status']=='estimated' and p_est['costMeta']['priceKnown'] is True
+    assert p_est['costMeta']['estimatedCost'] is not None and p_est['costMeta']['estimatedCost']>0
+
+    # 4) unmetered_modality (loopback HTTP with media enabled even if prices supplied)
+    p_media=post(c,'plan',dict(model='gpt-6.3-astra',endpoint=LOCAL,preset='quick',identity=False,media=True,selectedProbes=['image'],inputPrice=2.0,outputPrice=8.0))
+    assert p_media['costMeta']['status']=='unmetered_modality' and p_media['costMeta']['priceKnown'] is False
+    assert p_media['costMeta']['estimatedCost'] is None
+
+    # 5) host_unobservable (CLI mode) -> NEVER local_free
+    p_cli=post(c,'plan',dict(mode='cli',cliAgent='codex',model=MODEL,preset='quick'))
+    assert p_cli['costMeta']['status']=='host_unobservable' and p_cli['costMeta']['priceKnown'] is False
+    assert p_cli['costMeta']['estimatedCost'] is None
+
+    # 6) planDiff reports structured reasons when budget/model/protocol changes
+    p_diff=post(c,'plan',dict(model=ALT,endpoint=LOCAL,protocol='responses',preset='quick',identity=False,reasoning=True,maxRequests=2,previousPlanId=p_unk['plan']['planId']))
+    assert p_diff['planDiff']['changed'] is True
+    assert p_diff['planDiff']['previousPlanId']==p_unk['plan']['planId']
+    codes={r['code'] for r in p_diff['planDiff']['reasons']}
+    assert {'model_changed','protocol_changed','budget_changed'}<=codes
+
+    # 7) catalogCounter increments on successful /api/fingerprint/models while inference stays 0
+    before_cat=p_diff['catalogCounter']['sessionCatalogRequests']
+    class ModelsStub(BaseHTTPRequestHandler):
+        def log_message(self,*a): pass
+        def do_GET(self):
+            body=json.dumps({'data':[{'id':MODEL,'context_length':128000}]}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    with ThreadingHTTPServer(('127.0.0.1',0),ModelsStub) as srv:
+        th=threading.Thread(target=srv.serve_forever,daemon=True)
+        th.start()
+        try:
+            ep=f'http://127.0.0.1:{srv.server_port}/v1'
+            r=c.post('/api/fingerprint/models',headers=HEAD,json={'protocol':'openai','endpoint':ep,'apiKey':''})
+            assert r.status_code==200 and r.json()['inference']==0
+            after_plan=post(c,'plan',dict(model=MODEL,endpoint=ep,preset='quick',identity=False,reasoning=True))
+            assert after_plan['catalogCounter']['sessionCatalogRequests']==before_cat+1
+            assert after_plan['catalogCounter']['catalogInferenceRequests']==0
+            assert after_plan['catalogCounter']['lastCatalogFetchedAt'] is not None
+        finally:
+            srv.shutdown()
+            th.join(3)
+
+
+def test_b03_word_compare_and_word_enroll_aliases_preserve_sha256_boundary(backend,report):
+    c,_=backend
+    rid=report['evidence']['id']
+    # Must NOT fail with '不支持的审计操作'; must enforce sha256 check
+    bad_cmp=post(c,'word-compare',{'id':rid,'sha256':'wrong-digest'},status=422)
+    assert '不支持的审计操作' not in bad_cmp['detail'] and '摘要' in bad_cmp['detail']
+    bad_enr=post(c,'word-enroll',{'id':rid,'sha256':'wrong-digest','confirm':True},status=422)
+    assert '不支持的审计操作' not in bad_enr['detail'] and '摘要' in bad_enr['detail']
+    no_confirm=post(c,'word-enroll',{'id':rid,'sha256':report['sha256']},status=422)
+    assert '不支持的审计操作' not in no_confirm['detail'] and '确认' in no_confirm['detail']

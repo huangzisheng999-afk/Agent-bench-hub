@@ -458,3 +458,172 @@ def test_https_proxy_tunnel_preserves_tls_timeout_and_wire_state(monkeypatch):
     finally:
         done.set()
         thread.join(2.0)
+
+
+def test_b03_five_invalidation_triggers_return_422_plan_diff_and_zero_outbound(backend, tmp_path, monkeypatch):
+    """All 5 invalidation triggers (custom save/delete, models catalog change, bank update/rollback,
+    profiles override) invalidate old authorizations and return 422 + structured planDiff with 0 outbound calls."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+    import time
+
+    client, state = backend
+    HEAD = {'X-Bench-Fingerprint': '1'}
+    outbound = []
+    monkeypatch.setattr(PB, '_http_call', lambda **kw: outbound.append(kw) or {'text': 'OK'})
+    monkeypatch.setattr(providers, 'STORE_PATH', tmp_path / 'providers.json')
+    for method in ('_vault_read', '_vault_write', '_vault_delete'):
+        monkeypatch.setattr(providers, method, lambda *a: pytest.fail('unexpected keychain access'))
+
+    # 1) custom save & delete -> provider_changed
+    monkeypatch.setattr(state, 'use_live_host', True)
+    monkeypatch.setattr(state, 'is_capture', False)
+    r_save = client.post('/api/fingerprint/custom', headers=HEAD, json={
+        'action': 'save', 'name': 'Test Node', 'endpoint': 'http://127.0.0.1:19901/v1',
+    })
+    assert r_save.status_code == 200
+    pid = r_save.json()['profile']['id']
+    params_live = dict(mode='http', protocol='openai', providerId=pid, model=MODEL,
+                       preset='quick', identity=False, reasoning=True, maxRequests=1)
+    g1 = issue(client, params_live)
+    # Edit provider -> invalidates g1
+    r_save2 = client.post('/api/fingerprint/custom', headers=HEAD, json={
+        'action': 'save', 'id': pid, 'name': 'Test Node v2', 'endpoint': 'http://127.0.0.1:19902/v1',
+    })
+    assert r_save2.status_code == 200
+    pid2 = r_save2.json()['profile']['id']
+    err1 = post(client, 'run', g1, status=422)
+    assert err1['code'] == 'authorization_invalidated'
+    assert 'provider_changed' in err1['reasonCodes']
+    assert err1['planDiff']['changed'] is True and err1['planDiff']['reasons']
+    assert isinstance(err1['detail'], str) and err1['detail']
+
+    g1b = issue(client, dict(params_live, providerId=pid2))
+    assert client.post('/api/fingerprint/custom', headers=HEAD, json={'action': 'delete', 'id': pid2}).status_code == 200
+    err1b = post(client, 'run', g1b, status=422)
+    assert err1b['code'] == 'authorization_invalidated'
+    assert 'provider_changed' in err1b['reasonCodes']
+
+    # Back to capture loopback mode for catalog / bank / profile tests
+    monkeypatch.setattr(state, 'use_live_host', False)
+    monkeypatch.setattr(state, 'is_capture', True)
+
+    # 2) models catalog change -> catalog_changed
+    cat_mode = {'audio': True}
+    class CatalogSrv(BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            mods = ['text', 'image', 'audio', 'file'] if cat_mode['audio'] else ['text', 'image']
+            body = json.dumps({'data': [{'id': 'gpt-6.3-astra', 'input_modalities': mods}]}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    with ThreadingHTTPServer(('127.0.0.1', 0), CatalogSrv) as srv:
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            ep = f'http://127.0.0.1:{srv.server_port}/v1'
+            assert client.post('/api/fingerprint/models', headers=HEAD, json={'protocol': 'openai', 'endpoint': ep}).status_code == 200
+            p_cat = dict(mode='http', protocol='openai', endpoint=ep, model='gpt-6.3-astra',
+                         preset='quick', identity=False, media=True)
+            g2 = issue(client, p_cat)
+            cat_mode['audio'] = False
+            assert client.post('/api/fingerprint/models', headers=HEAD, json={'protocol': 'openai', 'endpoint': ep}).status_code == 200
+            err2 = post(client, 'run', g2, status=422)
+            assert err2['code'] == 'authorization_invalidated'
+            assert 'catalog_changed' in err2['reasonCodes']
+            assert err2['planDiff']['changed'] is True
+        finally:
+            srv.shutdown()
+            th.join(3)
+
+    # 3) bank/update -> reference_changed
+    monkeypatch.setattr(state.model_identifier, 'update_dubias_bank', lambda **kw: {'ok': True, 'updated': True})
+    p_loop = dict(mode='http', endpoint=LOCAL, model=MODEL, preset='quick', identity=False, reasoning=True)
+    g3 = issue(client, p_loop)
+    assert client.post('/api/fingerprint/bank/update', headers=HEAD, json={}).status_code == 200
+    err3 = post(client, 'run', g3, status=422)
+    assert err3['code'] == 'authorization_invalidated'
+    assert 'reference_changed' in err3['reasonCodes']
+    assert err3['planDiff']['changed'] is True
+
+    # 4) bank/rollback -> reference_changed
+    monkeypatch.setattr(state.model_identifier, 'rollback_dubias_bank', lambda: {'ok': True, 'rolledBack': True})
+    g4 = issue(client, p_loop)
+    assert client.post('/api/fingerprint/bank/rollback', headers=HEAD, json={}).status_code == 200
+    err4 = post(client, 'run', g4, status=422)
+    assert err4['code'] == 'authorization_invalidated'
+    assert 'reference_changed' in err4['reasonCodes']
+
+    # 5) profiles/override -> profile_changed
+    g5 = issue(client, dict(mode='http', endpoint=LOCAL, model='gpt-6.3-astra', preset='quick', identity=False, media=True))
+    ov_res = client.post('/api/fingerprint/profiles/override', headers=HEAD, json={
+        'profileId': 'gpt-6.3-astra', 'disabledProbes': ['audio'],
+    })
+    assert ov_res.status_code == 200
+    err5 = post(client, 'run', g5, status=422)
+    assert err5['code'] == 'authorization_invalidated'
+    assert 'profile_changed' in err5['reasonCodes']
+
+    # 6) plan_drifted when payload changes after plan issue
+    g6 = issue(client, p_loop)
+    err6 = post(client, 'run', dict(g6, maxRequests=1), status=422)
+    assert err6['code'] == 'plan_drifted'
+    assert 'budget_changed' in err6['reasonCodes']
+    assert err6['planDiff']['changed'] is True
+
+    assert outbound == []
+
+
+def test_b03_duplicate_client_attempt_id_dedup_and_last_completed_ttl(backend, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import time
+
+    client, state = backend
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_call(**kw):
+        calls.append(kw['model'])
+        entered.set()
+        release.wait(10)
+        return dict(text='OK', promptTokens=10, completionTokens=2)
+
+    monkeypatch.setattr(PB, '_http_call', slow_call)
+    p = issue(client, dict(mode='http', endpoint=LOCAL, model=MODEL, preset='quick',
+                           identity=False, reasoning=True, maxRequests=1, concurrency=1))
+    attempt_id = 'attempt-dedup-test-001'
+    req_payload = dict(p, clientAttemptId=attempt_id)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(post, client, 'run', req_payload)
+        try:
+            assert entered.wait(10)
+            dup_inflight = post(client, 'run', req_payload, status=409)
+            assert dup_inflight['code'] == 'duplicate_submit'
+            assert dup_inflight['progress']['active'] is True
+        finally:
+            release.set()
+        first_res = fut.result(timeout=15)
+
+    assert len(calls) == 1
+    rid = first_res['report']['evidence']['id']
+    # Sequential duplicate submit within 120s must ALSO return duplicate_submit without rerunning
+    dup_after = post(client, 'run', req_payload, status=409)
+    assert dup_after['code'] == 'duplicate_submit'
+    assert dup_after['reportId'] == rid
+    assert len(calls) == 1
+
+    # lastCompleted is retained for 15 minutes and disappears after expiry
+    prog = post(client, 'progress')['progress']
+    assert prog['active'] is False and prog['lastCompleted']['reportId'] == rid
+    with state._lock:
+        lc_obj, _ = state._last_fp_completed
+        state._last_fp_completed = (lc_obj, time.monotonic() - 1.0)
+    prog_expired = post(client, 'progress')['progress']
+    assert prog_expired == {'active': False}
+

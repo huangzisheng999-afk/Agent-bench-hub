@@ -665,3 +665,103 @@ def test_cross_protocol_reply_cannot_retain_calibrated_status(owner):
     raw['ledger']['entries'][1]['protocolMismatch']=True
     s=A.samples(raw,d['result']['context'],[])[1]
     assert not s['independent'] and s['grade']=='B' and 'protocolMismatch' in s['reasons']
+
+
+def test_b03_three_http_protocols_cli_desktop_cancel_accounting_and_last_completed(server, monkeypatch):
+    """Verify 3 HTTP protocol stubs (openai/responses/anthropic) + simulated CLI + desktop guide
+    with cancellation in-flight accounting, unknown price, progress.accounting, and lastCompleted."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi.testclient import TestClient
+    import backend_server as BS
+
+    endpoint, srv, calls = server
+    HEAD = {'X-Bench-Fingerprint': '1'}
+    BASE = '/api/fingerprint/service/'
+
+    state = BS.BenchBackendState(use_live_host=False, is_capture=True, auto_weather=False, allow_geo_sync=False)
+    try:
+        with TestClient(BS.create_app(state)) as client:
+            def sp(op, body=None):
+                r = client.post(BASE + op, json=body or {}, headers=HEAD)
+                assert r.status_code == 200, r.text[:200]
+                return r.json()
+
+            # 1) 3 HTTP protocol stubs without price -> unknown_price, receipt + lastCompleted accurate
+            for protocol, reason in (('openai', 'stop'), ('responses', 'completed'), ('anthropic', 'end_turn')):
+                srv.reply = 200, dict(completion(protocol, reason), usage={'prompt_tokens': 15, 'completion_tokens': 5})
+                params = dict(mode='http', protocol=protocol, endpoint=endpoint, model=MODEL,
+                              preset='quick', identity=False, reasoning=True, maxRequests=2, concurrency=1)
+                planned = sp('plan', params)
+                assert planned['costMeta']['status'] == 'unknown_price'
+                res = sp('run', dict(params, planId=planned['plan']['planId'],
+                                     authorization=planned['authorization'], accept=True))
+                rcpt = res['receipt']
+                assert rcpt['dispatched'] == 2 and rcpt['succeeded'] == 2 and rcpt['invalid'] == 0
+                assert rcpt['inFlight'] == 0 and rcpt['notDispatched'] == 0
+                assert rcpt['costStatus'] == 'unknown_price' and rcpt['estimatedCost'] is None
+                assert rcpt['cliProviderRequestsUnknown'] is False
+                prog = sp('progress')['progress']
+                assert prog['active'] is False
+                lc = prog['lastCompleted']
+                assert lc['planId'] == planned['plan']['planId']
+                assert lc['reportId'] == res['report']['evidence']['id']
+                assert lc['accounting']['dispatched'] == 2 and lc['accounting']['costStatus'] == 'unknown_price'
+
+            # 2) HTTP cancellation while in-flight splits dispatched / succeeded / invalid / inFlight / notDispatched
+            entered, go = threading.Event(), threading.Event()
+            orig_http = PB._http_call
+            def slow_http(**kw):
+                entered.set()
+                go.wait(10)
+                return orig_http(**kw)
+            monkeypatch.setattr(PB, '_http_call', slow_http)
+            srv.reply = 200, completion('openai', 'stop')
+            params_c = dict(mode='http', protocol='openai', endpoint=endpoint, model=MODEL,
+                            preset='quick', identity=False, reasoning=True, maxRequests=4, concurrency=1)
+            pl_c = sp('plan', params_c)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(sp, 'run', dict(params_c, planId=pl_c['plan']['planId'],
+                                                  authorization=pl_c['authorization'], accept=True))
+                try:
+                    assert entered.wait(10)
+                    p_live = sp('progress')['progress']
+                    assert p_live['active'] is True and p_live['accounting']['inFlight'] == 1
+                    assert p_live['accounting']['notDispatched'] == 3
+                    assert client.post('/api/fingerprint/cancel', headers=HEAD, json={}).status_code == 200
+                    assert sp('progress')['progress']['cancelling'] is True
+                finally:
+                    go.set()
+                res_c = fut.result(timeout=15)
+            monkeypatch.setattr(PB, '_http_call', orig_http)
+            assert res_c['receipt']['dispatched'] == 1 and res_c['receipt']['notDispatched'] == 3
+            assert res_c['receipt']['inFlight'] == 0 and res_c['receipt']['stop'] == 'cancelled'
+            assert sp('progress')['progress']['lastCompleted']['stop'] == 'cancelled'
+
+            # 3) Simulated CLI -> host_unobservable & cliProviderRequestsUnknown=True (NEVER local_free)
+            monkeypatch.setattr(PB, '_cli_call', lambda **kw: dict(text='OK'))
+            monkeypatch.setattr(state, 'use_live_host', True)
+            monkeypatch.setattr(state, 'is_capture', False)
+            monkeypatch.setattr(PB, 'allowed_cli_agents', lambda: ('codex',))
+            params_cli = dict(mode='cli', cliAgent='codex', model=MODEL, preset='quick',
+                              identity=False, reasoning=True, maxRequests=1)
+            pl_cli = sp('plan', params_cli)
+            assert pl_cli['costMeta']['status'] == 'host_unobservable'
+            res_cli = sp('run', dict(params_cli, planId=pl_cli['plan']['planId'],
+                                     authorization=pl_cli['authorization'], accept=True))
+            assert res_cli['receipt']['costStatus'] == 'host_unobservable'
+            assert res_cli['receipt']['cliProviderRequestsUnknown'] is True
+            assert res_cli['receipt']['estimatedCost'] is None
+
+            # 4) Desktop guide -> local_free & guide+receipt returned cleanly
+            monkeypatch.setattr(state, 'use_live_host', False)
+            monkeypatch.setattr(state, 'is_capture', True)
+            params_desk = dict(mode='desktop', client='other', model='gpt-6.3-astra',
+                               preset='quick', identity=False, media=True, selectedProbes=['image'])
+            pl_d = sp('plan', params_desk)
+            assert pl_d['costMeta']['status'] == 'local_free'
+            res_d = sp('run', dict(params_desk, planId=pl_d['plan']['planId'],
+                                   authorization=pl_d['authorization'], accept=True))
+            assert 'guide' in res_d and res_d['receipt']['costStatus'] == 'local_free'
+            assert res_d['receipt']['dispatched'] == 0
+    finally:
+        state.stop()
