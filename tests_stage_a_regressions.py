@@ -1060,3 +1060,223 @@ def test_f4_hot_config_reload_64k_to_128k_matrix(tmp_path, monkeypatch):
     assert by_sid_restart['rollout-explicit-log']['context_window'] == 200000
     assert by_sid_restart['rollout-explicit-log']['context_window_source'] == 'log'
 
+
+# ===========================================================================
+# A06: Release tag gate, provenance manifest, dynamic runtime inventory & docs
+# ===========================================================================
+
+def test_a06_release_tag_gate_and_workflow_contract(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location('check_release_mod', ROOT / 'tools' / 'check_release.py')
+    assert spec and spec.loader
+    cr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cr)
+
+    # 1) Candidate verification via workflow_dispatch never publishes
+    cand = cr.verify_release_tag('refs/heads/main', '1.2.3', event_name='workflow_dispatch', workflow_version='1.2.3')
+    assert cand['ok'] is True and cand['channel'] == 'candidate' and cand['publishAllowed'] is False
+
+    # 2) Exact stable tag matches and enables publish
+    (tmp_path / 'RELEASE_NOTES_1.2.3.md').write_text('# Notes\n', encoding='utf-8')
+    pub = cr.verify_release_tag(
+        'refs/tags/v1.2.3', '1.2.3', event_name='push', workflow_version='1.2.3',
+        require_release_notes=True, root=tmp_path,
+    )
+    assert pub['ok'] is True and pub['channel'] == 'public' and pub['publishAllowed'] is True
+
+    # 3) Negative cases: prerelease tag, mismatched version tag, missing v prefix, workflow mismatch, missing notes
+    for bad_ref, ver, wf_ver in (
+        ('refs/tags/v1.2.3-rc1', '1.2.3', '1.2.3'),
+        ('refs/tags/v1.2.2', '1.2.3', '1.2.3'),
+        ('refs/tags/1.2.3', '1.2.3', '1.2.3'),
+        ('refs/heads/main', '1.2.3', '1.2.3'),
+        ('refs/tags/v1.2.3', '1.2.3', '1.2.2'),
+        ('refs/tags/v1.2.3-rc1', '1.2.3-rc1', '1.2.3-rc1'),
+    ):
+        with pytest.raises(ValueError):
+            cr.verify_release_tag(bad_ref, ver, event_name='push', workflow_version=wf_ver, root=tmp_path)
+
+    with pytest.raises(ValueError, match='RELEASE_NOTES_9.9.9.md'):
+        cr.verify_release_tag('refs/tags/v9.9.9', '9.9.9', event_name='push', workflow_version='9.9.9',
+                              require_release_notes=True, root=tmp_path)
+
+    # 4) Inspect .github/workflows/release.yml contract
+    wf = (ROOT / '.github' / 'workflows' / 'release.yml').read_text(encoding='utf-8')
+    assert "if: startsWith(github.ref, 'refs/tags/v')" not in wf
+    assert "github.ref == format('refs/tags/v{0}', env.APP_VERSION)" in wf
+    assert '--verify-release-tag' in wf
+    assert '--release-gate' in wf
+    assert 'provenance.json' in wf
+    assert 'environment:' in wf
+
+    # 5) Sync CONTRIBUTING.md reference bank count with tools/banks.json
+    banks = json.loads((ROOT / 'tools' / 'banks.json').read_text(encoding='utf-8'))
+    contrib = (ROOT / 'CONTRIBUTING.md').read_text(encoding='utf-8')
+    assert '9 份参考数据' not in contrib
+    assert f'{len(banks)} 份' in contrib
+
+
+def test_a06_dynamic_inventory_provenance_and_tamper_blocking(tmp_path):
+    import importlib.util
+    from zipfile import ZipFile
+
+    spec = importlib.util.spec_from_file_location('build_installer_a06', ROOT / 'tools' / 'build_installer.py')
+    assert spec and spec.loader
+    bi = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bi)
+
+    # Build a synthetic mini-repo with dynamic release-files.txt (NOT hardcoded 221)
+    repo = tmp_path / 'mini-repo'
+    runtime_files = {
+        'run_demo.py': b'print("ok")\n',
+        'backend_server.py': b'pass\n',
+        'app/agent_registry.py': b'pass\n',
+        'app/bench_core.py': b'pass\n',
+        'app/tls_http.py': b'pass\n',
+        'app/agent_discovery/__init__.py': b'pass\n',
+        'app/agent_discovery/resolver.py': b'pass\n',
+        'app/agent_discovery/validation.py': b'pass\n',
+        'app/agent_discovery/catalog.py': b'pass\n',
+        'app/extra_runtime_mod.py': b'# dynamic runtime module\n',
+        'web/index.html': b'<!doctype html>\n',
+        'web/app.js': b'// ok\n',
+        'web/discovery.js': b'// ok\n',
+        'requirements.txt': b'fastapi==0.1.0\n',
+        'constraints.txt': b'fastapi==0.1.0\n',
+        'version.py': b'APP_VERSION = "1.2.3"\n',
+        'app/data/sample_bank.json': b'{"ok":true}\n',
+    }
+    for rel, content in runtime_files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+    (repo / 'release-files.txt').write_text(
+        ''.join(f'runtime {rel}\n' for rel in sorted(runtime_files)),
+        encoding='utf-8',
+    )
+    (repo / 'tools').mkdir(exist_ok=True)
+    bank_sha = bi._sha256(repo / 'app/data/sample_bank.json')
+    (repo / 'tools' / 'banks.json').write_text(
+        json.dumps({'sample_bank.json': bank_sha}), encoding='utf-8',
+    )
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+
+    def _build_bundle(tag: str, *, omit: set[str] | None = None, tamper_content: dict[str, bytes] | None = None,
+                      corrupt_exe: bool = False, bad_sums: bool = False, leak_prov_path: bool = False):
+        omit = omit or set()
+        tamper_content = tamper_content or {}
+        d = out_dir / tag
+        d.mkdir(parents=True, exist_ok=True)
+        zip_path = d / 'AgentBench-1.2.3-win-x64.zip'
+        exe_path = d / 'AgentBench-Setup-1.2.3-win-x64.exe'
+        prov_path = d / 'AgentBench-1.2.3-provenance.json'
+        sums_path = d / 'SHA256SUMS.txt'
+
+        with ZipFile(zip_path, 'w') as zf:
+            manifest = {
+                'app': 'Agent Bench',
+                'version': '1.2.3',
+                'hasNativeHost': False,
+                'embeddedPython': False,
+                'runtimeExpectedCount': len(runtime_files),
+            }
+            zf.writestr('install-manifest.json', json.dumps(manifest))
+            for rel, content in sorted(runtime_files.items()):
+                if rel in omit:
+                    continue
+                zf.writestr(rel, tamper_content.get(rel, content))
+
+        zip_bytes = zip_path.read_bytes()
+        exe_path.write_bytes(b'MZ-STUB' + (b'REPLACED-BYTES' if corrupt_exe else zip_bytes))
+
+        with ZipFile(zip_path, 'r') as zf:
+            arc_count = len(zf.namelist())
+        prov = bi.build_provenance_manifest(
+            root=repo,
+            version='1.2.3',
+            built_at='2027-01-02T10:00:00+00:00',
+            include_host=False,
+            embedded_python=False,
+            setup_path=exe_path,
+            portable_path=zip_path,
+            archive_entry_count=arc_count,
+        )
+        if leak_prov_path:
+            prov['leakedNote'] = str(Path.home())
+        prov_path.write_text(json.dumps(prov, indent=2), encoding='utf-8')
+
+        sums_text = (
+            f"{'0' * 64 if bad_sums else bi._sha256(exe_path)}  {exe_path.name}\n"
+            f"{bi._sha256(zip_path)}  {zip_path.name}\n"
+            f"{bi._sha256(prov_path)}  {prov_path.name}\n"
+        )
+        sums_path.write_text(sums_text, encoding='utf-8')
+        return exe_path, zip_path, sums_path, prov_path
+
+    # Positive baseline: full dynamic inventory + embedded payload + provenance passes
+    exe_ok, zip_ok, sums_ok, prov_ok = _build_bundle('ok')
+    res = bi.verify_release_artifacts(
+        exe_ok, zip_ok, sums_ok,
+        expected_version='1.2.3',
+        require_embedded_python=False,
+        provenance_path=prov_ok,
+        verify_full_inventory=True,
+        source_root=repo,
+        verify_embedded_payload=True,
+    )
+    assert res['ok'] is True
+    assert res['runtimeExpectedCount'] == len(runtime_files)
+    prov_doc = json.loads(prov_ok.read_text(encoding='utf-8'))
+    assert prov_doc['inventory']['runtimeExpectedCount'] == len(runtime_files)
+    assert prov_doc['digests']['referenceBanks'] == {'app/data/sample_bank.json': bank_sha}
+    assert str(repo) not in prov_ok.read_text(encoding='utf-8')
+
+    # Negative 1: Missing one runtime file listed in release-files.txt -> BLOCKED
+    exe_m, zip_m, sums_m, prov_m = _build_bundle('missing-runtime', omit={'app/extra_runtime_mod.py'})
+    with pytest.raises(SystemExit, match='Missing runtime files from release-files.txt'):
+        bi.verify_release_artifacts(
+            exe_m, zip_m, sums_m,
+            expected_version='1.2.3', provenance_path=prov_m,
+            verify_full_inventory=True, source_root=repo, verify_embedded_payload=True,
+        )
+
+    # Negative 2: Runtime file byte tampered inside ZIP -> BLOCKED
+    exe_t, zip_t, sums_t, prov_t = _build_bundle('tampered-file', tamper_content={'app/extra_runtime_mod.py': b'# tampered\n'})
+    with pytest.raises(SystemExit, match='Runtime file byte mismatch'):
+        bi.verify_release_artifacts(
+            exe_t, zip_t, sums_t,
+            expected_version='1.2.3', provenance_path=prov_t,
+            verify_full_inventory=True, source_root=repo, verify_embedded_payload=True,
+        )
+
+    # Negative 3: Installer EXE replaced (no longer embeds portable ZIP) -> BLOCKED
+    exe_r, zip_r, sums_r, prov_r = _build_bundle('replaced-exe', corrupt_exe=True)
+    with pytest.raises(SystemExit, match='does not embed the exact portable ZIP'):
+        bi.verify_release_artifacts(
+            exe_r, zip_r, sums_r,
+            expected_version='1.2.3', provenance_path=prov_r,
+            verify_full_inventory=True, source_root=repo, verify_embedded_payload=True,
+        )
+
+    # Negative 4: SHA256SUMS mismatch -> BLOCKED
+    exe_s, zip_s, sums_s, prov_s = _build_bundle('bad-sums', bad_sums=True)
+    with pytest.raises(SystemExit, match='SHA256SUMS mismatch'):
+        bi.verify_release_artifacts(
+            exe_s, zip_s, sums_s,
+            expected_version='1.2.3', provenance_path=prov_s,
+            verify_full_inventory=True, source_root=repo, verify_embedded_payload=True,
+        )
+
+    # Negative 5: Host/private path leaked into provenance -> BLOCKED
+    exe_l, zip_l, sums_l, prov_l = _build_bundle('leak-prov', leak_prov_path=True)
+    with pytest.raises(SystemExit, match='leaked into provenance'):
+        bi.verify_release_artifacts(
+            exe_l, zip_l, sums_l,
+            expected_version='1.2.3', provenance_path=prov_l,
+            verify_full_inventory=True, source_root=repo, verify_embedded_payload=True,
+        )
+
+

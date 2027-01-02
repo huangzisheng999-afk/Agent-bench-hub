@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import struct
 import subprocess
@@ -67,6 +68,137 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _git_source_info(root: Path) -> dict[str, object]:
+    """Collect non-sensitive Git commit & clean-state metadata (no host paths)."""
+    if not (root / '.git').exists():
+        return {'gitCommit': None, 'gitShortCommit': None, 'gitDirty': None}
+    try:
+        commit = subprocess.check_output(
+            ['git', '--no-optional-locks', 'rev-parse', 'HEAD'],
+            cwd=str(root), text=True, stderr=subprocess.DEVNULL, timeout=10,
+        ).strip()
+        short_sha = subprocess.check_output(
+            ['git', '--no-optional-locks', 'rev-parse', '--short', 'HEAD'],
+            cwd=str(root), text=True, stderr=subprocess.DEVNULL, timeout=10,
+        ).strip()
+        porcelain = subprocess.check_output(
+            ['git', '--no-optional-locks', 'status', '--porcelain'],
+            cwd=str(root), text=True, stderr=subprocess.DEVNULL, timeout=10,
+        ).strip()
+        return {
+            'gitCommit': commit or None,
+            'gitShortCommit': short_sha or None,
+            'gitDirty': bool(porcelain),
+        }
+    except Exception:
+        return {'gitCommit': None, 'gitShortCommit': None, 'gitDirty': None}
+
+
+def _node_version_text() -> str | None:
+    node = shutil.which('node')
+    if not node:
+        return None
+    try:
+        out = subprocess.check_output([node, '--version'], text=True, stderr=subprocess.DEVNULL, timeout=10)
+        return out.strip() or None
+    except Exception:
+        return None
+
+
+def _collect_reference_digests(root: Path) -> tuple[str | None, dict[str, str]]:
+    banks_path = root / 'tools' / 'banks.json'
+    if not banks_path.is_file():
+        return None, {}
+    banks_sha = _sha256(banks_path)
+    try:
+        banks = json.loads(banks_path.read_text(encoding='utf-8'))
+    except Exception:
+        return banks_sha, {}
+    digests: dict[str, str] = {}
+    if isinstance(banks, dict):
+        for name in sorted(banks):
+            rel = f'app/data/{name}'
+            item = root / rel
+            if item.is_file():
+                digests[rel] = _sha256(item)
+    return banks_sha, digests
+
+
+def build_provenance_manifest(
+    *,
+    root: Path,
+    version: str,
+    built_at: str,
+    include_host: bool,
+    embedded_python: bool,
+    setup_path: Path,
+    portable_path: Path,
+    archive_entry_count: int,
+) -> dict[str, object]:
+    """Build a non-sensitive provenance record using strictly repo-relative paths."""
+    runtime_entries = list(release_files('runtime', root=root, include_host=include_host))
+    host_generated = [
+        name for name in runtime_entries
+        if name.startswith('host/') and name.lower().endswith(('.exe', '.dll'))
+    ]
+    runtime_inventory = [
+        {
+            'path': name,
+            'sha256': _sha256(root / name),
+            'bytes': (root / name).stat().st_size,
+        }
+        for name in sorted(runtime_entries)
+    ]
+    banks_sha, ref_banks = _collect_reference_digests(root)
+    req_path = root / 'requirements.txt'
+    cons_path = root / 'constraints.txt'
+    rf_path = root / 'release-files.txt'
+
+    return {
+        'schemaVersion': 1,
+        'app': APP_NAME,
+        'version': version,
+        'releaseRepo': RELEASE_REPO,
+        'builtAt': built_at,
+        'source': _git_source_info(root),
+        'toolchain': {
+            'platform': 'win-x64',
+            'pythonVersion': platform.python_version(),
+            'pythonArch': '64bit' if struct.calcsize('P') == 8 else '32bit',
+            'nodeVersion': _node_version_text(),
+            'hasNativeHost': bool(include_host),
+            'embeddedPython': bool(embedded_python),
+            'embeddedPythonVersion': EMBEDDED_PYTHON_VERSION if embedded_python else None,
+            'embeddedPythonSha256': EMBEDDED_PYTHON_SHA256 if embedded_python else None,
+        },
+        'digests': {
+            'requirementsTxtSha256': _sha256(req_path) if req_path.is_file() else None,
+            'constraintsTxtSha256': _sha256(cons_path) if cons_path.is_file() else None,
+            'releaseFilesTxtSha256': _sha256(rf_path) if rf_path.is_file() else None,
+            'banksJsonSha256': banks_sha,
+            'referenceBanks': ref_banks,
+        },
+        'inventory': {
+            'runtimeExpectedCount': len(runtime_entries),
+            'hostGeneratedFiles': sorted(host_generated),
+            'archiveEntryCount': int(archive_entry_count),
+            'runtimeFiles': runtime_inventory,
+        },
+        'artifacts': {
+            'installer': {
+                'filename': setup_path.name,
+                'bytes': setup_path.stat().st_size,
+                'sha256': _sha256(setup_path),
+            },
+            'portable': {
+                'filename': portable_path.name,
+                'bytes': portable_path.stat().st_size,
+                'sha256': _sha256(portable_path),
+            },
+        },
+    }
 
 
 def _csc_path() -> Path:
@@ -471,11 +603,13 @@ def stage_embedded_python(staging: Path, embedded_zip: Path, wheelhouse: Path) -
 
 def stage_payload(staging: Path, version: str, icon: Path,
                   wheelhouse: Path | None = None,
-                  embedded_python_zip: Path | None = None) -> list[tuple[Path, str]]:
+                  embedded_python_zip: Path | None = None,
+                  built_at: str | None = None) -> list[tuple[Path, str]]:
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
-    files = collect_payload_files(include_host=host_is_complete(), require_extras=True)
+    include_host = host_is_complete()
+    files = collect_payload_files(include_host=include_host, require_extras=True)
     for source, arcname in files:
         destination = staging / Path(arcname)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -490,12 +624,17 @@ def stage_payload(staging: Path, version: str, icon: Path,
         wheel_dir.mkdir(parents=True, exist_ok=True)
         for wheel in sorted(wheelhouse.glob('*.whl')):
             shutil.copy2(wheel, wheel_dir / wheel.name)
+    src_info = _git_source_info(ROOT)
+    runtime_entries = list(release_files('runtime', root=ROOT, include_host=include_host))
     manifest = {
         'app': APP_NAME,
         'version': version,
         'releaseRepo': RELEASE_REPO,
-        'builtAt': datetime.now(timezone.utc).isoformat(timespec='seconds'),
-        'hasNativeHost': host_is_complete(),
+        'builtAt': built_at or datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'gitCommit': src_info['gitCommit'],
+        'gitDirty': src_info['gitDirty'],
+        'runtimeExpectedCount': len(runtime_entries),
+        'hasNativeHost': include_host,
         'offlineWheels': bool(wheelhouse is not None and embedded_python_zip is None),
         'embeddedPython': bool(embedded_python_zip is not None),
         'embeddedPythonVersion': EMBEDDED_PYTHON_VERSION if embedded_python_zip is not None else None,
@@ -554,8 +693,13 @@ def verify_release_artifacts(
     *,
     expected_version: str,
     require_embedded_python: bool = False,
+    provenance_path: Path | None = None,
+    verify_full_inventory: bool = False,
+    source_root: Path | None = None,
+    verify_embedded_payload: bool = False,
 ) -> dict[str, object]:
-    """Post-build integrity gate verifying manifest, required runtime modules, and embedded Python."""
+    """Post-build integrity gate verifying manifest, dynamic release-files inventory,
+    embedded payload equality, provenance, and embedded Python portability."""
     errors: list[str] = []
     if not setup_path.is_file():
         errors.append(f'Missing installer executable: {setup_path}')
@@ -563,6 +707,8 @@ def verify_release_artifacts(
         errors.append(f'Missing portable zip: {portable_path}')
     if not checksums_path.is_file():
         errors.append(f'Missing checksums file: {checksums_path}')
+    if provenance_path is not None and not provenance_path.is_file():
+        errors.append(f'Missing provenance manifest: {provenance_path}')
     if errors:
         raise SystemExit('Release gate failed:\n' + '\n'.join(errors))
 
@@ -572,6 +718,8 @@ def verify_release_artifacts(
         setup_path.name: _sha256(setup_path),
         portable_path.name: _sha256(portable_path),
     }
+    if provenance_path is not None:
+        expected_sums[provenance_path.name] = _sha256(provenance_path)
     found_sums: dict[str, str] = {}
     for ln in sum_lines:
         parts = ln.split('  ', 1)
@@ -581,8 +729,24 @@ def verify_release_artifacts(
         if found_sums.get(fname) != digest:
             errors.append(f'SHA256SUMS mismatch for {fname}')
 
+    if verify_embedded_payload:
+        portable_bytes = portable_path.read_bytes()
+        setup_bytes = setup_path.read_bytes()
+        if portable_bytes not in setup_bytes:
+            errors.append('Installer EXE does not embed the exact portable ZIP payload bytes (asset mismatch/replacement)')
+
+    src_root = (source_root or ROOT).resolve()
+    runtime_expected_count: int | None = None
+    expected_runtime_list: list[str] = []
+
     with ZipFile(portable_path, 'r') as archive:
-        names = set(archive.namelist())
+        bad_member = archive.testzip()
+        if bad_member is not None:
+            errors.append(f'Corrupted ZIP member CRC: {bad_member}')
+        raw_namelist = archive.namelist()
+        names = set(raw_namelist)
+        if len(raw_namelist) != len(names):
+            errors.append(f'Duplicate entries detected in portable zip ({len(raw_namelist)} != {len(names)})')
         if 'install-manifest.json' not in names:
             errors.append('Missing install-manifest.json in portable zip')
             manifest = {}
@@ -611,6 +775,38 @@ def verify_release_artifacts(
         for req in required_entries:
             if req not in names:
                 errors.append(f'Missing required payload file: {req}')
+
+        if verify_full_inventory:
+            include_host = bool(manifest.get('hasNativeHost'))
+            expected_runtime_list = list(release_files('runtime', root=src_root, include_host=include_host))
+            runtime_expected_count = len(expected_runtime_list)
+            if manifest.get('runtimeExpectedCount') is not None and int(manifest['runtimeExpectedCount']) != runtime_expected_count:
+                errors.append(
+                    f"Manifest runtimeExpectedCount mismatch: {manifest.get('runtimeExpectedCount')} != {runtime_expected_count}"
+                )
+            missing_runtime = [item for item in expected_runtime_list if item not in names]
+            if missing_runtime:
+                errors.append(
+                    f'Missing runtime files from release-files.txt ({len(missing_runtime)}): {missing_runtime[:10]}'
+                )
+            mismatched_runtime: list[str] = []
+            for item in expected_runtime_list:
+                if item not in names:
+                    continue
+                arc_sha = hashlib.sha256(archive.read(item)).hexdigest()
+                disk_sha = _sha256(src_root / item)
+                if arc_sha != disk_sha:
+                    mismatched_runtime.append(item)
+                    if len(mismatched_runtime) >= 10:
+                        break
+            if mismatched_runtime:
+                errors.append(
+                    f'Runtime file byte mismatch vs workspace ({len(mismatched_runtime)}): {mismatched_runtime[:10]}'
+                )
+            if include_host:
+                missing_host = [f'host/{hf}' for hf in HOST_FILES if f'host/{hf}' not in names]
+                if missing_host:
+                    errors.append(f'Missing host generated files in archive: {missing_host}')
 
         forbidden_prefixes = ('Microsoft/', '.git/', 'build/', 'dist/', '.venv/')
         leaked = [n for n in names if n.startswith(forbidden_prefixes)]
@@ -658,10 +854,6 @@ def verify_release_artifacts(
             errors.append(f'Stale dist-info RECORD launcher entries found ({len(stale_records)}): {stale_records[:6]}')
 
         # Deep host-path leak scan across archive entries (binaries & text, UTF-8 & UTF-16LE).
-        # Separate build-specific markers (checked against every file, including binaries) from
-        # generic USERPROFILE/HOME markers: official prebuilt Python/PyPI native extensions
-        # (.pyd/.dll under python/) compiled on GitHub Actions can embed upstream toolchain
-        # paths under the generic runneradmin profile (e.g. .cargo/registry/src), colliding with CI's USERPROFILE.
         def _expand_markers(values: list[str]) -> list[tuple[str, bytes]]:
             patterns: list[str] = []
             for env_val in values:
@@ -679,7 +871,7 @@ def verify_release_artifacts(
 
         strict_markers = _expand_markers([
             'agent-bench-stage-',
-            str(ROOT),
+            str(src_root),
             str(Path(sys.executable).parent),
         ])
         home_markers = _expand_markers([
@@ -710,6 +902,49 @@ def verify_release_artifacts(
         if path_leaks:
             errors.append(f'Host/staging path leaked into archive: {path_leaks}')
 
+        if provenance_path is not None:
+            raw_prov = provenance_path.read_bytes()
+            raw_prov_low = raw_prov.lower()
+            for label, needle in (strict_markers + home_markers):
+                if needle and needle in raw_prov_low:
+                    errors.append(f'Host/private path leaked into provenance manifest ({label})')
+                    break
+            try:
+                prov = json.loads(raw_prov.decode('utf-8'))
+            except Exception as exc:
+                errors.append(f'Invalid provenance JSON: {exc}')
+                prov = {}
+            if isinstance(prov, dict):
+                if prov.get('version') != expected_version:
+                    errors.append(f"Provenance version mismatch: {prov.get('version')} != {expected_version}")
+                arts = prov.get('artifacts') if isinstance(prov.get('artifacts'), dict) else {}
+                inst_art = arts.get('installer') if isinstance(arts.get('installer'), dict) else {}
+                port_art = arts.get('portable') if isinstance(arts.get('portable'), dict) else {}
+                if inst_art.get('sha256') != expected_sums[setup_path.name]:
+                    errors.append('Provenance installer SHA-256 mismatch')
+                if port_art.get('sha256') != expected_sums[portable_path.name]:
+                    errors.append('Provenance portable ZIP SHA-256 mismatch')
+                inv = prov.get('inventory') if isinstance(prov.get('inventory'), dict) else {}
+                if int(inv.get('archiveEntryCount') or -1) != len(names):
+                    errors.append(f"Provenance archiveEntryCount mismatch: {inv.get('archiveEntryCount')} != {len(names)}")
+                if verify_full_inventory:
+                    if int(inv.get('runtimeExpectedCount') or -1) != runtime_expected_count:
+                        errors.append(
+                            f"Provenance runtimeExpectedCount mismatch: {inv.get('runtimeExpectedCount')} != {runtime_expected_count}"
+                        )
+                    prov_files = {
+                        str(entry.get('path')): str(entry.get('sha256'))
+                        for entry in (inv.get('runtimeFiles') or [])
+                        if isinstance(entry, dict) and entry.get('path')
+                    }
+                    if set(prov_files) != set(expected_runtime_list):
+                        errors.append('Provenance runtimeFiles set does not match release-files.txt')
+                    else:
+                        for item in expected_runtime_list:
+                            if item in names and prov_files.get(item) != hashlib.sha256(archive.read(item)).hexdigest():
+                                errors.append(f'Provenance runtime file digest mismatch: {item}')
+                                break
+
         if require_embedded_python:
             if manifest.get('embeddedPython') is not True:
                 errors.append('Manifest embeddedPython is not True')
@@ -732,6 +967,7 @@ def verify_release_artifacts(
     return {
         'ok': True,
         'entryCount': len(names),
+        'runtimeExpectedCount': runtime_expected_count,
         'manifest': manifest,
         'checksums': expected_sums,
     }
@@ -783,12 +1019,15 @@ def build(version: str, output_dir: Path, skip_host: bool = False,
 
     setup_name = f'AgentBench-Setup-{version}-win-x64.exe'
     portable_name = f'AgentBench-{version}-win-x64.zip'
+    provenance_name = f'AgentBench-{version}-provenance.json'
     setup_path = output_dir / setup_name
     portable_path = output_dir / portable_name
+    provenance_path = output_dir / provenance_name
+    built_at = datetime.now(timezone.utc).isoformat(timespec='seconds')
 
     staging = Path(tempfile.mkdtemp(prefix='agent-bench-stage-', dir=str(ROOT / 'build')))
     try:
-        stage_payload(staging, version, icon, wheelhouse, resolved_embedded_zip)
+        stage_payload(staging, version, icon, wheelhouse, resolved_embedded_zip, built_at=built_at)
         zip_staging(staging, portable_path)
         payload_zip = staging.parent / 'agent-bench-payload.zip'
         try:
@@ -802,9 +1041,27 @@ def build(version: str, output_dir: Path, skip_host: bool = False,
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
+    with ZipFile(portable_path, 'r') as _zf:
+        archive_entry_count = len(_zf.namelist())
+    provenance_data = build_provenance_manifest(
+        root=ROOT,
+        version=version,
+        built_at=built_at,
+        include_host=include_host,
+        embedded_python=resolved_embedded_zip is not None,
+        setup_path=setup_path,
+        portable_path=portable_path,
+        archive_entry_count=archive_entry_count,
+    )
+    provenance_path.write_text(
+        json.dumps(provenance_data, ensure_ascii=False, indent=2) + '\n',
+        encoding='utf-8',
+    )
+
     checksums = (
         f'{_sha256(setup_path)}  {setup_name}\n'
         f'{_sha256(portable_path)}  {portable_name}\n'
+        f'{_sha256(provenance_path)}  {provenance_name}\n'
     )
     checksums_path = output_dir / 'SHA256SUMS.txt'
     checksums_path.write_text(checksums, encoding='utf-8')
@@ -814,11 +1071,16 @@ def build(version: str, output_dir: Path, skip_host: bool = False,
         checksums_path,
         expected_version=version,
         require_embedded_python=bool(with_embedded_python or release_gate),
+        provenance_path=provenance_path,
+        verify_full_inventory=True,
+        source_root=ROOT,
+        verify_embedded_payload=True,
     )
     result = {
         'version': version,
         'installer': str(setup_path),
         'portable': str(portable_path),
+        'provenance': str(provenance_path),
         'checksums': str(checksums_path),
         'installerBytes': setup_path.stat().st_size,
         'portableBytes': portable_path.stat().st_size,
@@ -827,11 +1089,17 @@ def build(version: str, output_dir: Path, skip_host: bool = False,
         'embeddedPython': resolved_embedded_zip is not None,
         'gatePassed': gate_info['ok'],
         'archiveEntries': gate_info['entryCount'],
+        'runtimeExpectedCount': gate_info['runtimeExpectedCount'],
     }
-    print(f"Installer: {setup_path} ({result['installerBytes']:,} bytes)", flush=True)
-    print(f"Portable:  {portable_path} ({result['portableBytes']:,} bytes)", flush=True)
-    print(f"Checksums: {result['checksums']}", flush=True)
-    print(f"Gate OK:   entries={result['archiveEntries']} embeddedPython={result['embeddedPython']}", flush=True)
+    print(f"Installer:  {setup_path} ({result['installerBytes']:,} bytes)", flush=True)
+    print(f"Portable:   {portable_path} ({result['portableBytes']:,} bytes)", flush=True)
+    print(f"Provenance: {result['provenance']}", flush=True)
+    print(f"Checksums:  {result['checksums']}", flush=True)
+    print(
+        f"Gate OK:    entries={result['archiveEntries']} runtime={result['runtimeExpectedCount']} "
+        f"embeddedPython={result['embeddedPython']}",
+        flush=True,
+    )
     return result
 
 

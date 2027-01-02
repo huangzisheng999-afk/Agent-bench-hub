@@ -10,7 +10,7 @@
 python.exe -X utf8 tools/build_installer.py --skip-host
 ```
 
-安装包构建输出到已被 Git 忽略的 `dist/`。测试需要可用的本机回环端口，不需要供应商密钥。发布检查读取 Git 暂存区而非工作区，检查常见隐私文件、疑似密钥和 9 份参考数据的 SHA-256（见 `tools/banks.json`），不能代替人工审查。更新数据时请一并核对来源、许可、摘要和回归结果。CI 另外使用 Node.js 做语法检查，并编译原生窗口；发布工作流在 `v*` 标签上附加安装包与校验文件。
+安装包构建输出到已被 Git 忽略的 `dist/`（含安装包 EXE、便携 ZIP、`AgentBench-<版本>-provenance.json` 来源清单与 `SHA256SUMS.txt`）。测试需要可用的本机回环端口，不需要供应商密钥。发布检查读取 Git 暂存区而非工作区，检查常见隐私文件、疑似密钥和 `tools/banks.json` 中登记的全部参考数据（当前共 10 份，以清单为准）的 SHA-256，不能代替人工审查。更新数据时请一并核对来源、许可、摘要和回归结果。CI 另外使用 Node.js 做语法检查，并编译原生窗口；发布工作流将 `workflow_dispatch` 候选验证与公开发布严格分离：公开发布仅允许标签全名严格等于 `refs/tags/v<APP_VERSION>`（阻止 `v*-rc*` 等预发或失配标签），经由 GitHub `release` 环境人工批准门禁后，再将已通过动态 `release-files.txt` 全量核验与净机 E2E 的同一份资产（含来源清单与校验文件）发布到 GitHub Release。
 
 ## 图标规范与测试验收要求
 
