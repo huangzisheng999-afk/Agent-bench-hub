@@ -1143,7 +1143,12 @@ def test_a06_release_tag_gate_and_workflow_contract(tmp_path):
     # 4) Inspect .github/workflows/release.yml contract
     wf = (ROOT / '.github' / 'workflows' / 'release.yml').read_text(encoding='utf-8')
     assert "if: startsWith(github.ref, 'refs/tags/v')" not in wf
-    assert "github.ref == format('refs/tags/v{0}', env.APP_VERSION)" in wf
+    assert "needs.windows-build.outputs.publish_allowed == 'true'" in wf
+    assert "github.ref == format('refs/tags/v{0}', needs.windows-build.outputs.release_version)" in wf
+    # GitHub Actions rejects `env.*` inside job-level `if:` expressions; ensure none appear there.
+    for line in wf.splitlines():
+        if line.startswith('    if:'):
+            assert 'env.' not in line, f'Invalid env context in job-level if: {line}'
     assert '--verify-release-tag' in wf
     assert '--release-gate' in wf
     assert 'provenance.json' in wf
