@@ -165,6 +165,7 @@ def main():
             auto_weather=auto_weather,
             allow_geo_sync=interactive,
             is_capture=args.capture,
+            is_smoke=args.smoke,
             installed=args.installed,
             live_home=home_dir if use_live_host else None,
         )

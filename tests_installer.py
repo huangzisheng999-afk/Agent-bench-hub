@@ -553,7 +553,7 @@ def test_frontend_installer_entry_contract():
         state.stop()
 
 
-def test_update_check_version_compare_and_direct_exe_asset(monkeypatch):
+def test_update_check_version_compare_and_direct_exe_asset(monkeypatch, tmp_path):
     installer_support.clear_update_cache()
     assert installer_support.is_newer_version('1.1.4', '1.1.3') is True
     assert installer_support.is_newer_version('v1.2.0', '1.1.3') is True
@@ -580,7 +580,42 @@ def test_update_check_version_compare_and_direct_exe_asset(monkeypatch):
 
     monkeypatch.setattr(installer_support, '_fetch_latest_release', fake_fetch)
 
-    state = _make_state()
+    # Capture / Demo offline state MUST block /api/update/check with 0 outbound calls
+    offline_state = _make_state()
+    try:
+        with TestClient(create_app(offline_state)) as offline_client:
+            blocked = offline_client.get('/api/update/check').json()
+            assert blocked['ok'] is False
+            assert blocked['offline'] is True
+            assert blocked['hasUpdate'] is False
+            assert calls['count'] == 0
+    finally:
+        offline_state.stop()
+
+    # Live / Installed interactive state allows update checks via the mocked fetch stub
+    import live_agents as LA
+    import agent_registry as AR
+    class _StubLive:
+        def __init__(self, *, adapters, on_refresh):
+            self._snapshot = {'generated_at': time.time(), 'sources': [], 'agents': [], 'events': [], 'totals': {}}
+        def set_ctx_store(self, _store): pass
+        def sync_adapters(self, _adapters): pass
+        def start(self): pass
+        def stop(self): pass
+        def refresh_once(self): pass
+        def snapshot(self): return self._snapshot
+    monkeypatch.setattr(AR, 'refresh_registry', lambda scan_host=True, **kw: {})
+    monkeypatch.setattr(LA, 'LiveAgentService', _StubLive)
+
+    state = BenchBackendState(
+        use_live_host=True,
+        installed=True,
+        auto_weather=False,
+        allow_geo_sync=False,
+        is_capture=False,
+        is_smoke=False,
+        live_home=tmp_path / 'live-home',
+    )
     try:
         with TestClient(create_app(state)) as client:
             first = client.get('/api/update/check').json()

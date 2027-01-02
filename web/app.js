@@ -3266,14 +3266,30 @@
       state.startupStatus = `运行监控 · ${sMeta ? sMeta.short : ''}季 · ${wMeta ? wMeta.title.split('·')[0].trim() : ''}`;
     }
 
+    applyUpdateUi(null);
     connectWs();
     ensureAnimLoop();
-    if (!boot.isCapture) {
+    if (canAutoCheckUpdates() && !autoUpdateCheckScheduled) {
+      autoUpdateCheckScheduled = true;
       setTimeout(() => { checkForUpdates({ manual: false }); }, 600);
     }
   }
 
   let updateChecking = false;
+  let updateDownloading = false;
+  let autoUpdateCheckScheduled = false;
+  let autoUpdateCheckDone = false;
+  function canCheckUpdates() {
+    return Boolean(
+      state.boot
+      && state.boot.allowUpdateCheck === true
+      && !state.boot.isCapture
+      && !state.boot.isSmoke
+    );
+  }
+  function canAutoCheckUpdates() {
+    return Boolean(canCheckUpdates() && state.boot.allowAutoUpdateCheck === true);
+  }
   function hideInstallerFallback() {
     const fallback = $('installer-fallback-link');
     if (!fallback) return;
@@ -3293,27 +3309,56 @@
     const checkBtn = $('btn-installer');
     const dlBtn = $('btn-update-download');
     if (!checkBtn || !dlBtn) return;
+    if (!canCheckUpdates()) {
+      dlBtn.classList.add('hidden');
+      dlBtn.setAttribute('aria-hidden', 'true');
+      dlBtn.disabled = true;
+      delete dlBtn.dataset.version;
+      hideInstallerFallback();
+      const offlineTip = '检查更新（离线演示模式不联网；请切换至实时模式 --live 或安装版）';
+      checkBtn.title = offlineTip;
+      checkBtn.setAttribute('aria-label', offlineTip);
+      return;
+    }
     if (info && info.ok && info.hasUpdate) {
       const ver = info.latestVersion ? `v${info.latestVersion}` : '新版本';
       const cur = info.currentVersion ? `v${info.currentVersion}` : '';
       const tip = info.assetName ? `下载新版本 ${ver}（${info.assetName}）` : `下载新版本 ${ver}`;
       dlBtn.title = tip;
       dlBtn.setAttribute('aria-label', tip);
+      dlBtn.removeAttribute('aria-hidden');
+      dlBtn.disabled = false;
+      dlBtn.dataset.version = info.latestVersion || '';
       dlBtn.classList.remove('hidden');
-      checkBtn.title = cur ? `检查更新（当前 ${cur}，发现新版本 ${ver}）` : `检查更新（发现新版本 ${ver}）`;
+      const checkTip = cur ? `检查更新（当前 ${cur}，发现新版本 ${ver}）` : `检查更新（发现新版本 ${ver}）`;
+      checkBtn.title = checkTip;
+      checkBtn.setAttribute('aria-label', checkTip);
     } else {
       dlBtn.classList.add('hidden');
+      dlBtn.setAttribute('aria-hidden', 'true');
+      dlBtn.disabled = true;
+      delete dlBtn.dataset.version;
       hideInstallerFallback();
-      if (info && info.ok && info.currentVersion) {
-        checkBtn.title = `检查更新（当前 v${info.currentVersion}，已是最新）`;
-      } else {
-        checkBtn.title = '检查更新';
-      }
+      const checkTip = (info && info.ok && info.currentVersion)
+        ? `检查更新（当前 v${info.currentVersion}，已是最新）`
+        : '检查更新';
+      checkBtn.title = checkTip;
+      checkBtn.setAttribute('aria-label', checkTip);
     }
   }
   async function checkForUpdates({ manual = false } = {}) {
+    if (!canCheckUpdates()) {
+      state.updateInfo = null;
+      applyUpdateUi(null);
+      if (manual) {
+        showToast('离线演示模式不联网检查更新；请切换到实时模式（--live）或安装版后再试');
+      }
+      return;
+    }
+    if (!manual && autoUpdateCheckDone) return;
     if (updateChecking) return;
     updateChecking = true;
+    if (!manual) autoUpdateCheckDone = true;
     const checkBtn = $('btn-installer');
     if (manual && checkBtn) {
       checkBtn.disabled = true;
@@ -3321,11 +3366,17 @@
     }
     try {
       const data = await fetchJson(manual ? '/api/update/check?force=1' : '/api/update/check');
+      if (data && data.offline) {
+        state.updateInfo = null;
+        applyUpdateUi(null);
+        if (manual) showToast(data.error || '离线演示模式不联网；请切换到实时模式（--live）或安装版');
+        return;
+      }
       state.updateInfo = data;
       applyUpdateUi(data);
       if (data && data.ok) {
         if (data.hasUpdate) {
-          if (manual) showToast(`发现新版本 v${data.latestVersion}，可点击右侧下载`);
+          if (manual) showToast(`发现新版本 v${data.latestVersion}，可点击右侧下载图标下载`);
         } else if (manual) {
           showToast(`当前已是最新版本（v${data.currentVersion}）`);
         }
@@ -3333,6 +3384,8 @@
         showToast((data && data.error) || '检查更新失败，请稍后重试');
       }
     } catch (_) {
+      state.updateInfo = null;
+      applyUpdateUi(null);
       if (manual) showToast('检查更新失败，请检查网络或稍后重试');
     } finally {
       updateChecking = false;
@@ -3343,12 +3396,18 @@
     }
   }
   async function downloadLatestUpdate() {
+    if (!canCheckUpdates()) {
+      showToast('离线演示模式不联网；请切换到实时模式（--live）或安装版');
+      return;
+    }
+    if (updateDownloading) return;
     const info = state.updateInfo;
     const targetUrl = (info && (info.downloadUrl || info.releaseUrl)) || '';
     if (!targetUrl) {
       showToast('暂未获取到新版本下载地址，请先检查更新');
       return;
     }
+    updateDownloading = true;
     let data = null;
     try {
       const res = await fetch('/api/action/open-installer-release', {
@@ -3367,6 +3426,8 @@
       showInstallerFallback(targetUrl, '浏览器未能自动打开，点击手动下载');
       showToast('无法自动开始下载，请使用手动下载链接');
       return;
+    } finally {
+      updateDownloading = false;
     }
     hideInstallerFallback();
     if (info && info.directInstaller && info.latestVersion) {

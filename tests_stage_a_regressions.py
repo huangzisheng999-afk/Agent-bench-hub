@@ -1,0 +1,851 @@
+"""Stage A (v1.2.3) regression tests for F1 (model switch window), F2 (scoped cache/revocation),
+F3 (Demo strict offline + Live/Installed 1x auto-update check & download icon), F4 (hot config),
+and A06 (release tag, provenance, and dynamic runtime inventory gates).
+"""
+from __future__ import annotations
+
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent
+APP = ROOT / 'app'
+for p in (str(ROOT), str(APP)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import backend_server as BS
+import bench_core as BC
+import context_window_store as CWS
+import installer_support
+import live_agents as LA
+from version import APP_VERSION, RELEASE_REPO
+
+
+# ===========================================================================
+# F1 / A02: Switching model or endpoint must never inherit old context window
+# ===========================================================================
+
+def test_f1_model_switch_drops_inherited_endpoint_window(monkeypatch):
+    monkeypatch.setattr(BC, '_catalog_entry', lambda _model: {})
+
+    base = {
+        'agent': 'codex',
+        'configured_model': 'synth-A',
+        'endpoint': 'http://127.0.0.1:19091/a/v1',
+        'context_window': 64000,
+        'context_window_source': 'endpoint',
+    }
+
+    # 1) Model A (64k/endpoint) -> Model B (no catalog, no log window, 16k input)
+    live_b_unknown = {
+        'agent': 'codex',
+        'running': True,
+        'model': 'synth-B',
+        'last_input_tokens': 16000,
+        'context_window': None,
+        'context_window_source': 'unknown',
+    }
+    res_b = BC.resolve_agent_model_state(base, {'agents': [live_b_unknown]})
+    assert res_b['active_model'] == 'synth-B'
+    assert res_b['context_window'] is None
+    assert res_b['context_window_source'] == 'unknown'
+    assert res_b['context_ratio'] is None
+    assert res_b['last_input_tokens'] == 16000
+
+    # 2) Control: Model B explicitly reports 128000 in log -> 128000 / log / 12.5%
+    live_b_explicit = {
+        'agent': 'codex',
+        'running': True,
+        'model': 'synth-B',
+        'last_input_tokens': 16000,
+        'context_window': 128000,
+        'context_window_source': 'log',
+    }
+    res_b_log = BC.resolve_agent_model_state(base, {'agents': [live_b_explicit]})
+    assert res_b_log['context_window'] == 128000
+    assert res_b_log['context_window_source'] == 'log'
+    assert res_b_log['context_ratio'] == pytest.approx(0.125, rel=1e-6)
+    assert res_b_log['last_input_tokens'] == 16000
+
+    # 3) Control: Model A unchanged -> keeps 64000 / endpoint / 25%
+    live_a_same = {
+        'agent': 'codex',
+        'running': True,
+        'model': 'synth-A',
+        'last_input_tokens': 16000,
+        'context_window': None,
+        'context_window_source': 'unknown',
+    }
+    res_a = BC.resolve_agent_model_state(base, {'agents': [live_a_same]})
+    assert res_a['context_window'] == 64000
+    assert res_a['context_window_source'] == 'endpoint'
+    assert res_a['context_ratio'] == pytest.approx(0.25, rel=1e-6)
+    assert res_a['last_input_tokens'] == 16000
+
+
+def test_f1_same_model_endpoint_switch_drops_old_endpoint_window(monkeypatch):
+    monkeypatch.setattr(BC, '_catalog_entry', lambda _model: {})
+    store = CWS.ContextWindowStore(':memory:')
+    store.record_endpoint_models('http://127.0.0.1:19091/a/v1', {'synth-A': {'contextWindow': 64000}})
+
+    base = {
+        'agent': 'codex',
+        'configured_model': 'synth-A',
+        'endpoint': 'http://127.0.0.1:19091/a/v1',
+        'context_window': 64000,
+        'context_window_source': 'endpoint',
+    }
+    live_other_ep = {
+        'agent': 'codex',
+        'running': True,
+        'model': 'synth-A',
+        'last_input_tokens': 16000,
+        'context_window': None,
+        'context_window_source': 'unknown',
+        'live_params': {'endpoint': 'http://127.0.0.1:19091/b/v1'},
+    }
+    res = BC.resolve_agent_model_state(base, {'agents': [live_other_ep]}, ctx_store=store)
+    assert res['context_window'] is None
+    assert res['context_window_source'] == 'unknown'
+    assert res['context_ratio'] is None
+    assert res['last_input_tokens'] == 16000
+
+    # When /b/v1 actually declares 128k in store, same-model endpoint switch picks /b/v1's 128k
+    store.record_endpoint_models('http://127.0.0.1:19091/b/v1', {'synth-A': {'contextWindow': 128000}})
+    res_b = BC.resolve_agent_model_state(base, {'agents': [live_other_ep]}, ctx_store=store)
+    assert res_b['context_window'] == 128000
+    assert res_b['context_window_source'] == 'endpoint'
+    assert res_b['context_ratio'] == pytest.approx(0.125, rel=1e-6)
+
+
+def test_f1_active_run_and_stale_ratio_and_explicit_log_switch(tmp_path, monkeypatch):
+    monkeypatch.setattr(BC, '_catalog_entry', lambda _model: {})
+
+    # 1) Active Bench run switching model drops old config window
+    base = {
+        'agent': 'codex',
+        'configured_model': 'synth-A',
+        'context_window': 64000,
+        'context_window_source': 'config',
+        'max_output_tokens': 8192,
+    }
+    active_run = {
+        'agent': 'codex',
+        'status': 'running',
+        'requests': [{'request_model': 'synth-B', 'response_model': 'synth-B'}],
+    }
+    res_run = BC.resolve_agent_model_state(base, active_run=active_run)
+    assert res_run['active_model'] == 'synth-B'
+    assert res_run['context_window'] is None
+    assert res_run['context_window_source'] == 'unknown'
+    assert res_run['context_ratio'] is None
+
+    # 2) Stale live context_ratio must never survive when resolved context_window is None
+    live_stale_ratio = {
+        'agent': 'codex',
+        'running': True,
+        'model': 'synth-B',
+        'last_input_tokens': 16000,
+        'context_window': None,
+        'context_window_source': 'unknown',
+        'context_ratio': 0.25,
+    }
+    res_stale = BC.resolve_agent_model_state(base, {'agents': [live_stale_ratio]})
+    assert res_stale['context_window'] is None
+    assert res_stale['context_ratio'] is None
+    assert res_stale['last_input_tokens'] == 16000
+
+    # 3) SessionState explicit log context window must clear when switching models mid-session
+    cx_root = tmp_path / 'codex'
+    cx_ad = LA.Adapter('codex', 'Codex', ('codex.exe',), '.codex', root=cx_root)
+    cx_file = cx_root / 'sessions' / '2027' / '01' / '01' / 'rollout-switch.jsonl'
+    cx_file.parent.mkdir(parents=True)
+    now_s = time.time()
+    turn1 = [
+        {'type': 'turn_context', 'timestamp': now_s - 20, 'payload': {'model': 'synth-A'}},
+        {'type': 'event_msg', 'timestamp': now_s - 15, 'payload': {
+            'type': 'token_count',
+            'info': {
+                'model_context_window': 64000,
+                'last_token_usage': {'input_tokens': 16000, 'output_tokens': 100},
+            },
+        }},
+    ]
+    cx_file.write_text('\n'.join(json.dumps(e) for e in turn1) + '\n', encoding='utf-8')
+    st = LA.SessionState(cx_ad, cx_file, 'proj', 'r-switch')
+    st.read_new()
+    snap1 = st.snapshot(now_s, running=True)
+    assert snap1['model'] == 'synth-A'
+    assert snap1['context_window'] == 64000
+    assert snap1['context_window_source'] == 'log'
+    assert snap1['context_ratio'] == pytest.approx(0.25, rel=1e-6)
+
+    # Switch to synth-B without an explicit model_context_window in log
+    turn2 = [
+        {'type': 'turn_context', 'timestamp': now_s - 5, 'payload': {'model': 'synth-B'}},
+        {'type': 'event_msg', 'timestamp': now_s - 2, 'payload': {
+            'type': 'token_count',
+            'info': {
+                'last_token_usage': {'input_tokens': 16000, 'output_tokens': 120},
+            },
+        }},
+    ]
+    with cx_file.open('a', encoding='utf-8') as fh:
+        fh.write('\n'.join(json.dumps(e) for e in turn2) + '\n')
+    st.read_new()
+    snap2 = st.snapshot(now_s, running=True)
+    assert snap2['model'] == 'synth-B'
+    assert snap2['context_window'] is None
+    assert snap2['context_window_source'] == 'unknown'
+    assert snap2['context_ratio'] is None
+    assert snap2['last_input_tokens'] == 16000
+
+
+# ===========================================================================
+# F2 / A03: Scoped monitor window cache, revocation, ordering & safety
+# ===========================================================================
+
+def test_f2_same_host_different_path_revocation_and_third_port():
+    db = CWS.ContextWindowStore(':memory:')
+    a = 'http://127.0.0.1:19091/a/v1'
+    b = 'http://127.0.0.1:19091/b/v1'
+    c = 'http://127.0.0.1:19092/a/v1'
+    m = 'synth-tag'
+
+    db.record_endpoint_models(a, {m: {'contextWindow': 64000}})
+    assert db.lookup_endpoint_window(m, a)[0] == 64000
+    assert db.lookup_endpoint_window(m, b)[0] is None
+    assert db.lookup_endpoint_window(m, c)[0] is None
+
+    db.record_endpoint_models(b, {m: {'contextWindow': 128000}})
+    assert db.lookup_endpoint_window(m, a)[0] == 64000
+    assert db.lookup_endpoint_window(m, b)[0] == 128000
+    assert db.lookup_endpoint_window(m, c)[0] is None
+
+    # Empty successful directory for B revokes B only; A stays 64k
+    db.record_endpoint_models(b, {})
+    assert db.lookup_endpoint_window(m, b)[0] is None
+    assert db.lookup_endpoint_window(m, a)[0] == 64000
+
+
+def test_f2_scope_dimensions_out_of_order_failure_legacy_and_cold_restart(tmp_path):
+    db_path = tmp_path / 'ctx-store.sqlite3'
+    db = CWS.ContextWindowStore(db_path)
+    ep = 'http://127.0.0.1:19091/shared/v1'
+    m = 'synth-tag'
+
+    # Protocol, provider+revision, and account isolation
+    db.record_endpoint_models(ep, {m: {'contextWindow': 64000}}, protocol='openai', provider_id='prov1', provider_revision='rev1', account_id='user-a@private.example')
+    db.record_endpoint_models(ep, {m: {'contextWindow': 128000}}, protocol='anthropic', provider_id='prov1', provider_revision='rev1', account_id='user-a@private.example')
+    db.record_endpoint_models(ep, {m: {'contextWindow': 256000}}, protocol='openai', provider_id='prov1', provider_revision='rev2', account_id='user-a@private.example')
+    db.record_endpoint_models(ep, {m: {'contextWindow': 512000}}, protocol='openai', provider_id='prov1', provider_revision='rev1', account_id='user-b@private.example')
+
+    assert db.lookup_endpoint_window(m, ep, protocol='openai', provider_id='prov1', provider_revision='rev1', account_id='user-a@private.example')[0] == 64000
+    assert db.lookup_endpoint_window(m, ep, protocol='anthropic', provider_id='prov1', provider_revision='rev1', account_id='user-a@private.example')[0] == 128000
+    assert db.lookup_endpoint_window(m, ep, protocol='openai', provider_id='prov1', provider_revision='rev2', account_id='user-a@private.example')[0] == 256000
+    assert db.lookup_endpoint_window(m, ep, protocol='openai', provider_id='prov1', provider_revision='rev1', account_id='user-b@private.example')[0] == 512000
+    # Unscoped lookup across conflicting scopes at the same URL must never guess
+    assert db.lookup_endpoint_window(m, ep)[0] is None
+
+    # Hand-entered secret channel or private query URL -> session-only, NEVER persisted in SQLite
+    secret_key = 'sk-super-secret-manual-token-99999'
+    secret_query = 'secret_tok_88888'
+    ep_manual = f'http://127.0.0.1:19091/manual/v1?api_key={secret_query}'
+    db.record_endpoint_models(ep_manual, {m: {'contextWindow': 96000}}, api_key=secret_key)
+    assert db.lookup_endpoint_window(m, ep_manual, api_key=secret_key)[0] == 96000
+    assert db.lookup_endpoint_window(m, ep_manual, api_key='sk-different-key')[0] is None
+
+    # Out-of-order refresh protection
+    ep_ord = 'http://127.0.0.1:19091/order/v1'
+    g1 = db.begin_endpoint_refresh(ep_ord)
+    g2 = db.begin_endpoint_refresh(ep_ord)
+    assert g2 > g1
+    db.record_endpoint_models(ep_ord, {m: {'contextWindow': 128000}}, generation=g2)
+    db.record_endpoint_models(ep_ord, {m: {'contextWindow': 64000}}, generation=g1)
+    assert db.lookup_endpoint_window(m, ep_ord)[0] == 128000
+
+    # Request failure degrades to unknown / stale_unverified instead of pretending current
+    ep_fail = 'http://127.0.0.1:19091/fail/v1'
+    db.record_endpoint_models(ep_fail, {m: {'contextWindow': 64000}})
+    assert db.lookup_endpoint_window(m, ep_fail)[0] == 64000
+    db.record_endpoint_failure(ep_fail, reason='timeout')
+    assert db.lookup_endpoint_window(m, ep_fail)[0] is None
+    win, src, meta = db.resolve_stored('codex', m, endpoint_url=ep_fail)
+    assert win is None and src == 'unknown'
+    assert meta.get('endpointStatus') == 'stale_failed'
+    assert meta.get('endpointStaleWindow') == 64000
+
+    # Legacy host-only row in endpoint_model_catalog must NOT auto-promote
+    ep_legacy = 'http://127.0.0.1:19099/legacy/v1'
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            'INSERT OR REPLACE INTO endpoint_model_catalog '
+            '(endpoint_host, model_key, raw_model, context_window, max_output_tokens, updated_at) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            ('http://127.0.0.1:19099', m, m, 32000, 4096, time.time()),
+        )
+    assert db.lookup_endpoint_window(m, ep_legacy)[0] is None
+
+    # Inspect raw SQLite bytes: zero raw secrets, private query params, or raw accounts persisted
+    raw_bytes = db_path.read_bytes()
+    for forbidden in (secret_key.encode(), secret_query.encode(), b'user-a@private.example', b'user-b@private.example'):
+        assert forbidden not in raw_bytes
+
+    # Cold restart consistency: persistent scopes survive; session-only secret scope does not
+    db2 = CWS.ContextWindowStore(db_path)
+    assert db2.lookup_endpoint_window(m, ep_ord)[0] == 128000
+    assert db2.lookup_endpoint_window(m, ep_fail)[0] is None
+    assert db2.lookup_endpoint_window(m, ep_manual, api_key=secret_key)[0] is None
+
+
+def test_f2_backend_models_endpoint_revokes_on_empty_success(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGENT_BENCH_HOME', '')
+    monkeypatch.setattr(BC, 'APP_HOME', tmp_path / 'bench-home')
+
+    mode = {'b_empty': False}
+
+    class FakeDualPathModels(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if self.path == '/a/v1/models':
+                data = [{'id': 'synth-tag', 'context_length': 64000}]
+            elif self.path == '/b/v1/models':
+                data = [] if mode['b_empty'] else [{'id': 'synth-tag', 'context_length': 128000}]
+            else:
+                self.send_error(404)
+                return
+            body = json.dumps({'data': data}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(('127.0.0.1', 0), FakeDualPathModels)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state = BS.BenchBackendState(use_live_host=False, installed=True, auto_weather=False, allow_geo_sync=False)
+    try:
+        client = TestClient(BS.create_app(state))
+        ep_a = f'http://127.0.0.1:{server.server_port}/a/v1'
+        ep_b = f'http://127.0.0.1:{server.server_port}/b/v1'
+
+        r_a = client.post('/api/fingerprint/models', headers={'X-Bench-Fingerprint': '1'},
+                          json={'protocol': 'openai', 'endpoint': ep_a, 'apiKey': ''})
+        assert r_a.status_code == 200
+        assert state.ctx_store.lookup_endpoint_window('synth-tag', ep_a)[0] == 64000
+        assert state.ctx_store.lookup_endpoint_window('synth-tag', ep_b)[0] is None
+
+        r_b1 = client.post('/api/fingerprint/models', headers={'X-Bench-Fingerprint': '1'},
+                           json={'protocol': 'openai', 'endpoint': ep_b, 'apiKey': ''})
+        assert r_b1.status_code == 200
+        assert state.ctx_store.lookup_endpoint_window('synth-tag', ep_b)[0] == 128000
+        assert state.ctx_store.lookup_endpoint_window('synth-tag', ep_a)[0] == 64000
+
+        mode['b_empty'] = True
+        r_b2 = client.post('/api/fingerprint/models', headers={'X-Bench-Fingerprint': '1'},
+                           json={'protocol': 'openai', 'endpoint': ep_b, 'apiKey': ''})
+        assert r_b2.status_code == 200
+        assert r_b2.json()['models'] == []
+        assert state.ctx_store.lookup_endpoint_window('synth-tag', ep_b)[0] is None
+        assert state.ctx_store.lookup_endpoint_window('synth-tag', ep_a)[0] == 64000
+    finally:
+        state.stop()
+        server.shutdown()
+        server.server_close()
+
+
+# ===========================================================================
+# F3 / A04: Demo/Capture/Smoke strict offline + Live/Installed 1x auto-check
+# ===========================================================================
+
+@pytest.mark.parametrize('mode_kwargs', [
+    {'use_live_host': False, 'installed': False, 'is_capture': False, 'is_smoke': False},
+    {'use_live_host': False, 'installed': False, 'is_capture': True, 'is_smoke': False},
+    {'use_live_host': True, 'installed': False, 'is_capture': False, 'is_smoke': True},
+    {'use_live_host': True, 'installed': True, 'is_capture': False, 'is_smoke': True},
+    {'use_live_host': False, 'installed': True, 'is_capture': False, 'is_smoke': False},
+])
+def test_f3_backend_offline_modes_block_update_check_with_zero_outbound(monkeypatch, tmp_path, mode_kwargs):
+    import urllib.request as _urlreq
+
+    installer_support.clear_update_cache()
+    outbound = {'fetch_release': 0, 'urlopen': 0}
+
+    def counting_release(*args, **kwargs):
+        outbound['fetch_release'] += 1
+        raise AssertionError('Outbound update check must never execute in offline mode')
+
+    def counting_urlopen(req, *args, **kwargs):
+        url = req.full_url if hasattr(req, 'full_url') else str(req)
+        if not url.startswith(('http://127.0.0.1', 'http://localhost')):
+            outbound['urlopen'] += 1
+            raise AssertionError(f'Unexpected outbound transport in offline mode: {url}')
+        raise RuntimeError('blocked in test')
+
+    monkeypatch.setattr(installer_support, '_fetch_latest_release', counting_release)
+    monkeypatch.setattr(_urlreq, 'urlopen', counting_urlopen)
+    monkeypatch.setattr(BC, 'APP_HOME', tmp_path / 'offline-home')
+
+    state = BS.BenchBackendState(auto_weather=False, allow_geo_sync=False, **mode_kwargs)
+    try:
+        with TestClient(BS.create_app(state)) as client:
+            boot = client.get('/api/bootstrap').json()
+            assert boot.get('allowUpdateCheck') is False
+            assert boot.get('allowAutoUpdateCheck') is False
+
+            r1 = client.get('/api/update/check')
+            assert r1.status_code == 200
+            d1 = r1.json()
+            assert d1['ok'] is False
+            assert d1['hasUpdate'] is False
+            assert d1.get('offline') is True
+
+            r2 = client.get('/api/update/check?force=1')
+            assert r2.status_code == 200
+            assert r2.json()['ok'] is False
+            assert outbound == {'fetch_release': 0, 'urlopen': 0}
+    finally:
+        installer_support.clear_update_cache()
+        state.stop()
+
+
+@pytest.mark.parametrize('installed', [False, True])
+def test_f3_backend_live_and_installed_allow_update_check_via_stub(monkeypatch, tmp_path, installed):
+    import agent_registry as AR
+
+    installer_support.clear_update_cache()
+    calls = {'count': 0}
+    exe_url = f'https://github.com/{RELEASE_REPO}/releases/download/v9.9.9/AgentBench-Setup-9.9.9-win-x64.exe'
+
+    def fake_fetch(timeout=8.0, current_version=APP_VERSION):
+        calls['count'] += 1
+        return {
+            'tag_name': 'v9.9.9',
+            'html_url': f'https://github.com/{RELEASE_REPO}/releases/tag/v9.9.9',
+            'assets': [{'name': 'AgentBench-Setup-9.9.9-win-x64.exe', 'browser_download_url': exe_url}],
+        }
+
+    class _StubLive:
+        def __init__(self, *, adapters, on_refresh):
+            self._snap = {'generated_at': time.time(), 'sources': [], 'agents': [], 'events': [], 'totals': {}}
+        def set_ctx_store(self, _store): pass
+        def sync_adapters(self, _adapters): pass
+        def start(self): pass
+        def stop(self): pass
+        def refresh_once(self): pass
+        def snapshot(self): return self._snap
+
+    monkeypatch.setattr(installer_support, '_fetch_latest_release', fake_fetch)
+    monkeypatch.setattr(AR, 'refresh_registry', lambda scan_host=True, **kw: {})
+    monkeypatch.setattr(LA, 'LiveAgentService', _StubLive)
+
+    state = BS.BenchBackendState(
+        use_live_host=True,
+        installed=installed,
+        is_capture=False,
+        is_smoke=False,
+        auto_weather=False,
+        allow_geo_sync=False,
+        live_home=tmp_path / ('inst' if installed else 'live'),
+    )
+    try:
+        with TestClient(BS.create_app(state)) as client:
+            boot = client.get('/api/bootstrap').json()
+            assert boot['allowUpdateCheck'] is True
+            assert boot['allowAutoUpdateCheck'] is True
+            res = client.get('/api/update/check').json()
+            assert res['ok'] is True
+            assert res['hasUpdate'] is True
+            assert res['latestVersion'] == '9.9.9'
+            assert res['downloadUrl'] == exe_url
+            assert calls['count'] == 1
+    finally:
+        installer_support.clear_update_cache()
+        state.stop()
+
+
+def test_f3_frontend_demo_zero_requests_and_live_single_auto_check():
+    """Run web/app.js in a minimal Node DOM/timer harness to verify startup update scheduling."""
+    harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const appSrc = fs.readFileSync('web/app.js', 'utf8');
+
+function runScenario(mode, updateResp) {
+  const fetches = [];
+  const timers = [];
+  const toasts = [];
+  let now = 0;
+
+  function makeClassList(initial = []) {
+    const set = new Set(initial);
+    return {
+      add: (...xs) => xs.forEach(x => set.add(x)),
+      remove: (...xs) => xs.forEach(x => set.delete(x)),
+      toggle: (x, force) => { const on = force === undefined ? !set.has(x) : Boolean(force); if (on) set.add(x); else set.delete(x); return on; },
+      contains: (x) => set.has(x),
+      toArray: () => [...set],
+    };
+  }
+
+  function makeEl(id = '', cls = []) {
+    const attrs = {};
+    const listeners = {};
+    let _parent = null;
+    const el = {
+      id,
+      classList: makeClassList(cls),
+      style: { setProperty: () => {}, removeProperty: () => {} },
+      dataset: {},
+      children: [],
+      rows: [],
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      disabled: false,
+      title: '',
+      href: '',
+      tabIndex: 0,
+      inert: false,
+      offsetWidth: 100,
+      offsetHeight: 32,
+      clientWidth: 100,
+      clientHeight: 32,
+      width: 100,
+      height: 32,
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      getAttribute: (k) => attrs[k] ?? null,
+      removeAttribute: (k) => { delete attrs[k]; },
+      toggleAttribute: (k, force) => { const on = force === undefined ? !(k in attrs) : Boolean(force); if (on) attrs[k] = ''; else delete attrs[k]; return on; },
+      hasAttribute: (k) => k in attrs,
+      addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      click: () => {
+        if (typeof el.onclick === 'function') el.onclick({ target: el, preventDefault: () => {} });
+        for (const fn of (listeners.click || [])) fn({ target: el, preventDefault: () => {} });
+      },
+      focus: () => {},
+      blur: () => {},
+      animate: () => ({ cancel: () => {}, finished: Promise.resolve() }),
+      getBoundingClientRect: () => ({ top: 0, left: 0, width: 100, height: 32, right: 100, bottom: 32 }),
+      querySelector: () => makeEl(),
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains: () => false,
+      matches: () => false,
+      appendChild: (c) => c,
+      replaceChildren: () => {},
+      insertAdjacentHTML: () => {},
+      get parentElement() { return _parent || (_parent = { title: '', style: { setProperty: () => {} }, classList: makeClassList(), querySelector: () => makeEl(), querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 0, left: 0, width: 100, height: 32 }) }); },
+      getContext: () => ({
+        clearRect: () => {}, save: () => {}, restore: () => {}, beginPath: () => {},
+        arc: () => {}, stroke: () => {}, fill: () => {}, moveTo: () => {}, lineTo: () => {},
+        fillText: () => {}, measureText: () => ({ width: 10 }), scale: () => {},
+        createLinearGradient: () => ({ addColorStop: () => {} }),
+        createRadialGradient: () => ({ addColorStop: () => {} }),
+      }),
+    };
+    return el;
+  }
+
+  const elements = new Map();
+  function getEl(id) {
+    if (!elements.has(id)) {
+      const initCls = (id === 'btn-update-download' || id === 'installer-fallback-link') ? ['hidden'] : [];
+      elements.set(id, makeEl(id, initCls));
+    }
+    return elements.get(id);
+  }
+
+  // Pre-seed critical elements
+  ['btn-installer', 'btn-update-download', 'installer-fallback-link', 'toast-bar'].forEach(getEl);
+  // Observe toast messages via toast-bar element textContent setter
+  const toastEl = getEl('toast-bar');
+  let _toastText = '';
+  Object.defineProperty(toastEl, 'textContent', {
+    get: () => _toastText,
+    set: (v) => { _toastText = String(v); if (_toastText) toasts.push(_toastText); },
+  });
+
+  const bootPayload = {
+    season: 'winter',
+    weather: 'snowy',
+    installed: mode === 'installed',
+    useLiveHost: mode === 'live' || mode === 'installed',
+    isCapture: mode === 'capture',
+    isSmoke: mode === 'smoke',
+    allowUpdateCheck: mode === 'live' || mode === 'installed',
+    allowAutoUpdateCheck: mode === 'live' || mode === 'installed',
+    autoWeather: false,
+    allowGeoSync: false,
+    geoSyncing: false,
+    geoSnapshot: null,
+    geoSummary: '',
+    refreshing: false,
+    cloudVariant: 'c',
+    rainIntensity: 'moderate',
+    snowChristmas: true,
+    seasons: [{ key: 'winter', name: '冬', short: '冬', swatches: ['#fff','#fff','#000','#000','#000'], accent: '#000' }],
+    weathers: [{ key: 'snowy', title: '瑞雪 · 晴雪', summary: '', icon: '', accent: '#000' }],
+    themes: { winter: { snowy: { bg:'#fff', ink:'#000', surface:'#fff', muted:'#666', border:'#ddd', sidebar:'#eee', primary:'#111', primarySubtle:'#eee', accent:'#111', accentText:'#fff', sourceSelectedBorder:'#111' } } },
+    instruments: { styles: {} },
+    logoAgents: [],
+    agentIcons: {},
+    monitor: { view: null, sources: [], sessions: [], source: 'auto', refreshClock: '12:00:00' },
+    agentMonitor: { scope: 'desktop:all', range: '24h', scopeOptions: [], rangeOptions: [], statusOptions: [], overview: {}, rows: [], connection: { text: '', tone: 'muted', live: false } },
+    models: { cards: [], summary: {} },
+    fingerprint: {},
+  };
+
+  const sandbox = {
+    console,
+    Math, Date, Number, String, Boolean, Array, Object, Set, Map, JSON, RegExp, Error, Promise,
+    encodeURIComponent, decodeURIComponent, parseInt, parseFloat, isNaN, isFinite,
+    AbortSignal: { timeout: () => ({}) },
+    performance: { now: () => now },
+    setTimeout: (fn, ms = 0) => {
+      const id = timers.length + 1;
+      timers.push({ id, fn, at: now + ms, fired: false, cancelled: false });
+      return id;
+    },
+    clearTimeout: (id) => { const t = timers.find(x => x.id === id); if (t) t.cancelled = true; },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    IntersectionObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    WebSocket: class {
+      constructor() { this.readyState = 1; }
+      addEventListener() {}
+      send() {}
+      close() {}
+    },
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    fetch: async (url, opts = {}) => {
+      fetches.push({ url: String(url), method: (opts && opts.method) || 'GET', body: opts && opts.body });
+      if (String(url).startsWith('/api/bootstrap')) {
+        return { ok: true, status: 200, json: async () => bootPayload };
+      }
+      if (String(url).startsWith('/api/update/check')) {
+        if (updateResp && updateResp.__throw) throw new Error('network down');
+        return { ok: true, status: 200, json: async () => updateResp };
+      }
+      if (String(url).startsWith('/api/action/open-installer-release')) {
+        const failOpen = updateResp && updateResp.__failOpen;
+        return {
+          ok: !failOpen,
+          status: failOpen ? 502 : 200,
+          json: async () => (failOpen
+            ? { ok: false, error: '无法打开浏览器', downloadUrl: updateResp.downloadUrl, url: updateResp.downloadUrl }
+            : { ok: true, url: updateResp.downloadUrl }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    location: { protocol: 'http:', host: '127.0.0.1:8000', reload: () => {} },
+    matchMedia: () => ({ matches: true, addEventListener: () => {} }),
+    document: {
+      documentElement: makeEl('html'),
+      body: makeEl('body'),
+      hidden: false,
+      getElementById: getEl,
+      querySelector: () => makeEl(),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: () => makeEl(),
+    },
+    window: null,
+  };
+  sandbox.window = sandbox;
+  sandbox.window.BenchGauges = {
+    WeatherDial: class { setData() {} resize() {} setTheme() {} setWeather() {} setInstrument() {} draw() {} },
+    niceSpeedMax: () => 200,
+    drawSparkline: () => {},
+    drawStartupRing: () => {},
+  };
+  sandbox.window.BenchFingerprint = { bind: () => {}, render: () => {} };
+  sandbox.window.BenchIcons = { update: () => false, html: () => '' };
+  sandbox.window.BenchSelect = { refresh: () => {} };
+  sandbox.window.BenchInstruments = { apply: () => {}, resolve: () => null };
+  sandbox.window.BenchRain = null;
+  sandbox.window.BenchSnow = { christmasTheme: (t) => t };
+  sandbox.window.addEventListener = () => {};
+  sandbox.window.dispatchEvent = () => true;
+  sandbox.window.getComputedStyle = () => ({ getPropertyValue: () => '' });
+  sandbox.document.fonts = { ready: Promise.resolve() };
+
+  vm.runInNewContext(appSrc, sandbox, { filename: 'web/app.js' });
+
+  async function flushMicrotasks(n = 12) {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  }
+
+  async function advance(ms) {
+    const target = now + ms;
+    while (true) {
+      await flushMicrotasks();
+      const due = timers.filter(t => !t.fired && !t.cancelled && t.at <= target).sort((a, b) => a.at - b.at);
+      if (!due.length) break;
+      const t = due[0];
+      now = t.at;
+      t.fired = true;
+      t.fn();
+      await flushMicrotasks();
+    }
+    now = target;
+    await flushMicrotasks();
+  }
+
+  return {
+    advance,
+    flushMicrotasks,
+    fetches,
+    toasts,
+    getEl,
+  };
+}
+
+(async () => {
+  const results = {};
+
+  // 1) Demo mode: wait 2500ms + manual click -> 0 /api/update/check calls, icon hidden, guidance toast shown
+  const demo = runScenario('demo', { ok: true, hasUpdate: true, latestVersion: '9.9.9' });
+  await demo.advance(2500);
+  const demoAutoCalls = demo.fetches.filter(f => f.url.startsWith('/api/update/check')).length;
+  demo.getEl('btn-installer').click();
+  await demo.flushMicrotasks();
+  const demoTotalCalls = demo.fetches.filter(f => f.url.startsWith('/api/update/check')).length;
+  results.demo = {
+    autoCalls: demoAutoCalls,
+    totalCalls: demoTotalCalls,
+    dlHidden: demo.getEl('btn-update-download').classList.contains('hidden'),
+    toasts: demo.toasts,
+  };
+
+  // 2) Live mode with update available -> 1 silent startup call, icon visible with version, download + manual force=1 + fallback works
+  const updUrl = 'https://github.com/huangzisheng999-afk/Agent-bench-hub/releases/download/v9.9.9/AgentBench-Setup-9.9.9-win-x64.exe';
+  const liveUpd = runScenario('live', {
+    ok: true, hasUpdate: true, currentVersion: '1.2.2', latestVersion: '9.9.9',
+    assetName: 'AgentBench-Setup-9.9.9-win-x64.exe', downloadUrl: updUrl, releaseUrl: updUrl, directInstaller: true,
+  });
+  await liveUpd.advance(2500);
+  const liveAutoCalls = liveUpd.fetches.filter(f => f.url.startsWith('/api/update/check')).length;
+  const liveAutoToasts = [...liveUpd.toasts];
+  const dlBtn = liveUpd.getEl('btn-update-download');
+  const liveDlVisible = !dlBtn.classList.contains('hidden');
+  const liveDlTitle = dlBtn.title;
+  const liveDlAria = dlBtn.getAttribute('aria-label');
+  dlBtn.click();
+  await liveUpd.flushMicrotasks();
+  const openCalls = liveUpd.fetches.filter(f => f.url === '/api/action/open-installer-release');
+  liveUpd.getEl('btn-installer').click();
+  await liveUpd.flushMicrotasks();
+  const manualForceCalls = liveUpd.fetches.filter(f => f.url === '/api/update/check?force=1').length;
+  results.liveUpdate = {
+    autoCalls: liveAutoCalls,
+    autoToasts: liveAutoToasts,
+    dlVisible: liveDlVisible,
+    dlTitle: liveDlTitle,
+    dlAria: liveDlAria,
+    openCallCount: openCalls.length,
+    openBody: openCalls[0]?.body || '',
+    manualForceCalls,
+    totalToasts: liveUpd.toasts,
+  };
+
+  // 2b) Live mode download fallback link shown when browser open returns 502
+  const liveFailOpen = runScenario('live', {
+    ok: true, hasUpdate: true, currentVersion: '1.2.2', latestVersion: '9.9.9',
+    assetName: 'AgentBench-Setup-9.9.9-win-x64.exe', downloadUrl: updUrl, releaseUrl: updUrl, directInstaller: true,
+    __failOpen: true,
+  });
+  await liveFailOpen.advance(2500);
+  liveFailOpen.getEl('btn-update-download').click();
+  await liveFailOpen.flushMicrotasks();
+  results.liveFallback = {
+    fallbackHidden: liveFailOpen.getEl('installer-fallback-link').classList.contains('hidden'),
+    fallbackHref: liveFailOpen.getEl('installer-fallback-link').href,
+  };
+
+  // 2c) Capture & Smoke modes: 0 update-check calls
+  const cap = runScenario('capture', { ok: true, hasUpdate: true, latestVersion: '9.9.9' });
+  await cap.advance(2500);
+  const smk = runScenario('smoke', { ok: true, hasUpdate: true, latestVersion: '9.9.9' });
+  await smk.advance(2500);
+  results.captureSmoke = {
+    captureCalls: cap.fetches.filter(f => f.url.startsWith('/api/update/check')).length,
+    smokeCalls: smk.fetches.filter(f => f.url.startsWith('/api/update/check')).length,
+  };
+
+  // 3) Installed mode when network fails -> 1 silent call, icon hidden, 0 toasts
+  const instErr = runScenario('installed', { __throw: true });
+  await instErr.advance(2500);
+  results.installedError = {
+    autoCalls: instErr.fetches.filter(f => f.url.startsWith('/api/update/check')).length,
+    dlHidden: instErr.getEl('btn-update-download').classList.contains('hidden'),
+    toasts: instErr.toasts,
+  };
+
+  // 4) Live mode when up-to-date -> 1 silent call, icon hidden, 0 toasts
+  const liveCurrent = runScenario('live', { ok: true, hasUpdate: false, currentVersion: '1.2.2', latestVersion: '1.2.2' });
+  await liveCurrent.advance(2500);
+  results.liveCurrent = {
+    autoCalls: liveCurrent.fetches.filter(f => f.url.startsWith('/api/update/check')).length,
+    dlHidden: liveCurrent.getEl('btn-update-download').classList.contains('hidden'),
+    toasts: liveCurrent.toasts,
+  };
+
+  console.log(JSON.stringify(results));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run(['node', '-e', harness], cwd=ROOT, capture_output=True, text=True)
+    assert proc.returncode == 0, f'Node harness failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}'
+    res = json.loads(proc.stdout.strip())
+
+    # Demo: strictly 0 update-check calls, icon hidden, manual click shows guidance toast
+    assert res['demo']['autoCalls'] == 0
+    assert res['demo']['totalCalls'] == 0
+    assert res['demo']['dlHidden'] is True
+    assert any('离线' in t or '实时' in t or 'Live' in t for t in res['demo']['toasts'])
+
+    # Live with update: exactly 1 silent startup check, download icon shown with target version, triggers allowlisted open & manual force=1
+    assert res['liveUpdate']['autoCalls'] == 1
+    assert res['liveUpdate']['autoToasts'] == []
+    assert res['liveUpdate']['dlVisible'] is True
+    assert '9.9.9' in res['liveUpdate']['dlTitle']
+    assert '9.9.9' in (res['liveUpdate']['dlAria'] or '')
+    assert res['liveUpdate']['openCallCount'] == 1
+    assert 'AgentBench-Setup-9.9.9-win-x64.exe' in res['liveUpdate']['openBody']
+    assert res['liveUpdate']['manualForceCalls'] == 1
+    assert any('9.9.9' in t for t in res['liveUpdate']['totalToasts'])
+
+    # Browser open failure -> fallback link becomes visible with allowlisted URL
+    assert res['liveFallback']['fallbackHidden'] is False
+    assert 'AgentBench-Setup-9.9.9-win-x64.exe' in res['liveFallback']['fallbackHref']
+
+    # Capture & Smoke: strictly 0 calls
+    assert res['captureSmoke']['captureCalls'] == 0
+    assert res['captureSmoke']['smokeCalls'] == 0
+
+    # Installed network error: 1 silent check, icon hidden, 0 error toasts
+    assert res['installedError']['autoCalls'] == 1
+    assert res['installedError']['dlHidden'] is True
+    assert res['installedError']['toasts'] == []
+
+    # Live up-to-date: 1 silent check, icon hidden, 0 toasts
+    assert res['liveCurrent']['autoCalls'] == 1
+    assert res['liveCurrent']['dlHidden'] is True
+    assert res['liveCurrent']['toasts'] == []

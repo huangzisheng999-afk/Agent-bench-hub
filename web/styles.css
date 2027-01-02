@@ -455,15 +455,20 @@ button.mini-round-btn.sidebar-uninstall-btn .trash-lid {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .sidebar-update-row .sidebar-btn {
   flex: 1 1 auto;
   min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar-btn.sidebar-update-download {
   flex: 0 0 32px;
+  flex-shrink: 0;
   width: 32px;
   height: 32px;
   padding: 0;
@@ -471,6 +476,9 @@ button.mini-round-btn.sidebar-uninstall-btn .trash-lid {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  background: var(--primary-subtle);
+  border-color: var(--source-selected-border);
+  color: var(--accent-text);
 }
 
 .sidebar-btn.sidebar-update-download svg {
@@ -480,6 +488,7 @@ button.mini-round-btn.sidebar-uninstall-btn .trash-lid {
   height: 15px;
   display: block;
   overflow: visible;
+  pointer-events: none;
 }
 
 .sidebar-btn.sidebar-update-download.hidden {

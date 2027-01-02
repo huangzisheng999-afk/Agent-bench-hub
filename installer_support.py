@@ -697,9 +697,32 @@ def clear_update_cache() -> None:
     _UPDATE_CACHE = None
 
 
+def offline_update_check_payload(current_version: str = APP_VERSION) -> dict[str, object]:
+    """Structured offline response returned when update checks are disabled (Demo/Capture/Smoke)."""
+    return {
+        'ok': False,
+        'offline': True,
+        'blocked': True,
+        'reason': 'offline_mode',
+        'currentVersion': current_version,
+        'latestVersion': None,
+        'hasUpdate': False,
+        'assetName': None,
+        'downloadUrl': None,
+        'releaseUrl': release_page_url(),
+        'directInstaller': False,
+        'checkedAt': None,
+        'cached': False,
+        'error': '离线演示模式不联网检查更新；请切换到实时模式（--live）或安装版后再试。',
+    }
+
+
 def check_for_updates(force: bool = False, timeout: float = 8.0,
-                      current_version: str = APP_VERSION) -> dict[str, object]:
+                      current_version: str = APP_VERSION,
+                      *, allow_network: bool = True) -> dict[str, object]:
     global _UPDATE_CACHE
+    if not allow_network:
+        return offline_update_check_payload(current_version=current_version)
     now = time.monotonic()
     if (not force and isinstance(_UPDATE_CACHE, dict)
             and _UPDATE_CACHE.get('currentVersion') == current_version

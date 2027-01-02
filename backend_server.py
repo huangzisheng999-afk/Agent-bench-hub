@@ -75,6 +75,7 @@ class BenchBackendState:
     def __init__(self, *, use_live_host: bool = False, initial_season: str = 'spring',
                  initial_weather: str = 'clear-day', auto_weather: bool = True,
                  allow_geo_sync: bool = True, is_capture: bool = False,
+                 is_smoke: bool = False,
                  installed: bool = False, live_home: Path | None = None):
         import agent_overview as AO
         import agent_registry as AR
@@ -121,12 +122,15 @@ class BenchBackendState:
         self.WEATHER_META = WEATHER_META
         self.WEATHER_ORDER = WEATHER_ORDER
 
-        self.use_live_host = bool(use_live_host) and not is_capture
         self.is_capture = bool(is_capture)
+        self.is_smoke = bool(is_smoke)
+        self.use_live_host = bool(use_live_host) and not self.is_capture and not self.is_smoke
+        self.allow_update_check = bool(self.use_live_host and not self.is_capture and not self.is_smoke)
+        self.allow_auto_update_check = self.allow_update_check
         self.season = GW.normalize_season(initial_season)
         self.weather = GW.normalize_weather(initial_weather)
-        self.auto_weather = bool(auto_weather) and not is_capture
-        self.allow_geo_sync = bool(allow_geo_sync) and not is_capture
+        self.auto_weather = bool(auto_weather) and not self.is_capture and not self.is_smoke
+        self.allow_geo_sync = bool(allow_geo_sync) and not self.is_capture and not self.is_smoke
         self.demo_state = 'normal'  # normal | zero | missing | warning
         self.monitor_source = 'auto'
         self.monitor_session_id = None
@@ -1528,6 +1532,9 @@ class BenchBackendState:
                 self.geo_snapshot, auto_enabled=self.auto_weather, syncing=self.geo_syncing,
             ),
             'isCapture': self.is_capture,
+            'isSmoke': self.is_smoke,
+            'allowUpdateCheck': self.allow_update_check,
+            'allowAutoUpdateCheck': self.allow_auto_update_check,
             'refreshing': self._manual_refresh_inflight,
             'useLiveHost': self.use_live_host,
             'seasons': [
@@ -3181,7 +3188,16 @@ def create_app(state: BenchBackendState) -> FastAPI:
 
     @api.get('/api/update/check')
     async def get_update_check(force: bool = False):
-        result = await asyncio.to_thread(installer_support.check_for_updates, force=force)
+        if not state.allow_update_check:
+            return JSONResponse(
+                installer_support.offline_update_check_payload(),
+                headers={'Cache-Control': 'no-store'},
+            )
+        result = await asyncio.to_thread(
+            installer_support.check_for_updates,
+            force=force,
+            allow_network=True,
+        )
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     @api.post('/api/action/open-installer-release')

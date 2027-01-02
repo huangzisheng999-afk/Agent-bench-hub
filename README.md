@@ -41,7 +41,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -X utf8 run_demo.py --demo --browser
 ```
 
-- **离线演示模式（`--demo` / `start-demo.cmd`）**：默认完全离线，使用合成会话和内置参考库，**无需 API Key，也不会扫描本机 Agent 或读写凭据**。默认呈现冬季雪天与圣诞树装扮主题（可在「个性化」中随时切换季节、天气或开关圣诞装扮）。按 **Ctrl+C** 停止服务。
+- **离线演示模式（`--demo` / `start-demo.cmd`）**：严格完全离线（含 `--capture`、`--smoke`），使用合成会话和内置参考库，**无需 API Key，不自动检查更新，也不会扫描本机 Agent、读写凭据或写入正式历史**；在 Demo 模式下手动点击「检查更新」不会发起外网请求，而是引导切换到实时模式（`--live`）或安装版。默认呈现冬季雪天与圣诞树装扮主题（可在「个性化」中随时切换季节、天气或开关圣诞装扮）。按 **Ctrl+C** 停止服务。
 - **原生桌面窗口**：需要系统自带的 .NET Framework 4.8 编译器与 WebView2 Runtime。首次从源码运行需编译原生宿主（从 NuGet 获取并校验固定哈希的 WebView2 SDK），之后可直接双击 `start-demo.cmd` 或 `start-live.cmd`：
 
 ```powershell
@@ -55,8 +55,8 @@ py -3.14 -m venv .venv
 
 > 请先阅读[数据与安全](SECURITY.md)，只在你信任的个人电脑上启用本机实时监控或主动探针。
 
-- **安装版桌面启动（`--installed`）**：双击安装包创建的桌面快捷方式启动，**不加载演示样例数据**，默认启用只读的本机 Agent 自动发现与实时监控（read-only local agent discovery & live monitoring；`--smoke` 仅验证后端，不扫描本机）。
-- **源码/便携版实时模式（`--live` / `start-live.cmd`）**：
+- **安装版桌面启动（`--installed`）**：双击安装包创建的桌面快捷方式启动，**不加载演示样例数据**，默认启用只读的本机 Agent 自动发现与实时监控（read-only local agent discovery & live monitoring；`--smoke` 仅验证后端，不扫描本机也不联网检查更新）。交互启动后会在后台静默执行 **1 次** 非阻塞的 Agent Bench 版本更新检查（无更新或断网失败时不弹窗打扰）；若检测到新版本，会在侧边栏「检查更新」旁显示下载小图标（仅允许打开本项目 GitHub Releases 下载地址，浏览器无法自动打开时提供手动下载链接）。
+- **源码/便携版实时模式（`--live` / `start-live.cmd`）**：与安装版同样启用只读本机实时监控及启动后单次静默更新检查：
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 run_demo.py --live

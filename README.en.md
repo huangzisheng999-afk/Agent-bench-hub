@@ -38,7 +38,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -X utf8 run_demo.py --demo --browser
 ```
 
-- **Offline Demo (`--demo` / `start-demo.cmd`)**: runs completely offline with synthetic sessions and bundled reference samples. **No API keys are required, and no host agents or credentials are scanned.** Defaults to the Winter Snow Christmas theme (toggle or switch seasons/weather anytime in **个性化**). Press **Ctrl+C** to stop the server.
+- **Offline Demo (`--demo` / `start-demo.cmd`)**: strictly offline (as are `--capture` and `--smoke`) with synthetic sessions and bundled reference samples. **No API keys are required, no automatic or manual update checks touch the network, and no host agents, credentials, or durable history are accessed.** Clicking **检查更新** in Demo mode guides you to switch to Live (`--live`) or Installed (`--installed`) mode instead of making external requests. Defaults to the Winter Snow Christmas theme (toggle or switch seasons/weather anytime in **个性化**). Press **Ctrl+C** to stop the server.
 - **Native WebView2 Window**: requires the .NET Framework 4.8 compiler and WebView2 Runtime. Build the native host once (fetches and hash-verifies a pinned WebView2 SDK from NuGet), then launch with `start-demo.cmd` or `start-live.cmd`:
 
 ```powershell
@@ -52,8 +52,8 @@ If the native host is not built, the launcher automatically falls back to your b
 
 > Read [SECURITY.md](SECURITY.md) first and only enable live local monitoring or active probes on a trusted machine.
 
-- **Installed desktop launch (`--installed`)**: launching via the installer's desktop shortcut starts with clean user data (no demo fixtures) and enables read-only local agent discovery and live monitoring automatically.
-- **Source / portable live mode (`--live` / `start-live.cmd`)**:
+- **Installed desktop launch (`--installed`)**: launching via the installer's desktop shortcut starts with clean user data (no demo fixtures), enables read-only local agent discovery and live monitoring automatically, and runs **one** silent non-blocking Agent Bench update check after interactive startup (silently ignored when up-to-date or offline; shows a small download icon beside **检查更新** when a newer GitHub Release is available, restricted to this repository's Releases URLs with a manual fallback link). Passing `--smoke` stays offline.
+- **Source / portable live mode (`--live` / `start-live.cmd`)**: enables read-only local live monitoring and the same single silent startup update check:
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 run_demo.py --live
