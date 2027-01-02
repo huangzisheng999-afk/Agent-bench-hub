@@ -1087,11 +1087,19 @@ def request(state, operation, payload):
             exported = dict(merged_doc, batchDocs=[root_doc, *sup_docs]) if sup_docs else root_doc
             return dict(json=json.dumps(exported, ensure_ascii=False, allow_nan=False, indent=2))
         if operation == 'verify':
+            level_boundaries = {
+                'L1': '仅核对报告 JSON 结构完整且 SHA-256 摘要未被修改，不重算规则与结论。',
+                'L2': '按同版本规则复算计划、预算、计数、分批合并与结论均与摘要一致；合并报告若缺少任一 batchDocs 原批则拒绝通过 L2。',
+                'L3': '仅在另行提供合法完整且参考库/评分器版本匹配的本机原始回答时，对明确列出的模块（数值 / HTTP M1–M4 媒体）重评分；未列出模块仍仅 L2。',
+                'L4': '本机自测不可用（无第三方独立采集证明，不认证服务商真实身份或模型权重来源）。',
+            }
             if payload.get('raw') is True:
-                return Verify.verify(H.load(owner, payload['id']), tokenizer=owner.tokenizer_raw)
+                out = Verify.verify(H.load(owner, payload['id']), tokenizer=owner.tokenizer_raw)
+                return dict(out, levelBoundaries=level_boundaries)
             root_doc, sup_docs, merged_doc = H.load_bundle(owner, payload['id'])
             target = dict(merged_doc, batchDocs=[root_doc, *sup_docs]) if sup_docs else root_doc
-            return Verify.verify(target, tokenizer=owner.tokenizer_raw)
+            out = Verify.verify(target, tokenizer=owner.tokenizer_raw)
+            return dict(out, levelBoundaries=level_boundaries)
     except sqlite3.Error:
         raise ValueError('审计记录暂不可写入或被锁定，未自动重试采样') from None
     raise ValueError('不支持的审计操作')

@@ -295,6 +295,7 @@ source evaluate_service_offline.py
 source tests_service_algorithms.py
 source tests_service_api.py
 source tests_service_channels.py
+source tests_service_compat_fixtures.py
 source tests_service_controls.py
 source tests_service_diff.py
 source tests_service_events.py

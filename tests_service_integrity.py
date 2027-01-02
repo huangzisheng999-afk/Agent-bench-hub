@@ -28,6 +28,13 @@ from tests_service_history import synthetic, pin
 from tests_service_foundations import MODEL, ALT, LOCAL, owner, examples
 from tests_version_audit import store_case
 
+V123_BASELINE_SCORER_HASH = 'd34b854dc4689bd82d9d76d059f4c85374c94a11dd085bdb37de9d9dcd07236e'
+
+
+def test_scorer_hash_matches_v123_baseline_ci_gate():
+    """Decision 5A hard CI gate: Stage B MUST NOT modify any SCORERS module or dubias_kernel."""
+    assert P.scorer_hash() == V123_BASELINE_SCORER_HASH
+
 
 def alter(owner,sql,args=()):
     with closing(sqlite3.connect(E.store_path(owner))) as db,db:

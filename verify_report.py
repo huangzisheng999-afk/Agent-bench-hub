@@ -225,18 +225,33 @@ def verify(envelope, *, local=None, level=2):
     return out
 
 
+LEVEL_BOUNDARIES = {
+    'L1': '仅核对报告 JSON 结构完整且 SHA-256 摘要未被修改，不重算规则与结论。',
+    'L2': '按同版本规则复算计划、预算、计数、分批合并与结论均与摘要一致；合并报告若缺少任一 batchDocs 原批则拒绝通过 L2。',
+    'L3': '仅在另行提供合法完整且参考库/评分器版本匹配的本机原始回答时，对明确列出的模块（数值 / HTTP M1–M4 媒体）重评分；未列出模块仍仅 L2。',
+    'L4': '本机自测不可用（无第三方独立采集证明，不认证服务商真实身份或模型权重来源）。',
+}
+
+
 def main():
-    parser=argparse.ArgumentParser(description='本地复核模型服务审计及兼容旧报告，不访问服务商。')
+    parser=argparse.ArgumentParser(description='本地复核模型服务审计及兼容旧报告（仅限 L1/L2 及可选 L3，本机自测 L4 不可用，不访问服务商）。')
     parser.add_argument('report',type=Path)
-    parser.add_argument('--level',type=int,choices=(1,2),default=2,help='综合报告：摘要或判定复算')
-    parser.add_argument('--local-evidence',type=Path,help='可选：提供合法完整的本地数值或 HTTP 媒体回答用于对应模块 L3 重算')
+    parser.add_argument('--level',type=int,choices=(1,2),default=2,help='综合报告：L1 仅摘要或 L2 规则与分批复算')
+    parser.add_argument('--local-evidence',type=Path,help='可选：提供合法完整的本地数值或 HTTP 媒体回答用于对应模块 L3 重评分')
     args=parser.parse_args()
     try:
         envelope=json.loads(args.report.read_text(encoding='utf-8-sig'))
         local=json.loads(args.local_evidence.read_text(encoding='utf-8-sig')) if args.local_evidence else None
         result=verify(envelope,local=local,level=args.level)
         if result.get('profile')!='service':
-            result.update(historyTier='pending',scope='旧报告仅按原规则校对；来源待核，不提供 L3/L4。')
+            result.update(
+                historyTier='pending',
+                trusted=False,
+                L3=None,
+                L4=None,
+                scope='历史待核 · 按原版规则核对内部一致性，缺少统一来源字段，不自动升格为可信基线，不提供 L3/L4。',
+            )
+        result['levelBoundaries']=dict(LEVEL_BOUNDARIES)
     except (KeyError,ValueError,TypeError,IndexError,AttributeError,OSError,RecursionError,ArithmeticError) as exc:
         print('复核未通过',str(exc)[:160],file=sys.stderr)
         return 1
